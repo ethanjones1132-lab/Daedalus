@@ -310,21 +310,32 @@ async function runSensorBatch(input: {
     };
   }
 
-  // runSensors spawns each sensor at most once, in manifest order. Capturing by
-  // (executable, argv) recovers the exit code and output for the batch evidence.
-  // A spawn that reports its own real spend is summed for the run ledger; a
-  // boundary that reports nothing leaves the batch cost absent.
-  const captured = new Map<string, SensorSpawnResult>();
+  // runSensors spawns each sensor at most once, sequentially in manifest order.
+  // Two sensor ids can name the same command line (bun_typecheck and
+  // npm_typecheck are both `bun run typecheck`), so a result keyed only by
+  // (executable, argv) let the second spawn overwrite the first sensor's
+  // evidence. Keep every spawn in call order instead and match it back to the
+  // sensor that produced it. A spawn that reports its own real spend is summed
+  // for the run ledger; a boundary that reports nothing leaves the batch cost
+  // absent.
+  const spawns: Array<{ key: string; result?: SensorSpawnResult }> = [];
   let reportedCost = 0;
   let costReported = false;
   const recordingSpawn: SensorSpawn = async (spawnInput) => {
-    const result = await input.spawn(spawnInput);
+    const key = spawnKey(spawnInput.executable, spawnInput.args);
+    const result = await input.spawn(spawnInput).catch((error: unknown) => {
+      // The command ran but produced no result (timeout or abort). Its slot
+      // stays in the list so a later sensor with the same command line cannot
+      // claim evidence that belongs to this one.
+      spawns.push({ key });
+      throw error;
+    });
     const cost = reportedCostUsd(result.cost_usd);
     if (cost !== undefined) {
       reportedCost += cost;
       costReported = true;
     }
-    captured.set(spawnKey(spawnInput.executable, spawnInput.args), result);
+    spawns.push({ key, result });
     return result;
   };
 
@@ -336,14 +347,27 @@ async function runSensorBatch(input: {
     signal: input.signal,
   });
 
+  // A refused or unavailable sensor never reached a spawn, so it must not
+  // consume a result that belongs to another sensor. Every other entry has one
+  // slot in `spawns`, in the same order runSensors walked the manifest.
+  const remaining = [...spawns];
+  const evidence = new Map<string, SensorSpawnResult>();
+  for (const entry of pass.sensors) {
+    if (entry.status === "unapproved" || entry.status === "not_applicable") continue;
+    const command = commandForSensor(manifest, entry.sensor_id);
+    if (!command) continue;
+    const key = spawnKey(command.executable, [...command.fixedArgs, ...command.args]);
+    const index = remaining.findIndex((spawned) => spawned.key === key);
+    if (index === -1) continue;
+    const [spawned] = remaining.splice(index, 1);
+    if (spawned?.result) evidence.set(entry.sensor_id, spawned.result);
+  }
+
   return {
     counter_vector: pass.counter_vector,
     ...(costReported ? { cost_usd: reportedCost } : {}),
     sensors: pass.sensors.map((entry) => {
-      const command = commandForSensor(manifest, entry.sensor_id);
-      const attempt = command
-        ? captured.get(spawnKey(command.executable, [...command.fixedArgs, ...command.args]))
-        : undefined;
+      const attempt = evidence.get(entry.sensor_id);
       return {
         sensor_id: entry.sensor_id,
         status: entry.status,

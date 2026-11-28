@@ -807,6 +807,36 @@ describe("harness execution", () => {
     expect(batch.cost_usd).toBeUndefined();
   });
 
+  test("two sensor ids that name the same command each keep their own captured result", async () => {
+    const manifest = fixtureManifest({
+      sensors: [
+        {
+          id: "bun_typecheck", kind: "command", command_id: "bun_typecheck", args: [], timeout_ms: 5_000,
+          zero_threshold: 0, failure_message: "Typecheck must report zero errors", required: true, baseline: 1,
+        },
+        {
+          id: "npm_typecheck", kind: "command", command_id: "npm_typecheck", args: [], timeout_ms: 5_000,
+          zero_threshold: 0, failure_message: "Typecheck must report zero errors", required: true, baseline: 1,
+        },
+      ],
+    });
+    // Both catalog ids run the same command line (`bun run typecheck`), so only
+    // the spawn order tells their results apart.
+    const replies = [
+      { stdout: "errors: 1", stderr: "bun_typecheck stderr", exitCode: 1 },
+      { stdout: "errors: 0", stderr: "", exitCode: 0 },
+    ];
+    const spawn: SensorSpawn = async () => replies.shift()!;
+    const { execution } = setupHarness({ manifest, initialErrors: 0, deps: { spawn } });
+
+    const batch = await execution.sensors({ manifest, signal: new AbortController().signal });
+
+    expect(batch.sensors.map((sensor) => [sensor.sensor_id, sensor.exit_code, sensor.stdout, sensor.stderr])).toEqual([
+      ["bun_typecheck", 1, "errors: 1", "bun_typecheck stderr"],
+      ["npm_typecheck", 0, "errors: 0", ""],
+    ]);
+  });
+
   describe("maker delegate model resolution", () => {
     beforeEach(() => {
       // Keep candidate ranking independent of the host's persisted bench state.
