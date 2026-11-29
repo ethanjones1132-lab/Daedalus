@@ -69,9 +69,15 @@ interface InklingMakerInput {
   request?: HarnessMakerRequest;
 }
 
+/**
+ * What one local maker round reports. A failure carries a stable code
+ * (`http_500`, `request_limit`, `timeout`) and a one-line detail so a run that
+ * died on a backend fault is distinguishable from one that produced bad output.
+ * An `unavailable` result stays a fallback signal with no failure code.
+ */
 export type InklingMakerResult =
   | { ok: true; narrative: string }
-  | { ok: false; unavailable?: true };
+  | { ok: false; unavailable?: true; errorCode?: string; failureDetail?: string };
 
 type JsonObject = Record<string, unknown>;
 type Message = { role: "system" | "user" | "assistant"; content: string };
@@ -182,6 +188,25 @@ function backendConnectionFailed(error: unknown): boolean {
     error.code === code || (isObject(error.cause) && error.cause.code === code));
 }
 
+/**
+ * A request that connected but never answered is a timeout, not the
+ * unreachable-backend outage the caller falls back from. Undici reports both
+ * the platform `TimeoutError` and its own header/body timeout codes; all are
+ * failures with their own evidence, never `unavailable`.
+ */
+function requestTimedOut(error: unknown): boolean {
+  if (!isObject(error)) return false;
+  const cause = isObject(error.cause) ? error.cause : undefined;
+  return [error.name, error.code, cause?.name, cause?.code].some((value) =>
+    value === "TimeoutError" || value === "UND_ERR_HEADERS_TIMEOUT" || value === "UND_ERR_BODY_TIMEOUT");
+}
+
+/** Bounded, single-line text for a run record's failure detail. */
+function boundedDetail(value: unknown): string {
+  const text = (value instanceof Error ? value.message : String(value)).replace(/\s+/g, " ").trim();
+  return text.length > 200 ? `${text.slice(0, 199)}…` : text;
+}
+
 function decodeAction(content: unknown): JsonObject | undefined {
   if (typeof content !== "string") return undefined;
   try {
@@ -229,22 +254,31 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       signal.throwIfAborted();
       const phase = PHASES[round === 1 && step === 0 ? "planning" : "work"];
       evidence.requests++;
-      const response = await request(endpoint, {
-        method: "POST", headers: { "Content-Type": "application/json" }, signal, redirect: "error",
-        body: JSON.stringify({
-          model: backend.model, messages, response_format: format, stream: false, cache_prompt: true,
-          max_tokens: phase.output, reasoning_budget_tokens: phase.reasoning, reasoning_effort: phase.effort,
-          chat_template_kwargs: { reasoning_effort: phase.effort },
-          temperature: 1, top_p: 1, top_k: 0, min_p: 0,
-        }),
-      }).catch((error: unknown) => {
+      let response: Response | undefined;
+      try {
+        response = await request(endpoint, {
+          method: "POST", headers: { "Content-Type": "application/json" }, signal, redirect: "error",
+          body: JSON.stringify({
+            model: backend.model, messages, response_format: format, stream: false, cache_prompt: true,
+            max_tokens: phase.output, reasoning_budget_tokens: phase.reasoning, reasoning_effort: phase.effort,
+            chat_template_kwargs: { reasoning_effort: phase.effort },
+            temperature: 1, top_p: 1, top_k: 0, min_p: 0,
+          }),
+        });
+      } catch (error) {
         signal.throwIfAborted();
         // An unreachable backend is an outage on every round and step. Gating
         // this on round 1 made a later round fail outright instead of reaching
         // the caller's fallback, so the outage is reported wherever it happens.
-        if (backendConnectionFailed(error)) return undefined;
-        throw error;
-      });
+        if (backendConnectionFailed(error)) response = undefined;
+        else if (requestTimedOut(error)) {
+          evidence.outcome = "error";
+          return {
+            ok: false, errorCode: "timeout",
+            failureDetail: `llama.cpp request timed out: ${boundedDetail(error)}`,
+          };
+        } else throw error;
+      }
       // llama.cpp answers 502/503/504 while a proxy or the model loader is not
       // ready; that is the same outage regardless of which round or step saw it.
       if (!response || [502, 503, 504].includes(response.status)) {
@@ -252,9 +286,15 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         evidence.outcome = "unavailable";
         return { ok: false, unavailable: true };
       }
-      if (!response?.ok) {
-        await response?.body?.cancel();
-        return { ok: false };
+      if (!response.ok) {
+        const status = response.status;
+        await response.body?.cancel();
+        evidence.outcome = "error";
+        return {
+          ok: false,
+          errorCode: status ? `http_${status}` : "http_error",
+          failureDetail: status ? `llama.cpp returned HTTP ${status}` : "llama.cpp returned an HTTP error",
+        };
       }
 
       const completion = await response.json() as Completion;
@@ -311,7 +351,11 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       }
     }
     evidence.outcome = "request_limit";
-    return { ok: false };
+    return {
+      ok: false,
+      errorCode: "request_limit",
+      failureDetail: `the maker used all ${MAX_REQUESTS_PER_ROUND} requests in round ${round} without finishing`,
+    };
   } finally {
     if (signal.aborted) evidence.outcome = "cancelled";
     evidence.wall_ms = Math.round(performance.now() - startedAt);

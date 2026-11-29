@@ -852,7 +852,18 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
         recordEvent: recordHarnessMakerEvent,
       });
       if (turn.ok) return { cost_usd: 0 };
-      if (!turn.unavailable || !config.orchestrator.allow_cloud_helpers || signal.aborted) return { failed: true, cost_usd: 0 };
+      if (!turn.unavailable || !config.orchestrator.allow_cloud_helpers || signal.aborted) {
+        // A local maker that ran and failed carries its own code and detail; an
+        // unavailable backend with no fallback still names the outage. Neither
+        // is the bare `maker_failed` the stop reason alone would record.
+        const failure = turn.unavailable
+          ? {
+              errorCode: "llama_cpp_unavailable",
+              failureDetail: "the local llama.cpp maker was unavailable and cloud helpers are disabled",
+            }
+          : makerFailureOf(turn);
+        return { failed: true, ...failure, cost_usd: 0 };
+      }
     }
     // The delegate launches the full-profile CLI, which can edit the workspace.
     // A read-only round has no local maker left to run, so it fails closed

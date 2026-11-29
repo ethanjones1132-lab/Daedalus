@@ -123,11 +123,26 @@ describe("Inkling maker tool loop", () => {
     for (const round of [1, 2]) {
       const maker = fakeMaker([], [], (call) => (call === 0 ? new Response("model error", { status: 500 }) : undefined));
 
-      expect(await maker.run(round)).toEqual({ ok: false });
+      const result = await maker.run(round);
+      expect(result).toMatchObject({ ok: false, errorCode: "http_500" });
+      expect((result as { failureDetail?: string }).failureDetail).toContain("HTTP 500");
       expect(maker.events).toContainEqual(expect.objectContaining({
         event_type: "maker_round", payload: expect.objectContaining({ round, outcome: "error" }),
       }));
     }
+  });
+
+  test("reports a request timeout with its own code, never an outage", async () => {
+    const maker = fakeMaker([], [], (call) => (call === 0
+      ? Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })
+      : undefined));
+
+    const result = await maker.run(1);
+    expect(result).toMatchObject({ ok: false, errorCode: "timeout" });
+    expect((result as { failureDetail?: string }).failureDetail).toContain("timed out");
+    expect(maker.events).toContainEqual(expect.objectContaining({
+      event_type: "maker_round", payload: expect.objectContaining({ round: 1, outcome: "error" }),
+    }));
   });
 
   test("keeps a request-limit round a failure on every round, never an outage", async () => {
@@ -135,7 +150,9 @@ describe("Inkling maker tool loop", () => {
     for (const round of [1, 2]) {
       const maker = fakeMaker([...replies]);
 
-      expect(await maker.run(round)).toEqual({ ok: false });
+      const result = await maker.run(round);
+      expect(result).toMatchObject({ ok: false, errorCode: "request_limit" });
+      expect((result as { failureDetail?: string }).failureDetail).toContain("12 requests");
       expect(maker.requests).toHaveLength(12);
       expect(maker.events).toContainEqual(expect.objectContaining({
         event_type: "maker_round", payload: expect.objectContaining({ round, outcome: "request_limit" }),

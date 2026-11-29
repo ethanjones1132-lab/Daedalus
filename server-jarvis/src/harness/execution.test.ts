@@ -269,6 +269,93 @@ test("the fallback's concrete CLI family cannot match the pinned checker", async
   expect(state.checkerPrompts).toHaveLength(0);
 });
 
+describe("local maker failure evidence", () => {
+  function localConfig(): JarvisConfig {
+    return defaultConfig(ROOT);
+  }
+
+  function stoppedPayload(store: HarnessStore, runId: string) {
+    return store.getRun(runId)?.events.find((event) => event.event_type === "stopped")?.payload as
+      { stop_reason?: string; errorCode?: string; failureDetail?: string } | undefined;
+  }
+
+  test("an HTTP 5xx reaches the run record as http_500 with the status in its detail", async () => {
+    const manifest = fixtureManifest();
+    const { store, execution } = setupHarness({ manifest, deps: {
+      agents: AGENTS,
+      getConfig: () => localConfig(),
+      requestMaker: async () => new Response("model error", { status: 500 }),
+    } });
+
+    const runId = "local-http-500";
+    const result = await withHarnessMakerEvents(store, runId, () =>
+      runHarness({ manifest, store, run_id: runId, ...execution }));
+
+    expect(result.stop_reason).toBe("maker_failed");
+    const stopped = stoppedPayload(store, runId);
+    expect(stopped).toMatchObject({ stop_reason: "maker_failed", errorCode: "http_500" });
+    expect(stopped?.failureDetail).toContain("HTTP 500");
+  });
+
+  test("a request-limit round reaches the run record as request_limit", async () => {
+    const manifest = fixtureManifest();
+    const { store, execution } = setupHarness({ manifest, deps: {
+      agents: AGENTS,
+      getConfig: () => localConfig(),
+      requestMaker: async () => Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "not a maker action" } }],
+      }),
+    } });
+
+    const runId = "local-request-limit";
+    const result = await withHarnessMakerEvents(store, runId, () =>
+      runHarness({ manifest, store, run_id: runId, ...execution }));
+
+    expect(result.stop_reason).toBe("maker_failed");
+    const stopped = stoppedPayload(store, runId);
+    expect(stopped).toMatchObject({ stop_reason: "maker_failed", errorCode: "request_limit" });
+    expect(stopped?.failureDetail).toContain("12 requests");
+  });
+
+  test("a timeout reaches the run record with its own code, never maker_failed alone", async () => {
+    const manifest = fixtureManifest();
+    const { store, execution } = setupHarness({ manifest, deps: {
+      agents: AGENTS,
+      getConfig: () => localConfig(),
+      requestMaker: async () => {
+        throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+      },
+    } });
+
+    const runId = "local-timeout";
+    const result = await withHarnessMakerEvents(store, runId, () =>
+      runHarness({ manifest, store, run_id: runId, ...execution }));
+
+    expect(result.stop_reason).toBe("maker_failed");
+    const stopped = stoppedPayload(store, runId);
+    expect(stopped).toMatchObject({ stop_reason: "maker_failed", errorCode: "timeout" });
+    expect(stopped?.failureDetail).toContain("timed out");
+  });
+
+  test("an unavailable local maker with no cloud fallback records the outage code", async () => {
+    const manifest = fixtureManifest();
+    const { store, execution } = setupHarness({ manifest, deps: {
+      agents: AGENTS,
+      getConfig: () => localConfig(),
+      requestMaker: async () => new Response(null, { status: 503 }),
+    } });
+
+    const runId = "local-unavailable";
+    const result = await withHarnessMakerEvents(store, runId, () =>
+      runHarness({ manifest, store, run_id: runId, ...execution }));
+
+    expect(result.stop_reason).toBe("maker_failed");
+    const stopped = stoppedPayload(store, runId);
+    expect(stopped).toMatchObject({ stop_reason: "maker_failed", errorCode: "llama_cpp_unavailable" });
+    expect(stopped?.failureDetail).toContain("unavailable");
+  });
+});
+
 test("the local fallback keeps every launched family for the run's checker", async () => {
   const manifest = fixtureManifest();
   const config = defaultConfig(ROOT);
@@ -1595,9 +1682,9 @@ describe("harness execution", () => {
 
       // No cloud helper is allowed on this route, so the cascade is local-only
       // and the zero remainder never becomes a cloud-budget refusal; the local
-      // maker's own outage is reported without that label and nothing launches.
+      // maker's own outage is reported instead and nothing launches.
       expect(await cascadeCanReachPaidProvider(config, { stage: "executor" })).toBe(false);
-      expect("failureDetail" in result).toBe(false);
+      expect(result.failureDetail ?? "").not.toContain("cloud budget exhausted");
       expect(state.makerTurns).toHaveLength(0);
     });
 
