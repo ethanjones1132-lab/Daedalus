@@ -8,6 +8,7 @@ import { recordHarnessMakerEvent } from "./inkling-maker";
 import { HARNESS_TEMPLATES, instantiateHarnessTemplate } from "./templates";
 import { validateManifest, type HarnessManifest } from "./manifest";
 import { DEFAULT_RUN_BUDGET, type EngineControl } from "./engine";
+import { harnessControlFor } from "./controller";
 
 const ROOT = "/known/project";
 function manifest(id = "bug-fix", root = ROOT): HarnessManifest {
@@ -259,6 +260,141 @@ describe("harness routes", () => {
     // sensor even though the run also carries a default budget now.
     expect(store.getRun(run_id)?.events.find((event) => event.event_type === "stopped")?.payload)
       .toMatchObject({ stop_reason: "passed", rounds: 1 });
+  });
+
+  test("a route start on the shipped execution is control-aware, not the fixed worker", async () => {
+    const { execution: live } = captureMakerPrompts(async () => ({ ok: true }));
+    const { store, request } = setup(live);
+    expect((await request("/harness/manifests", "POST", { manifest: manifest(), expected_revision: 0 }))?.status).toBe(201);
+
+    const { run_id } = await payload(await request("/harness/runs", "POST",
+      { project_root: ROOT, manifest_id: "bug-fix", brief_values: { task: "Fix the bug" } }));
+    for (let attempt = 0; attempt < 200 && !store.getRun(run_id)?.events.some((event) => event.event_type === "stopped"); attempt++) {
+      await Bun.sleep(5);
+    }
+
+    // The fixed worker writes no control history at all (its `record` is a
+    // no-op); a control-aware run opens with an `attach` and closes with a
+    // `stop` record. Those two events are the observed difference, not a field
+    // on the execution object.
+    const kinds = store.getRun(run_id)?.events.map((event) => event.event_type) ?? [];
+    expect(kinds).toContain("attach");
+    expect(kinds).toContain("stop");
+  });
+
+  test("a route start is steered by the live control the shipped execution registers", async () => {
+    const gate = Promise.withResolvers<void>();
+    const seen: Array<{ round: number; id: string }> = [];
+    let runId = "";
+    const live = createHarnessExecution({
+      store: new HarnessStore({ dbPath: ":memory:" }),
+      agents: promptAgents,
+      // A green sensor pass with the checker off keeps the run looping, so the
+      // switch requested below has a round boundary to land on.
+      spawn: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      runMakerTurn: async ({ round }) => {
+        if (round === 1) await gate.promise;
+        seen.push({ round, id: harnessControlFor(runId)?.state().attached.id ?? "missing" });
+        return { ok: true };
+      },
+      makerDelegate: {
+        config: () => {
+          const config = defaultConfig();
+          config.claude_cli.delegate.model = "minimax-m3";
+          return config;
+        },
+        isAvailable: async () => true,
+      },
+      callModel: async () => ({ text: "ACCEPT\nThe change matches the brief." }),
+    });
+    const { store, request } = setup(live);
+    const item = manifest();
+    item.checker.enabled = false;
+    item.loop.max_rounds = 2;
+    item.loop.abort_on_no_progress = false;
+    // Without this the typecheck sensor is `unapproved` and the run stops as
+    // approval_denied after round 1, before the queued switch can land.
+    item.approval.required_for_new_commands = false;
+    await request("/harness/manifests", "POST", { manifest: item, expected_revision: 0 });
+
+    const { run_id } = await payload(await request("/harness/runs", "POST",
+      { project_root: ROOT, manifest_id: item.id, brief_values: { task: "Steer the live run" } }));
+    runId = run_id;
+
+    // No caller-supplied onControl: the handle comes from the shipped execution.
+    const control = harnessControlFor(run_id);
+    expect(control).toBeDefined();
+    control!.switch("retry", {}, "steer from the run's live control");
+    gate.resolve();
+
+    for (let attempt = 0; attempt < 200 && !store.getRun(run_id)?.events.some((event) => event.event_type === "stopped"); attempt++) {
+      await Bun.sleep(5);
+    }
+
+    expect(seen.slice(0, 2)).toEqual([{ round: 1, id: "worker" }, { round: 2, id: "retry" }]);
+    const switches = store.getRun(run_id)?.events.filter((event) => event.event_type === "switch") ?? [];
+    expect(switches.map((event) => event.payload))
+      .toContainEqual(expect.objectContaining({ reason: "steer from the run's live control" }));
+    // A settled run's handle is released, so a late caller cannot steer it.
+    for (let attempt = 0; attempt < 200 && harnessControlFor(run_id) !== undefined; attempt++) await Bun.sleep(5);
+    expect(harnessControlFor(run_id)).toBeUndefined();
+  });
+
+  test("a route start reports the escalation reason instead of the fixed-worker round cap", async () => {
+    const live = createHarnessExecution({
+      store: new HarnessStore({ dbPath: ":memory:" }),
+      // No pool agent named "maker" leaves the round on the local llama.cpp
+      // maker, which is the only boundary that can take the read-only planner
+      // rung; the delegate would refuse it and stop the run as maker_failed.
+      agents: [],
+      getConfig: () => {
+        const config = defaultConfig();
+        config.llama_cpp.model = "Inkling-2-Mini-UD-IQ3_XXS.gguf";
+        return config;
+      },
+      requestMaker: async () => Response.json({
+        choices: [{
+          finish_reason: "stop",
+          message: { role: "assistant", content: JSON.stringify({ action: "finish", summary: "round done" }) },
+        }],
+      }),
+      // The same failing sensor vector every round is the stuck evidence.
+      spawn: async () => ({ stdout: "errors: 3", stderr: "", exitCode: 1 }),
+      runMakerTurn: async () => ({ ok: true }),
+      makerDelegate: {
+        config: () => {
+          const config = defaultConfig();
+          config.claude_cli.delegate.model = "minimax-m3";
+          return config;
+        },
+        isAvailable: async () => true,
+      },
+      callModel: async () => ({ text: "ACCEPT\nThe change matches the brief." }),
+    });
+    const { store, request } = setup(live);
+    const item = manifest();
+    item.checker.enabled = false;
+    item.approval.required_for_new_commands = false;
+    item.loop.max_rounds = 5;
+    item.loop.abort_on_no_progress = false;
+    await request("/harness/manifests", "POST", { manifest: item, expected_revision: 0 });
+
+    const { run_id } = await payload(await request("/harness/runs", "POST",
+      { project_root: ROOT, manifest_id: item.id, brief_values: { task: "Get stuck until the ladder ends" } }));
+    for (let attempt = 0; attempt < 400 && !store.getRun(run_id)?.events.some((event) => event.event_type === "stopped"); attempt++) {
+      await Bun.sleep(5);
+    }
+
+    const events = store.getRun(run_id)?.events ?? [];
+    // The fixed worker ignores the ladder and stops on its own round cap; this
+    // run climbs worker → retry → planner and stops with the ladder's reason.
+    expect(events.find((event) => event.event_type === "stopped")?.payload)
+      .toMatchObject({ stop_reason: "harness_stop", rounds: 4 });
+    expect(String((events.find((event) => event.event_type === "stop")?.payload as { reason?: string } | undefined)?.reason))
+      .toContain("DD-152 consultant tools are not available");
+    const kinds = events.map((event) => event.event_type);
+    expect(kinds).toContain("suggest_switch");
+    expect(kinds).toContain("forced_switch");
   });
 
   test("a start without a budget caps the run at DEFAULT_RUN_BUDGET.max_cloud_usd", async () => {

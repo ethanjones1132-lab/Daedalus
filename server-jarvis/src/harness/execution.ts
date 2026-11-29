@@ -35,7 +35,7 @@ import { parseReviewerVerdict, type ExecutorStageOutput } from "../orchestration
 import { isCloudProvider } from "../provider-availability";
 import { resolveHarnessAgent, agentFamily, modelFamily, type HarnessAgentRef } from "./agents";
 import { getHarnessCommand } from "./commands";
-import type { HarnessAdmission, HarnessCheckerModel, HarnessControllerInput, HarnessMakerFailure, HarnessMakerUsage, HarnessSensorBatch } from "./controller";
+import { registerHarnessControl, type HarnessAdmission, type HarnessCheckerModel, type HarnessControllerInput, type HarnessMakerFailure, type HarnessMakerUsage, type HarnessSensorBatch } from "./controller";
 import { INKLING_MAKER_ID, recordHarnessMakerEvent, runInklingMaker, type HarnessMakerRequest } from "./inkling-maker";
 import { createHarnessMakerTools } from "./maker-tools";
 import type { HarnessManifest } from "./manifest";
@@ -1035,6 +1035,16 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     runMaker,
     localMakerModel: ({ manifest, signal }) => localMakerFor(manifest, signal)?.config.llama_cpp.model,
     runChecker,
+    // Supplying the seam is what leaves the fixed-worker loop (DD-207): only a
+    // control-aware run reaches the escalation ladder and the planner/retry
+    // handoff, so every route start registers its live handle instead of
+    // starting on a controller nothing can steer.
+    onControl: registerHarnessControl,
+    // The stuck-signal ladder is reachable on a real route run, not only through
+    // a test that calls the engine directly. DD-152's consultant tools are still
+    // absent from this build, so the ladder's `consult` rung falls through to
+    // `stop_report` and says so rather than pretending a consultation ran.
+    escalation: true,
     admission: deps.admission ?? backgroundAdmission(),
     // The pool resolved above is what the maker and checker actually run on, so
     // the route can carry it into the controller's family check instead of

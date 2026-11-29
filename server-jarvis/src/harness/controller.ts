@@ -161,8 +161,19 @@ export interface HarnessControllerInput {
    * control seam: the fixed worker keeps its shipped rounds and deadline rule.
    */
   budget?: Partial<RunBudget>;
-  /** Optional control seam for callers that need harness switches and retries. */
+  /**
+   * The control seam. A caller that supplies it leaves the fixed-worker loop
+   * (DD-207), which is what makes the escalation ladder and the planner/retry
+   * handoff reachable for the run.
+   */
   onControl?: (control: EngineControl) => void;
+  /**
+   * Opt into the stuck-signal escalation ladder after each round's sensors.
+   * The ladder only exists on a control-aware run, so this flag has no effect
+   * when `onControl` is absent: those runs keep the shipped fixed-worker stop
+   * reasons exactly as before.
+   */
+  escalation?: boolean;
   signal?: AbortSignal;
   now?: () => number;
   /** Maximum total elapsed time, including admission wait. Defaults to 30 minutes; clamped to MAX_DEADLINE_MS. */
@@ -173,6 +184,29 @@ export interface HarnessControllerInput {
    */
   abandon_wait_ms?: number;
   admission: HarnessAdmission;
+}
+
+/**
+ * Live control handles for control-aware runs, keyed by run id. Supplying
+ * `onControl` is what leaves the fixed-worker loop, so registering the handle
+ * there is also what makes a run that is already in flight steerable (attach or
+ * switch between rounds) rather than only choosable before it starts.
+ */
+const liveControls = new Map<string, EngineControl>();
+
+/** Register a run's live control for as long as that run is active. */
+export function registerHarnessControl(control: EngineControl): void {
+  liveControls.set(control.state().run_id, control);
+}
+
+/** The live control for a run, or undefined before it starts and after it settles. */
+export function harnessControlFor(runId: string): EngineControl | undefined {
+  return liveControls.get(runId);
+}
+
+/** Drop a settled run's control handle, so its id can never reach it again. */
+export function releaseHarnessControl(runId: string): void {
+  liveControls.delete(runId);
 }
 
 /** Start on the fixed worker; opt out of legacy mode only for control-aware callers. */

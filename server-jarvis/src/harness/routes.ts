@@ -1,7 +1,7 @@
 import type { OrchestratorAgent } from "../orchestration/agent-pool";
 import { renderHarnessGuides } from "../orchestration/harness-guides";
 import { getHarnessCommand } from "./commands";
-import { runHarness, type HarnessAdmission, type HarnessControllerInput, type HarnessRunResult } from "./controller";
+import { releaseHarnessControl, runHarness, type HarnessAdmission, type HarnessControllerInput, type HarnessRunResult } from "./controller";
 import { DEFAULT_RUN_BUDGET, harnessPreCreateRefusal } from "./engine";
 import { withHarnessMakerEvents } from "./inkling-maker";
 import { validateManifest, type HarnessManifest } from "./manifest";
@@ -15,7 +15,17 @@ export interface HarnessExecution {
   runMaker: HarnessControllerInput["runMaker"];
   localMakerModel?: HarnessControllerInput["localMakerModel"];
   runChecker: HarnessControllerInput["runChecker"];
+  /**
+   * The control seam for this execution's runs. The shipped execution supplies
+   * one, so a route start runs on a control-aware controller instead of always
+   * on the fixed worker; an execution that leaves it out keeps the legacy loop.
+   */
   onControl?: HarnessControllerInput["onControl"];
+  /**
+   * Opt this execution's runs into the stuck-signal escalation ladder. Only
+   * meaningful together with `onControl`: the fixed worker ignores it.
+   */
+  escalation?: HarnessControllerInput["escalation"];
   admission: HarnessAdmission;
   /**
    * The agent pool the run's models actually come from, carried so the
@@ -270,10 +280,15 @@ export async function handleHarnessRequest(req: Request, options: HarnessRouteOp
     };
     if (execution.agents) controllerInput.agents = execution.agents;
     if (execution.localMakerModel) controllerInput.localMakerModel = execution.localMakerModel;
+    // The seam and the ladder travel together: supplying `onControl` is what
+    // leaves the fixed-worker loop, and `escalation` then makes the ladder
+    // reachable for this run. An execution that supplies neither keeps the
+    // legacy start exactly as before.
     if (execution.onControl) controllerInput.onControl = execution.onControl;
+    if (execution.escalation === true) controllerInput.escalation = true;
     if (typeof deadline === "number") controllerInput.deadline_ms = deadline;
     const done = withHarnessMakerEvents(store, runId, () => runHarness(controllerInput))
-      .finally(() => { activeRuns.delete(runId); });
+      .finally(() => { activeRuns.delete(runId); releaseHarnessControl(runId); });
     activeRuns.set(runId, { controller, done });
     // A round-body failure settles the run as `run_failed` and writes its own
     // stop event inside the controller. Only failures before that evidence can
