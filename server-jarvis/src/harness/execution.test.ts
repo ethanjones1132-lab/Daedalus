@@ -2,7 +2,7 @@ import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import { runHarness } from "./controller";
 import { createCheckerModelCall, createDelegateMakerTurn, createHarnessExecution, makerTurnFromDelegateResult, type HarnessAgentRef, type HarnessExecutionDeps, type HarnessMakerTurn, type HarnessModelCall } from "./execution";
 import { defaultConfig, type JarvisConfig } from "../config";
-import { clearOpenRouterCache } from "../openrouter";
+import { cascadeCanReachPaidProvider, clearOpenRouterCache } from "../openrouter";
 import { modelFamily } from "./agents";
 import { withHarnessMakerEvents } from "./inkling-maker";
 import { manifestHash, type HarnessManifest } from "./manifest";
@@ -1508,6 +1508,98 @@ describe("harness execution", () => {
   // refusal makes the zero cases observe one launched call.
   describe("cloud budget boundary", () => {
     const budget = (max_cloud_usd: number) => ({ max_rounds: 3, max_ms: 60_000, max_cloud_usd });
+
+    test("the cascade helper reports no paid reachability for three templates on a local-only route", async () => {
+      const localMaker: OrchestratorAgent = {
+        ...AGENTS[0]!, id: "maker", provider: "ollama", model_id: "qwen-local",
+        default_for: ["executor"], enabled: true,
+      };
+      const config = defaultConfig();
+      config.active_backend = "ollama";
+      config.orchestrator.allow_cloud_helpers = false;
+      config.orchestrator.agents = [localMaker];
+
+      for (const templateId of ["typescript_node_bug_fix", "rust_cargo_feature", "generic_audit"]) {
+        expect(instantiateHarnessTemplate(templateId, ROOT)?.maker_agent_id).toBe("maker");
+        expect(await cascadeCanReachPaidProvider(config, { stage: "executor" })).toBe(false);
+      }
+    });
+
+    test("a local maker pin is refused when its executor cascade can reach a paid provider", async () => {
+      const manifest = fixtureManifest();
+      const localMaker: OrchestratorAgent = {
+        ...AGENTS[0]!, id: "maker", provider: "ollama", model_id: "qwen-local",
+        default_for: ["executor"], enabled: true,
+      };
+      const paidFallback: OrchestratorAgent = {
+        ...AGENTS[1]!, id: "paid-fallback", provider: "opencode_go", model_id: "paid-model",
+        default_for: ["executor"], enabled: true,
+      };
+      const config = defaultConfig();
+      config.active_backend = "ollama";
+      config.orchestrator.allow_cloud_helpers = true;
+      config.orchestrator.agents = [localMaker, paidFallback];
+      config.opencode_go.api_key = "test-og-key";
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = (async () => Response.json({ data: [] })) as typeof fetch;
+      try {
+        const { state, execution } = setupHarness({ manifest, deps: {
+          agents: [localMaker, paidFallback],
+          getConfig: () => config,
+          // The local llama.cpp backend must be an outage here, or the turn
+          // never reaches the cloud fallback the refusal guards.
+          requestMaker: async () => {
+            throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8080"), { code: "ECONNREFUSED" });
+          },
+        } });
+        expect(await cascadeCanReachPaidProvider(config, { stage: "executor" })).toBe(true);
+
+        const result = await execution.runMaker({
+          manifest, round: 1, signal: new AbortController().signal, budget_left: budget(0),
+        });
+
+        expect(result).toEqual({
+          failed: true,
+          cost_usd: 0,
+          failureDetail: "cloud budget exhausted: the run has $0.00 of its max_cloud_usd left, " +
+            "so the maker cloud call was not launched",
+        });
+        expect(state.makerTurns).toHaveLength(0);
+      } finally {
+        globalThis.fetch = originalFetch;
+        clearOpenRouterCache();
+      }
+    });
+
+    test("a local-only route is never refused on the cloud budget", async () => {
+      const manifest = fixtureManifest();
+      const localMaker: OrchestratorAgent = {
+        ...AGENTS[0]!, id: "maker", provider: "ollama", model_id: "qwen-local",
+        default_for: ["executor"], enabled: true,
+      };
+      const config = defaultConfig();
+      config.active_backend = "ollama";
+      config.orchestrator.allow_cloud_helpers = false;
+      config.orchestrator.agents = [localMaker];
+      const { state, execution } = setupHarness({ manifest, deps: {
+        agents: [localMaker],
+        getConfig: () => config,
+        requestMaker: async () => {
+          throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8080"), { code: "ECONNREFUSED" });
+        },
+      } });
+
+      const result = await execution.runMaker({
+        manifest, round: 1, signal: new AbortController().signal, budget_left: budget(0),
+      });
+
+      // No cloud helper is allowed on this route, so the cascade is local-only
+      // and the zero remainder never becomes a cloud-budget refusal; the local
+      // maker's own outage is reported without that label and nothing launches.
+      expect(await cascadeCanReachPaidProvider(config, { stage: "executor" })).toBe(false);
+      expect("failureDetail" in result).toBe(false);
+      expect(state.makerTurns).toHaveLength(0);
+    });
 
     test("a zero cloud remainder refuses the maker delegate before it launches", async () => {
       const manifest = fixtureManifest();

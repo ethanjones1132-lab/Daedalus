@@ -777,6 +777,19 @@ async function resolveFallbackCascade(cfg: JarvisConfig, options: FallbackResolv
 }
 
 /**
+ * Whether the exact cascade policy used by chatCompletionWithFallback can
+ * reach a provider billed as cloud. Keep this query beside cascade resolution
+ * so callers do not approximate reachability from only the pinned agent.
+ */
+export async function cascadeCanReachPaidProvider(
+  cfg: JarvisConfig,
+  options: FallbackResolveOptions = {},
+): Promise<boolean> {
+  const cascade = await resolveFallbackCascade(cfg, options);
+  return cascade.some(({ provider }) => isCloudProvider(provider));
+}
+
+/**
  * A family exclusion is a hard caller requirement (the harness checker must not
  * reason with the maker's family), so an empty cascade fails here rather than
  * falling through to `chatCompletionWithFallback`'s unchecked default model.

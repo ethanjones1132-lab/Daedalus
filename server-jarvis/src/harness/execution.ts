@@ -15,6 +15,7 @@
 import { execFile } from "child_process";
 import { loadConfig, type JarvisConfig } from "../config";
 import { makeCallModel, reportedCostUsd } from "../eval/call-model";
+import { cascadeCanReachPaidProvider } from "../openrouter";
 import { OrchestrationAdmissionController } from "../orchestration/admission-controller";
 import {
   DEFAULT_ORCHESTRATOR_AGENTS,
@@ -689,10 +690,10 @@ function cloudBudgetLeft(budget: { max_cloud_usd: number } | undefined): number 
  */
 function cloudBudgetRefusal(
   remaining: number | undefined,
-  provider: string | undefined,
+  canReachPaidProvider: boolean,
   call: string,
 ): string | undefined {
-  if (remaining === undefined || remaining > 0 || !isCloudProvider(provider)) return undefined;
+  if (remaining === undefined || remaining > 0 || !canReachPaidProvider) return undefined;
   return `cloud budget exhausted: the run has $${remaining.toFixed(2)} of its max_cloud_usd left, ` +
     `so the ${call} cloud call was not launched`;
 }
@@ -872,7 +873,17 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     // no cloud budget left ends the round with its cause instead of launching
     // it. The label reuses the maker failure detail the stop record already
     // carries; no new event kind is introduced.
-    const budgetRefusal = cloudBudgetRefusal(cloudBudgetLeft(budget_left), agent.provider, "maker");
+    const remainingCloudBudget = cloudBudgetLeft(budget_left);
+    const makerCanReachPaidProvider = remainingCloudBudget === 0 && (
+      isCloudProvider(agent.provider) ||
+      await cascadeCanReachPaidProvider(getConfig(), {
+        stage: "executor",
+        ...(["openrouter", "opencode_zen", "opencode_go", "vllm"].includes(agent.provider)
+          ? { primaryAgent: { provider: agent.provider as "openrouter" | "opencode_zen" | "opencode_go" | "vllm", model_id: agent.model_id } }
+          : {}),
+      })
+    );
+    const budgetRefusal = cloudBudgetRefusal(remainingCloudBudget, makerCanReachPaidProvider, "maker");
     if (budgetRefusal) return { failed: true, cost_usd: 0, failureDetail: budgetRefusal };
     // Whether this turn is a named maker is the same question the local maker
     // branch already answered: an enabled pool agent with the manifest's id.
@@ -961,8 +972,6 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     // refuses the call before the prompt and evidence are built. The engine
     // records the cause on `run_failed`; a verdict is never invented for a
     // call that did not happen.
-    const budgetRefusal = cloudBudgetRefusal(cloudBudgetLeft(budget_left), agent.provider, "checker");
-    if (budgetRefusal) throw new Error(budgetRefusal);
     const local = localMakerFor(manifest, signal);
     const maker = local ? undefined : resolveHarnessAgent(agents, manifest.maker_agent_id, "executor");
     const makerFamily = local ? modelFamily(local.config.llama_cpp.model) : maker ? agentFamily(maker) : "";
@@ -972,6 +981,19 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     const excludeFamilies = [
       ...new Set([makerFamily, ...(launchedMakerFamilies.get(manifest) ?? [])].filter(Boolean)),
     ];
+    const remainingCloudBudget = cloudBudgetLeft(budget_left);
+    const checkerCanReachPaidProvider = remainingCloudBudget === 0 && (
+      isCloudProvider(agent.provider) ||
+      await cascadeCanReachPaidProvider(getConfig(), {
+        stage: "reviewer",
+        ...(["openrouter", "opencode_zen", "opencode_go", "vllm"].includes(agent.provider)
+          ? { primaryAgent: { provider: agent.provider as "openrouter" | "opencode_zen" | "opencode_go" | "vllm", model_id: agent.model_id } }
+          : {}),
+        ...(excludeFamilies.length > 0 ? { excludeFamilies } : {}),
+      })
+    );
+    const budgetRefusal = cloudBudgetRefusal(remainingCloudBudget, checkerCanReachPaidProvider, "checker");
+    if (budgetRefusal) throw new Error(budgetRefusal);
     const base = runBases.get(manifest);
     runBases.delete(manifest);
     const evidence = await collectRunDiff(spawn, manifest.project_root, signal, diffMaxChars, base);
