@@ -31,7 +31,6 @@ export interface EngineControl {
 }
 
 export interface EngineInput extends HarnessControllerInput {
-  budget?: Partial<RunBudget>;
   initial: { id: string; params?: unknown };
   onControl?: (control: EngineControl) => void;
   onRound?: (policy: HarnessRoundPolicy, state: EngineState) => void;
@@ -176,7 +175,11 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
   if (!Number.isFinite(deadlineAt) || deadlineAt <= startedAt) throw new Error("deadline_ms must be a positive finite duration");
   const deadlineReason = legacyWorker || (input.deadline_ms !== undefined && callerDeadline <= engineDeadline) ? "deadline" : "run_budget";
   const manifestCap = manifest.max_cost_usd ?? Infinity;
-  const cloudCap = legacyWorker ? manifestCap : Math.min(manifestCap, budget.max_cloud_usd);
+  // A supplied run budget lowers the manifest's own cap in the fixed-worker
+  // path too, and never raises it. Without one, the legacy controller keeps its
+  // shipped manifest-only cap; control-aware callers keep the default budget.
+  const budgetCloudCap = input.budget === undefined && legacyWorker ? Infinity : budget.max_cloud_usd;
+  const cloudCap = Math.min(manifestCap, budgetCloudCap);
   const cloudStopReason = legacyWorker || manifestCap <= budget.max_cloud_usd ? "budget_exceeded" : "run_budget";
   const abandonWaitMs = input.abandon_wait_ms ?? DEFAULT_ABANDON_WAIT_MS;
   if (!Number.isFinite(abandonWaitMs) || abandonWaitMs < 0) throw new Error("abandon_wait_ms must be a non-negative finite duration");

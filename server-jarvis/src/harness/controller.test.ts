@@ -476,6 +476,28 @@ describe("runHarness", () => {
     expect(setup.store.getRun(result.run_id)?.cost_usd).toBeCloseTo(1);
   });
 
+  test("a supplied run budget caps a manifest with no spend cap", async () => {
+    const item = manifest();
+    item.loop.max_rounds = 5;
+    let sensorCall = 0;
+    const seen: number[] = [];
+    const setup = deps({
+      manifest: item,
+      budget: { max_cloud_usd: 0.1 },
+      runMaker: async ({ budget_left }) => { seen.push(budget_left?.max_cloud_usd ?? -1); return { cost_usd: 0.06 }; },
+      sensors: async () => failing(5 - sensorCall++),
+    });
+
+    const result = await runHarness(setup.input);
+
+    // The fixed worker stays in place (no onControl), but the run's own cap
+    // bounds it exactly like the manifest cap does.
+    expect(result.stop_reason).toBe("budget_exceeded");
+    expect(result.rounds).toBe(2);
+    expect(seen[0]).toBeCloseTo(0.1);
+    expect(setup.store.getRun(result.run_id)?.cost_usd).toBeCloseTo(0.12);
+  });
+
   test("a failing optional sensor blocks the pass instead of passing silently", async () => {
     const item = manifest();
     item.sensors = [...item.sensors, { id: "lint", kind: "command", command_id: "bun_typecheck", args: [], timeout_ms: 1000,

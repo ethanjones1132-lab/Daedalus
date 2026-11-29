@@ -2,9 +2,10 @@ import type { OrchestratorAgent } from "../orchestration/agent-pool";
 import { renderHarnessGuides } from "../orchestration/harness-guides";
 import { getHarnessCommand } from "./commands";
 import { runHarness, type HarnessAdmission, type HarnessControllerInput, type HarnessRunResult } from "./controller";
-import { harnessPreCreateRefusal } from "./engine";
+import { DEFAULT_RUN_BUDGET, harnessPreCreateRefusal } from "./engine";
 import { withHarnessMakerEvents } from "./inkling-maker";
 import { validateManifest, type HarnessManifest } from "./manifest";
+import type { RunBudget } from "./module";
 import { HarnessStore } from "./store";
 import { HARNESS_TEMPLATES, instantiateHarnessTemplate } from "./templates";
 
@@ -200,6 +201,39 @@ export async function handleHarnessRequest(req: Request, options: HarnessRouteOp
     if (deadline !== undefined && (typeof deadline !== "number" || !Number.isFinite(deadline) || deadline <= 0)) {
       return jsonError("deadline_ms must be a positive finite number", 400);
     }
+    // This run's budget. An absent budget still carries DEFAULT_RUN_BUDGET, so
+    // no route run is left with an unbounded cloud cap; an explicit one can only
+    // lower the manifest's own max_cost_usd.
+    const budgetValue = body?.budget;
+    let requestedBudget: Partial<RunBudget> | undefined;
+    if (budgetValue !== undefined) {
+      if (!budgetValue || typeof budgetValue !== "object" || Array.isArray(budgetValue)) {
+        return jsonError("budget must be an object", 400);
+      }
+      const raw = budgetValue as Record<string, unknown>;
+      const unknown = Object.keys(raw).filter((key) => !["max_rounds", "max_ms", "max_cloud_usd"].includes(key));
+      if (unknown.length > 0) return jsonError(`unsupported budget field: ${unknown.join(", ")}`, 400);
+      requestedBudget = {};
+      if (raw.max_rounds !== undefined) {
+        if (typeof raw.max_rounds !== "number" || !Number.isSafeInteger(raw.max_rounds) || raw.max_rounds < 1) {
+          return jsonError("budget.max_rounds must be a positive safe integer", 400);
+        }
+        requestedBudget.max_rounds = raw.max_rounds;
+      }
+      if (raw.max_ms !== undefined) {
+        if (typeof raw.max_ms !== "number" || !Number.isFinite(raw.max_ms) || raw.max_ms <= 0) {
+          return jsonError("budget.max_ms must be a positive finite number", 400);
+        }
+        requestedBudget.max_ms = raw.max_ms;
+      }
+      if (raw.max_cloud_usd !== undefined) {
+        if (typeof raw.max_cloud_usd !== "number" || !Number.isFinite(raw.max_cloud_usd) || raw.max_cloud_usd < 0) {
+          return jsonError("budget.max_cloud_usd must be a non-negative finite number", 400);
+        }
+        requestedBudget.max_cloud_usd = raw.max_cloud_usd;
+      }
+    }
+    const runBudget: RunBudget = { ...DEFAULT_RUN_BUDGET, ...(requestedBudget ?? {}) };
     const execution = options.execution;
     if (!execution) return jsonError("harness_execution_unavailable", 503);
     // A run whose brief cannot be filled must not be admitted. Render the brief
@@ -231,7 +265,7 @@ export async function handleHarnessRequest(req: Request, options: HarnessRouteOp
     // runHarness creates the run before its first await, so the id is durable by
     // the time this response is written and the existing GET routes can read it.
     const controllerInput: HarnessControllerInput = {
-      manifest: candidate, store, run_id: runId, signal: controller.signal, briefValues,
+      manifest: candidate, store, run_id: runId, signal: controller.signal, briefValues, budget: runBudget,
       sensors: execution.sensors, runMaker: execution.runMaker, runChecker: execution.runChecker, admission: execution.admission,
     };
     if (execution.agents) controllerInput.agents = execution.agents;

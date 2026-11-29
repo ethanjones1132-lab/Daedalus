@@ -7,7 +7,7 @@ import { handleHarnessRequest, type HarnessExecution } from "./routes";
 import { recordHarnessMakerEvent } from "./inkling-maker";
 import { HARNESS_TEMPLATES, instantiateHarnessTemplate } from "./templates";
 import { validateManifest, type HarnessManifest } from "./manifest";
-import type { EngineControl } from "./engine";
+import { DEFAULT_RUN_BUDGET, type EngineControl } from "./engine";
 
 const ROOT = "/known/project";
 function manifest(id = "bug-fix", root = ROOT): HarnessManifest {
@@ -255,6 +255,62 @@ describe("harness routes", () => {
 
     expect(attached).toEqual(["worker"]);
     expect(store.getRun(run_id)?.events.filter((event) => event.event_type === "switch")).toHaveLength(0);
+    // The shipped early stop still settles the run on the passing required
+    // sensor even though the run also carries a default budget now.
+    expect(store.getRun(run_id)?.events.find((event) => event.event_type === "stopped")?.payload)
+      .toMatchObject({ stop_reason: "passed", rounds: 1 });
+  });
+
+  test("a start without a budget caps the run at DEFAULT_RUN_BUDGET.max_cloud_usd", async () => {
+    let makerCloudBudget: number | undefined;
+    const { store, request } = setup(execution({
+      runMaker: async ({ budget_left }) => { makerCloudBudget = budget_left?.max_cloud_usd; return {}; },
+    }));
+    const item = manifest();
+    item.checker.enabled = false;
+    await request("/harness/manifests", "POST", { manifest: item, expected_revision: 0 });
+
+    const { run_id } = await payload(await request("/harness/runs", "POST",
+      { project_root: ROOT, manifest_id: item.id, brief_values: { task: "Cap an unbudgeted run" } }));
+    for (let attempt = 0; attempt < 200 && !store.getRun(run_id)?.events.some((event) => event.event_type === "stopped"); attempt++) {
+      await Bun.sleep(5);
+    }
+
+    // The manifest declares no max_cost_usd, so only the run budget bounds it.
+    expect(makerCloudBudget).toBeCloseTo(DEFAULT_RUN_BUDGET.max_cloud_usd);
+    expect(makerCloudBudget).not.toBe(Infinity);
+  });
+
+  test("a start whose request names a budget spends against that cap instead", async () => {
+    let makerCloudBudget: number | undefined;
+    const { store, request } = setup(execution({
+      runMaker: async ({ budget_left }) => { makerCloudBudget = budget_left?.max_cloud_usd; return {}; },
+    }));
+    const item = manifest();
+    item.checker.enabled = false;
+    await request("/harness/manifests", "POST", { manifest: item, expected_revision: 0 });
+
+    const { run_id } = await payload(await request("/harness/runs", "POST",
+      { project_root: ROOT, manifest_id: item.id, brief_values: { task: "Use the stated budget" },
+        budget: { max_cloud_usd: 0.25 } }));
+    for (let attempt = 0; attempt < 200 && !store.getRun(run_id)?.events.some((event) => event.event_type === "stopped"); attempt++) {
+      await Bun.sleep(5);
+    }
+
+    expect(makerCloudBudget).toBeCloseTo(0.25);
+  });
+
+  test("refuses an invalid budget and creates no run", async () => {
+    const { store, request } = setup(execution());
+    expect((await request("/harness/manifests", "POST", { manifest: manifest(), expected_revision: 0 }))?.status).toBe(201);
+    const base = { project_root: ROOT, manifest_id: "bug-fix", brief_values: { task: "Fix the bug" } };
+
+    for (const budget of [{ max_cloud_usd: -1 }, { max_cloud_usd: "0.5" }, { max_rounds: 0 }, { max_ms: 0 }, { max_cost: 1 }]) {
+      const refused = await request("/harness/runs", "POST", { ...base, budget });
+      expect(refused?.status).toBe(400);
+      expect(String((await payload(refused)).error)).toContain("budget");
+    }
+    expect(store.listRuns(ROOT)).toHaveLength(0);
   });
 
   test("an onControl failure settles as a recorded run_failed result", async () => {

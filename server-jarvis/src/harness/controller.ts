@@ -154,6 +154,13 @@ export interface HarnessControllerInput {
   run_id?: string;
   /** Values for this run's brief template, threaded into its maker and checker prompts. */
   briefValues?: HarnessBriefValues;
+  /**
+   * This run's budget. The start route always supplies one, defaulting to
+   * DEFAULT_RUN_BUDGET; `max_cloud_usd` lowers the manifest's own
+   * `max_cost_usd` and never raises it. A supplied budget does not enable the
+   * control seam: the fixed worker keeps its shipped rounds and deadline rule.
+   */
+  budget?: Partial<RunBudget>;
   /** Optional control seam for callers that need harness switches and retries. */
   onControl?: (control: EngineControl) => void;
   signal?: AbortSignal;
