@@ -4,7 +4,7 @@ import { runInklingMaker, type HarnessMakerEvent, type HarnessMakerTool } from "
 const read = (path: unknown) => ({ action: "tool_call", tool: "read_file", arguments: { path } });
 const finish = { action: "finish", summary: "Done" };
 
-function fakeMaker(replies: unknown[], fails: string[] = []) {
+function fakeMaker(replies: unknown[], fails: string[] = [], intercept?: (call: number) => Response | Error | undefined) {
   const calls: Array<[string, Record<string, unknown>]> = [];
   const events: HarnessMakerEvent[] = [];
   const requests: Array<Record<string, any>> = [];
@@ -25,6 +25,9 @@ function fakeMaker(replies: unknown[], fails: string[] = []) {
     recordEvent: (event) => { events.push(event); },
     request: async (_url, init) => {
       requests.push(JSON.parse(String(init.body)));
+      const injected = intercept?.(requests.length - 1);
+      if (injected instanceof Error) throw injected;
+      if (injected) return injected;
       if (!replies.length) throw new Error("Unexpected model request");
       return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(replies.shift()) } }] });
     },
@@ -79,5 +82,64 @@ describe("Inkling maker tool loop", () => {
     expect(await maker.run()).toMatchObject({ ok: true });
     expect(maker.calls).toEqual([["read_file", { path: "a.ts" }]]);
     expect(maker.events).toContainEqual(expect.objectContaining({ event_type: "maker_round", payload: expect.objectContaining({ tool_calls: 2, valid_tool_calls: 1 }) }));
+  });
+
+  const connectionRefused = () =>
+    Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8080"), { code: "ECONNREFUSED" });
+
+  test("reports a connection failure in a later round as unavailable so the caller can fall back", async () => {
+    // The round guard used to report only round 1's first step, so a later
+    // round threw and the caller's `unavailable` fallback never ran.
+    const maker = fakeMaker([finish], [], (call) => (call === 0 ? connectionRefused() : undefined));
+
+    expect(await maker.run(2)).toEqual({ ok: false, unavailable: true });
+    expect(maker.events).toContainEqual(expect.objectContaining({
+      event_type: "maker_round", payload: expect.objectContaining({ round: 2, outcome: "unavailable" }),
+    }));
+  });
+
+  test("reports a connection failure after the first step as unavailable, not as a crashed round", async () => {
+    const maker = fakeMaker([read("a.ts")], [], (call) => (call === 1 ? connectionRefused() : undefined));
+
+    expect(await maker.run(1)).toEqual({ ok: false, unavailable: true });
+    expect(maker.calls).toEqual([["read_file", { path: "a.ts" }]]);
+    expect(maker.events).toContainEqual(expect.objectContaining({
+      event_type: "maker_round", payload: expect.objectContaining({ round: 1, outcome: "unavailable" }),
+    }));
+  });
+
+  test("reports a loading-model 503 in a later round as unavailable, exactly like round 1", async () => {
+    // llama.cpp answers 503 while the model loads; the fallback must see the
+    // outage on round 2 too, not a hard round failure.
+    const maker = fakeMaker([], [], (call) => (call === 0 ? new Response(null, { status: 503 }) : undefined));
+
+    expect(await maker.run(2)).toEqual({ ok: false, unavailable: true });
+    expect(maker.events).toContainEqual(expect.objectContaining({
+      event_type: "maker_round", payload: expect.objectContaining({ round: 2, outcome: "unavailable" }),
+    }));
+  });
+
+  test("keeps a real 5xx a failure on every round, never an outage", async () => {
+    for (const round of [1, 2]) {
+      const maker = fakeMaker([], [], (call) => (call === 0 ? new Response("model error", { status: 500 }) : undefined));
+
+      expect(await maker.run(round)).toEqual({ ok: false });
+      expect(maker.events).toContainEqual(expect.objectContaining({
+        event_type: "maker_round", payload: expect.objectContaining({ round, outcome: "error" }),
+      }));
+    }
+  });
+
+  test("keeps a request-limit round a failure on every round, never an outage", async () => {
+    const replies = Array.from({ length: 12 }, (_, index) => read(`f${index}.ts`));
+    for (const round of [1, 2]) {
+      const maker = fakeMaker([...replies]);
+
+      expect(await maker.run(round)).toEqual({ ok: false });
+      expect(maker.requests).toHaveLength(12);
+      expect(maker.events).toContainEqual(expect.objectContaining({
+        event_type: "maker_round", payload: expect.objectContaining({ round, outcome: "request_limit" }),
+      }));
+    }
   });
 });

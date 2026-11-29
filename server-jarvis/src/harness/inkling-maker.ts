@@ -239,10 +239,15 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         }),
       }).catch((error: unknown) => {
         signal.throwIfAborted();
-        if (backendConnectionFailed(error) && step === 0 && round === 1) return undefined;
+        // An unreachable backend is an outage on every round and step. Gating
+        // this on round 1 made a later round fail outright instead of reaching
+        // the caller's fallback, so the outage is reported wherever it happens.
+        if (backendConnectionFailed(error)) return undefined;
         throw error;
       });
-      if (round === 1 && step === 0 && (!response || [502, 503, 504].includes(response.status))) {
+      // llama.cpp answers 502/503/504 while a proxy or the model loader is not
+      // ready; that is the same outage regardless of which round or step saw it.
+      if (!response || [502, 503, 504].includes(response.status)) {
         await response?.body?.cancel();
         evidence.outcome = "unavailable";
         return { ok: false, unavailable: true };
