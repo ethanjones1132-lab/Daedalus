@@ -58,9 +58,10 @@ export interface HarnessMakerTurnInput {
   round: number;
   signal: AbortSignal;
   /**
-   * True when the manifest named a concrete pool agent rather than the generic
-   * "maker" role. A named agent's model is the lane the turn must launch; a
-   * role keeps the resolver's concrete auto pick.
+   * True when the manifest names an enabled pool agent, including an enabled
+   * pool "maker" that really is the Inkling maker. A named agent's model is the
+   * lane the turn must launch; the generic "maker" role with no such agent
+   * keeps the resolver's concrete auto pick.
    */
   named_agent: boolean;
   /**
@@ -721,9 +722,9 @@ export function makerTurnFromDelegateResult(result: ExecutorStageOutput): Harnes
  * The production maker turn. It launches the agent the manifest resolved
  * (`delegateConfigForModel` pins that model), refuses to fall back to the
  * config's old delegate pin when that lane cannot serve the turn, and maps the
- * delegate result through the shared seam. A generic "maker" role keeps the
- * resolver's concrete auto pick, so `named_agent` is the only branch that
- * replaces it.
+ * delegate result through the shared seam. A manifest with no enabled named
+ * maker keeps the resolver's concrete auto pick, so `named_agent` is the only
+ * branch that replaces it.
  */
 export function createDelegateMakerTurn(
   runtime: Pick<ExecutorDelegateRuntime, "availability" | "run">,
@@ -762,10 +763,15 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
   const spawn = deps.spawn ?? defaultSpawn;
   const agents = deps.agents ?? DEFAULT_ORCHESTRATOR_AGENTS;
   const getConfig = deps.getConfig ?? loadConfig;
-  // A pool id that happens to be the word "maker" is not the Inkling maker: the
-  // local maker is only displaced by an enabled Inkling agent.
-  const hasNamedMaker = agents.some(
-    (agent) => agent.enabled && agent.id === INKLING_MAKER_ID && agentFamily(agent) === "inkling",
+  // The one answer to "does this manifest name a maker?": an enabled pool agent
+  // with the manifest's id. The generic "maker" id is a role, so it names the
+  // Inkling maker only when the pool's "maker" really is one; a pool id that
+  // merely happens to be the word "maker" must not displace the local maker.
+  // Every branch that asks the question (the local fallback and the delegate
+  // turn) uses this helper, so one manifest never gets two answers.
+  const hasNamedMaker = (makerAgentId: string) => agents.some(
+    (agent) => agent.enabled && agent.id === makerAgentId &&
+      (makerAgentId !== INKLING_MAKER_ID || agentFamily(agent) === "inkling"),
   );
   const localRuns = new WeakMap<AbortSignal, { config: JarvisConfig }>();
   // The families a run's maker actually launched, recorded on every maker path
@@ -787,7 +793,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
   const runBases = new WeakMap<HarnessManifest, RunDiffBase>();
 
   function localMakerFor(manifest: HarnessManifest, signal: AbortSignal) {
-    if (manifest.maker_agent_id !== INKLING_MAKER_ID || hasNamedMaker) return undefined;
+    if (manifest.maker_agent_id !== INKLING_MAKER_ID || hasNamedMaker(manifest.maker_agent_id)) return undefined;
     const current = localRuns.get(signal);
     if (current) return current;
     const run = { config: getConfig() };
@@ -868,10 +874,11 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     // carries; no new event kind is introduced.
     const budgetRefusal = cloudBudgetRefusal(cloudBudgetLeft(budget_left), agent.provider, "maker");
     if (budgetRefusal) return { failed: true, cost_usd: 0, failureDetail: budgetRefusal };
-    // A manifest that names a specific agent id runs that agent, not the
-    // delegate's old pin. The generic "maker" role (including the local
-    // fallback) keeps the resolver's concrete auto pick.
-    const namedAgent = manifest.maker_agent_id !== INKLING_MAKER_ID;
+    // Whether this turn is a named maker is the same question the local maker
+    // branch already answered: an enabled pool agent with the manifest's id.
+    // Asking it as a literal id comparison launched the delegate's config pin
+    // for a manifest that names the pool's enabled "maker" agent.
+    const namedAgent = hasNamedMaker(manifest.maker_agent_id);
     const thrashKey = thrashKeyFor(signal);
     // Resolve before the first side effect of the turn so a missing model is a
     // clear failure, not a CLI launch with "--model auto". The message is also

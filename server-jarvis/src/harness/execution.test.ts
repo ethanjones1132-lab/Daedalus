@@ -97,7 +97,7 @@ function setupHarness(options: HarnessFixtureOptions) {
   const state = {
     errors: options.initialErrors ?? 2,
     spawns: [] as string[],
-    makerTurns: [] as Array<{ prompt: string; round: number; agent: HarnessAgentRef; model: string; config: JarvisConfig }>,
+    makerTurns: [] as Array<{ prompt: string; round: number; agent: HarnessAgentRef; namedAgent: boolean; model: string; config: JarvisConfig }>,
     checkerPrompts: [] as Array<{ prompt: string; agent: HarnessAgentRef }>,
   };
   const store = new HarnessStore({ dbPath: ":memory:" });
@@ -119,8 +119,10 @@ function setupHarness(options: HarnessFixtureOptions) {
     return { stdout: `errors: ${state.errors}`, stderr: "", exitCode: state.errors === 0 ? 0 : 1 };
   };
 
-  const runMakerTurn: HarnessMakerTurn = async ({ prompt, round, agent, config }) => {
-    state.makerTurns.push({ prompt, round, agent, model: config.claude_cli.delegate.model, config });
+  const runMakerTurn: HarnessMakerTurn = async ({ prompt, round, agent, named_agent, config }) => {
+    state.makerTurns.push({
+      prompt, round, agent, namedAgent: named_agent, model: config.claude_cli.delegate.model, config,
+    });
     const fixPerRound = options.fixPerRound ?? 1;
     state.errors = Math.max(0, state.errors - fixPerRound);
     return {
@@ -323,16 +325,59 @@ test("a named maker turn launches the resolved agent's model instead of the dele
   expect(state.makerTurns[0]?.config.claude_cli.delegate.model).toBe("executor-model");
 });
 
-test("a named maker on the pinned delegate is refused when the checker shares that family", async () => {
-  // The pool's `maker` is the Inkling agent, so the local llama.cpp maker is
-  // displaced and this round launches the delegate's config pin. The agent's own
-  // family ("inkling") differs from that pin ("minimax"), so only the family of
-  // the model actually launched can catch the minimax checker.
+test("a manifest naming the pool's enabled maker launches that agent's model, not the delegate pin", async () => {
+  // The manifest's `maker` id is the pool's enabled Inkling agent, so it names a
+  // maker: the local llama.cpp maker is displaced and the delegate is pinned to
+  // the named agent's model rather than the configured "minimax-m3" pin.
+  const manifest = fixtureManifest({ maker_agent_id: "maker" });
+  const { state, execution } = setupHarness({ manifest });
+  const signal = new AbortController().signal;
+
+  const result = await execution.runMaker({ manifest, round: 1, signal }) as { failed?: boolean };
+
+  expect(result.failed).toBeFalsy();
+  expect(execution.localMakerModel?.({ manifest, signal })).toBeUndefined();
+  expect(state.makerTurns).toHaveLength(1);
+  expect(state.makerTurns[0]?.namedAgent).toBe(true);
+  expect(state.makerTurns[0]?.agent.model_id).toBe("Inkling-2-Mini-UD-IQ3_XXS.gguf");
+  expect(state.makerTurns[0]?.model).toBe("Inkling-2-Mini-UD-IQ3_XXS.gguf");
+  expect(state.makerTurns[0]?.config.claude_cli.delegate.model).toBe("Inkling-2-Mini-UD-IQ3_XXS.gguf");
+});
+
+test("a manifest with no named maker still launches the delegate's configured pin", async () => {
+  // No pool agent has the manifest's `maker` id, so nothing is named. The local
+  // maker is unavailable and the legacy delegate keeps the operator's pin even
+  // though the resolver's stage default is the executor agent.
+  const manifest = fixtureManifest();
+  const config = defaultConfig(ROOT);
+  config.orchestrator.allow_cloud_helpers = true;
+  const { state, execution } = setupHarness({ manifest, deps: {
+    agents: AGENTS,
+    getConfig: () => config,
+    requestMaker: async () => new Response(null, { status: 503 }),
+    makerDelegate: pinnedMakerDelegate(),
+  } });
+  const signal = new AbortController().signal;
+
+  const result = await execution.runMaker({ manifest, round: 1, signal }) as { failed?: boolean };
+
+  expect(result.failed).toBeFalsy();
+  expect(state.makerTurns).toHaveLength(1);
+  expect(state.makerTurns[0]?.namedAgent).toBe(false);
+  expect(state.makerTurns[0]?.agent.model_id).toBe("executor-model");
+  expect(state.makerTurns[0]?.model).toBe("minimax-m3");
+  expect(state.makerTurns[0]?.config.claude_cli.delegate.model).toBe("minimax-m3");
+});
+
+test("a named maker launched on its own lane is refused when the checker shares that family", async () => {
+  // The pool's `maker` is the enabled Inkling maker, so the manifest names it and
+  // the delegate is pinned to its model. A checker in the Inkling family shares
+  // the family this turn launches, so the gate refuses before any edit.
   const manifest = fixtureManifest();
   const { state, execution } = setupHarness({ manifest, deps: {
     agents: [
       { ...AGENTS[0]!, id: "maker", model_id: "Inkling-2-Mini-UD-IQ3_XXS.gguf" },
-      { ...AGENTS[1]!, model_id: "minimax/minimax-m3" },
+      { ...AGENTS[1]!, model_id: "thinkingmachines/inkling-2-small" },
     ],
   } });
 
@@ -343,7 +388,7 @@ test("a named maker on the pinned delegate is refused when the checker shares th
   expect(state.spawns).toHaveLength(0);
 });
 
-test("a checker outside the launched delegate's family still reviews the named maker's run", async () => {
+test("a checker outside the named maker's family still reviews its run", async () => {
   const manifest = fixtureManifest();
   const seen: Array<readonly string[] | undefined> = [];
   const { state, execution } = setupHarness({ manifest, deps: {
@@ -362,10 +407,12 @@ test("a checker outside the launched delegate's family still reviews the named m
   const verdict = await execution.runChecker({ manifest, signal });
 
   expect(state.makerTurns).toHaveLength(1);
+  // The named maker launched its own Inkling lane, not the delegate's config pin.
+  expect(state.makerTurns[0]?.model).toBe("Inkling-2-Mini-UD-IQ3_XXS.gguf");
   expect(verdict.passed).toBe(true);
-  // The agent's family and the pinned delegate's family are both excluded, so
-  // the checker's own cascade cannot fall back onto the maker's lane either.
-  expect(seen).toEqual([["inkling", "minimax"]]);
+  // The lane the maker actually launched is excluded, so the checker's own qwen
+  // cascade cannot fall back onto the maker's family.
+  expect(seen).toEqual([["inkling"]]);
 });
 
 test("a named maker lane that cannot serve the turn fails without launching the pinned delegate", async () => {
@@ -504,7 +551,11 @@ test("the delegate branch records the maker it actually selected", async () => {
     execution.runMaker({ manifest, round: 1, signal: new AbortController().signal }));
 
   const selected = store.getRun(runId)?.events.find((event) => event.event_type === "maker_selected");
-  expect(selected?.payload).toMatchObject({ round: 1, provider: "claude_cli", model_id: "minimax-m3" });
+  // The pool's enabled `maker` is the named maker, so that agent's model is the
+  // lane the delegate branch launches and records.
+  expect(selected?.payload).toMatchObject({
+    round: 1, provider: "claude_cli", model_id: "Inkling-2-Mini-UD-IQ3_XXS.gguf",
+  });
 });
 
 describe("harness execution", () => {
@@ -855,11 +906,17 @@ describe("harness execution", () => {
     test("resolves an auto delegate model to a concrete id before the maker turn", async () => {
       const manifest = fixtureManifest();
       const autoConfig = defaultConfig();
+      autoConfig.orchestrator.allow_cloud_helpers = true;
       autoConfig.claude_cli.delegate.model = "auto";
       const probes: string[] = [];
       const { state, execution } = setupHarness({
         manifest,
         deps: {
+          // No pool agent has the manifest's maker id, so there is no named maker
+          // and this pins the generic role's own delegate resolution.
+          agents: AGENTS,
+          getConfig: () => autoConfig,
+          requestMaker: async () => new Response(null, { status: 503 }),
           makerDelegate: {
             config: () => autoConfig,
             isAvailable: async (config) => {
@@ -883,11 +940,17 @@ describe("harness execution", () => {
     test("fails clearly instead of launching when no delegate model is available", async () => {
       const manifest = fixtureManifest();
       const autoConfig = defaultConfig();
+      autoConfig.orchestrator.allow_cloud_helpers = true;
       autoConfig.claude_cli.delegate.model = "auto";
       const probes: string[] = [];
       const { state, execution } = setupHarness({
         manifest,
         deps: {
+          // No named maker: the generic role resolves through the delegate's
+          // candidates, and none of them can serve this turn.
+          agents: AGENTS,
+          getConfig: () => autoConfig,
+          requestMaker: async () => new Response(null, { status: 503 }),
           makerDelegate: {
             config: () => autoConfig,
             isAvailable: async (config) => {
@@ -908,16 +971,19 @@ describe("harness execution", () => {
 
     test("passes a concrete delegate pin through without probing", async () => {
       const manifest = fixtureManifest();
+      const pinConfig = defaultConfig();
+      pinConfig.orchestrator.allow_cloud_helpers = true;
+      pinConfig.claude_cli.delegate.model = "deepseek-v4-pro";
       let probes = 0;
       const { state, execution } = setupHarness({
         manifest,
         deps: {
+          // No named maker: the legacy path must keep the operator's pin.
+          agents: AGENTS,
+          getConfig: () => pinConfig,
+          requestMaker: async () => new Response(null, { status: 503 }),
           makerDelegate: {
-            config: () => {
-              const cfg = defaultConfig();
-              cfg.claude_cli.delegate.model = "deepseek-v4-pro";
-              return cfg;
-            },
+            config: () => pinConfig,
             isAvailable: async () => {
               probes += 1;
               return false;
