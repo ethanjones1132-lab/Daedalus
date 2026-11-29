@@ -117,4 +117,50 @@ describe("clean-success counter parsing", () => {
       expect(commandById(commandId).parse("", "", 0).ok, `${commandId} must not infer zero`).toBe(false);
     }
   });
+
+  test("an unrecognised summary on exit 0 is not zero for test commands", () => {
+    // Only the documented zero-on-clean-exit commands may infer zero. A test
+    // runner that exits 0 without printing a summary is still "not parsed".
+    for (const commandId of ["bun_test", "vitest_run", "cargo_test"]) {
+      const result = commandById(commandId).parse("All checks finished with nothing to report.", "", 0);
+      expect(result.ok, `${commandId} must not infer zero from an unrecognised summary`).toBe(false);
+    }
+  });
+
+  test("a timeout still fails even when a zero-fail summary is present", () => {
+    const stdout = [" 1 pass", " 0 fail", "Ran 1 test across 1 file."].join("\n");
+    expect(commandById("bun_test").parse(stdout, "command timed out", 0).ok).toBe(false);
+  });
+});
+
+/**
+ * Both runners print their own summary grammar: Bun uses indented
+ * ` 12 pass` / ` 1 fail` counts, vitest uses `Tests  3 failed | 9 passed (12)`
+ * after a separate `Test Files` line. These tests pin the real summary lines so
+ * a required test sensor can reach zero and a run can stop `passed`.
+ */
+describe("test runner summary parsing", () => {
+  test("bun_test parses a clean ` 0 fail` summary to 0", () => {
+    const stdout = [" 12 pass", " 0 fail", "Ran 12 tests across 3 files."].join("\n");
+    expect(commandById("bun_test").parse(stdout, "", 0)).toEqual({ ok: true, counter: 0 });
+  });
+
+  test("bun_test parses a ` 2 fail` summary to 2", () => {
+    const stdout = [" 7 pass", " 2 fail", "Ran 9 tests across 3 files."].join("\n");
+    expect(commandById("bun_test").parse(stdout, "", 1)).toEqual({ ok: true, counter: 2 });
+  });
+
+  test("vitest_run parses `Tests  3 failed | 9 passed (12)` to 3, not the file count", () => {
+    const stdout = [
+      " Test Files  1 failed | 2 passed (3)",
+      "      Tests  3 failed | 9 passed (12)",
+      "   Start at  10:00:00",
+    ].join("\n");
+    expect(commandById("vitest_run").parse(stdout, "", 1)).toEqual({ ok: true, counter: 3 });
+  });
+
+  test("vitest_run parses a clean `Tests  12 passed (12)` summary to 0", () => {
+    const stdout = [" Test Files  3 passed (3)", "      Tests  12 passed (12)"].join("\n");
+    expect(commandById("vitest_run").parse(stdout, "", 0)).toEqual({ ok: true, counter: 0 });
+  });
 });

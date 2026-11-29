@@ -22,12 +22,45 @@ export interface HarnessCommand {
   parse(stdout: string, stderr: string, exitCode: number): CounterParseResult;
 }
 
+/** Map a test runner's own summary block to a failure count, if present.
+ *
+ * Bun closes a run with indented count lines (` 12 pass` / ` 1 fail`) and
+ * vitest prints `Tests  3 failed | 9 passed (12)` *after* a separate
+ * `Test Files  1 failed | 2 passed (3)` line. The vitest line must win over
+ * the file line, which is why this runs before the generic "N failed" pattern.
+ * Neither runner is zero-on-clean-exit: the zero here comes from an explicit
+ * ` 0 fail` or `Tests  N passed (N)` summary, never from the exit code.
+ */
+function parseRunnerSummary(combined: string): number | undefined {
+  // Bun only. Requiring the sibling `pass` line keeps unrelated output (e.g.
+  // cargo's `0 failed`) from being read as a Bun summary.
+  if (/^[ \t]*\d+[ \t]+pass\b/im.test(combined)) {
+    const bunFail = combined.match(/^[ \t]*(\d+)[ \t]+fail\b/im);
+    if (bunFail) return Number(bunFail[1]);
+  }
+
+  // Vitest's `Tests` line, not its `Test Files` line.
+  const vitestTests = combined.match(/^[ \t]*Tests[ \t]+\d+[^\n]*/im);
+  if (vitestTests) {
+    const failed = vitestTests[0].match(/\b(\d+)[ \t]+failed\b/i);
+    if (failed) return Number(failed[1]);
+    if (/\b\d+[ \t]+(?:passed|skipped|todo)\b/i.test(vitestTests[0])) return 0;
+  }
+
+  return undefined;
+}
+
 function parseCounter(stdout: string, stderr: string, exitCode: number): CounterParseResult {
   const combined = `${stdout}\n${stderr}`;
   if (/\b(?:TIMEOUT|timed out|timeout)\b/i.test(combined)) {
     return { ok: false, error: "command output indicates timeout" };
   }
   if (!combined.trim()) return { ok: false, error: "command produced no counter output" };
+
+  // A runner's explicit summary outranks loose "N errors" diagnostics, because
+  // a failing test run can also print an error tally that is not the test count.
+  const runnerCounter = parseRunnerSummary(combined);
+  if (runnerCounter !== undefined) return { ok: true, counter: runnerCounter };
 
   // Accept only explicit machine-readable-ish summaries. An absent summary is
   // not a zero: callers must never infer success from an exit code alone.
