@@ -429,6 +429,27 @@ test("a longer caller deadline does not extend the switchable engine's wall budg
   expect(admittedUntil).toBe(100 + 1_800_000);
 });
 
+test("legacy runs honor a supplied max_ms budget without a caller deadline", async () => {
+  let time = 100;
+  let admittedUntil: number | undefined;
+  let makerBudgetLeft: number | undefined;
+  const { input } = setup({
+    now: () => time,
+    budget: { max_rounds: 5, max_ms: 25, max_cloud_usd: 0.50 },
+    admission: { acquire: async ({ deadlineAt }) => { admittedUntil = deadlineAt; return { release() {} }; } },
+    runMaker: async ({ budget_left }) => {
+      makerBudgetLeft = budget_left?.max_ms;
+      time += 26;
+    },
+  });
+  input.legacyWorker = true;
+  const result = await runEngine(input);
+
+  expect(makerBudgetLeft).toBe(25);
+  expect(admittedUntil).toBe(125);
+  expect(result).toMatchObject({ stop_reason: "deadline", rounds: 1 });
+});
+
 test("each round's round_metrics mirrors its maker turn's usage without charging it twice", async () => {
   let call = 0;
   const { input, store } = setup({

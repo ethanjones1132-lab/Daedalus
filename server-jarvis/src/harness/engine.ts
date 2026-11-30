@@ -169,7 +169,7 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
   }
   const callerDeadline = Math.min(input.deadline_ms ?? Infinity, MAX_DEADLINE_MS);
   const engineDeadline = Math.min(budget.max_ms, MAX_DEADLINE_MS);
-  const deadlineMs = legacyWorker ? Math.min(input.deadline_ms ?? DEFAULT_RUN_BUDGET.max_ms, MAX_DEADLINE_MS) :
+  const deadlineMs = legacyWorker ? Math.min(input.deadline_ms ?? budget.max_ms, engineDeadline) :
     Math.min(callerDeadline, engineDeadline);
   const deadlineAt = startedAt + deadlineMs;
   if (!Number.isFinite(deadlineAt) || deadlineAt <= startedAt) throw new Error("deadline_ms must be a positive finite duration");
