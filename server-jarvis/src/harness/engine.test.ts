@@ -202,6 +202,32 @@ test("checker spend under the cap leaves the run passed and still records the sp
   expect(store.getRun(result.run_id)?.cost_usd).toBeCloseTo(0.15);
 });
 
+test("a maker round that crosses the cloud cap persists its sensor evidence and metrics before stopping", async () => {
+  let sensors = 0;
+  let control!: EngineControl;
+  const { input, store } = setup({
+    sensors: async () => { sensors++; return failing; },
+    runMaker: async () => ({ cost_usd: 0.60, tool_calls: 2 }),
+  });
+  input.manifest.max_cost_usd = 0.5;
+  const result = await runEngine({ ...input, onControl: (value) => { control = value; } });
+
+  expect(result).toMatchObject({ stop_reason: "budget_exceeded", rounds: 1 });
+  expect(sensors).toBe(1);
+  expect(control.state().budget_left.max_cloud_usd).toBe(0);
+  const run = store.getRun(result.run_id);
+  expect(run?.cost_usd).toBeCloseTo(0.60);
+  expect(run?.rounds).toHaveLength(1);
+  expect(run?.rounds[0]?.counter_vector).toEqual({ tests: 3 });
+  expect(run?.rounds[0]?.sensor_results).toMatchObject([
+    { sensor_id: "tests", status: "failed", counter: 3, exit_code: 1 },
+  ]);
+  expect(run?.events.filter((event) => event.event_type === "round_metrics").map((event) => event.payload))
+    .toEqual([{ round: 1, tool_calls: 2, cost_usd: 0.60 }]);
+  expect(run?.events.find((event) => event.event_type === "stopped")?.payload)
+    .toMatchObject({ stop_reason: "budget_exceeded", rounds: 1, cost_usd: 0.60 });
+});
+
 test("an already-reached cap prevents the next checker call", async () => {
   let makers = 0;
   let checks = 0;

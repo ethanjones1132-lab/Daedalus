@@ -410,8 +410,6 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       // A maker that says it cannot continue is the run's own stuck report; the
       // ladder treats it as evidence rather than silently ignoring the turn.
       if (escalations && maker?.continue === false) reportSelfReportedStuck(run.id);
-      const exhausted = legacyWorker ? undefined : spendStop();
-      if (exhausted) { reason = exhausted; break; }
 
       let batch: HarnessSensorBatch;
       try { batch = await wait(input.sensors({ manifest, signal: abort.signal })); }
@@ -420,8 +418,8 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       // model call, so the cap is checked against it before the next call.
       const sensorCost = batch.cost_usd;
       if (typeof sensorCost === "number" && Number.isFinite(sensorCost) && sensorCost > 0) chargeReported(sensorCost);
-      const afterSensors = elapsedStop() ?? spendStop();
-      if (afterSensors) { reason = afterSensors; break; }
+      const afterSensorsElapsed = elapsedStop();
+      if (afterSensorsElapsed) { reason = afterSensorsElapsed; break; }
       lastSensors = batch;
       const round = store.appendRound({ run_id: run.id, round_number: rounds, counter_vector: batch.counter_vector });
       // The round's own usage record, written beside the round row so a run's
@@ -435,6 +433,10 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
         store.appendSensorResult({ run_id: run.id, round_id: round.id, sensor_id: result.sensor_id, status,
           counter: result.counter, exit_code: result.exit_code ?? null, stdout: result.stdout ?? "", stderr: result.stderr ?? "" });
       }
+      // Complete the round's durable evidence before stopping for spend. This
+      // includes spend reported by either the maker or the sensor pass.
+      const exhausted = legacyWorker ? undefined : spendStop();
+      if (exhausted) { reason = exhausted; break; }
       if (batch.sensors.some((result) => result.status === "unapproved")) { reason = "approval_denied"; break; }
       const focused = focus ? {
         sensors: batch.sensors.filter((result) => focus.has(result.sensor_id)),
