@@ -324,7 +324,7 @@ const FREE_ZEN_MODEL_IDS = new Set([
  */
 const rolloutLocalOnlyAls = new AsyncLocalStorage<boolean>();
 
-/** Run `fn` with every stage forced onto local Ollama models. */
+/** Run `fn` with every stage forced onto local Ollama/vLLM models. */
 export function runRolloutLocalOnly<T>(fn: () => T): T {
   return rolloutLocalOnlyAls.run(true, fn);
 }
@@ -334,7 +334,7 @@ function isRolloutLocalOnly(): boolean {
 }
 
 /**
- * M1b: stages that prefer a healthy local Ollama lane before remote free/Go.
+ * M1b: stages that prefer a healthy local lane before remote free/Go.
  * Planner and reviewer are reasoning-light enough for the resident qwen-class
  * models; executor/synthesizer stay remote-first (tool-heavy / user-visible).
  *
@@ -396,6 +396,7 @@ export function orchestrationRoutingTier(agent: OrchestratorAgent): number {
   if (agent.billing_tier === "go") return 1;
   if (
     agent.provider === "ollama" ||
+    agent.provider === "vllm" ||
     (agent.provider === "openrouter" && (agent.model_id === "openrouter/free" || agent.model_id.endsWith(":free"))) ||
     (agent.provider === "opencode_zen" && (FREE_ZEN_MODEL_IDS.has(agent.model_id) || agent.model_id.endsWith("-free")))
   ) {
@@ -534,9 +535,11 @@ export class AgentPool {
     // preference alone leaves them eligible here. Applied before tier selection
     // so the active tier is computed from local candidates only.
     if (isRolloutLocalOnly()) {
-      const localOnly = candidates.filter((agent) => agent.provider === "ollama");
-      // Never empty the pool: if no local agent survived (Ollama unavailable,
-      // all excluded), fall through to normal selection rather than returning
+      const localOnly = candidates.filter((agent) =>
+        agent.provider === "ollama" || agent.provider === "vllm"
+      );
+      // Never empty the pool: if no local agent survived (local inference
+      // unavailable, all excluded), fall through to normal selection rather than returning
       // undefined and silently skipping the stage. The rollout will be slower
       // and non-free, which the caller can detect, instead of vanishing.
       if (localOnly.length > 0) candidates = localOnly;
@@ -607,9 +610,9 @@ export class AgentPool {
   }
 
   /**
-   * M1b helper: pick the preferred local Ollama agent for a stage.
-   * Order: stage-pinned ollama agent (operator config), then preferred model
-   * list order, then any remaining ollama agent. Returns undefined when no
+   * M1b helper: pick the preferred local agent for a stage.
+   * Order: stage-pinned local agent (operator config), then preferred model
+   * list order, then any remaining local agent. Returns undefined when no
    * local candidate remains (caller falls through to remote ranking).
    */
   private pickPreferredLocal(
@@ -617,7 +620,9 @@ export class AgentPool {
     stage: string,
     selection: AgentSelectionOptions,
   ): OrchestratorAgent | undefined {
-    const locals = candidates.filter((agent) => agent.provider === "ollama");
+    const locals = candidates.filter((agent) =>
+      agent.provider === "ollama" || agent.provider === "vllm"
+    );
     if (locals.length === 0) return undefined;
     const stagePinned = locals.find((agent) => agent.default_for.includes(stage));
     if (stagePinned) return stagePinned;

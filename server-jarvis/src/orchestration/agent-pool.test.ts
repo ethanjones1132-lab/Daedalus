@@ -1100,6 +1100,18 @@ describe("orchestrationRoutingTier — local ollama lane", () => {
     expect(orchestrationRoutingTier(localAgent)).toBe(0);
   });
 
+  test("a self-hosted vLLM agent is tier 0 alongside Ollama", () => {
+    const localAgent: OrchestratorAgent = {
+      id: "vllm-local",
+      provider: "vllm",
+      model_id: "qwen-local",
+      capabilities: { code: 0.7, reasoning: 0.7, speed: 0.9, cost: 1, json_reliability: 0.75 },
+      default_for: [],
+      enabled: true,
+    };
+    expect(orchestrationRoutingTier(localAgent)).toBe(0);
+  });
+
   test("an ollama default_for pin is actually selected alongside enabled remote free-tier agents", () => {
     // Direct regression pin for the live incident above: with a mixed pool
     // of remote free-tier agents (no stage pin) and one local ollama agent
@@ -1215,6 +1227,31 @@ describe("M1b preferLocalForStage + local-first pick", () => {
     });
     expect(withLocal?.provider).toBe("ollama");
     expect(withLocal?.model_id).toBe("qwen3:8b");
+  });
+
+  test("a pinned self-hosted vLLM agent participates in local-first selection", () => {
+    const pool = new AgentPool([
+      {
+        id: "remote-reviewer",
+        provider: "openrouter",
+        model_id: "openrouter/free",
+        capabilities: { code: 0.78, reasoning: 0.96, speed: 0.42, cost: 1, json_reliability: 0.88 },
+        default_for: ["reviewer"],
+        enabled: true,
+      },
+      {
+        id: "vllm-reviewer",
+        provider: "vllm",
+        model_id: "qwen-local",
+        capabilities: { code: 0.7, reasoning: 0.7, speed: 0.9, cost: 1, json_reliability: 0.75 },
+        default_for: ["reviewer"],
+        enabled: true,
+      },
+    ]);
+    expect(pool.pickFor("reviewer", "code_review", undefined, {
+      ollamaAvailable: true,
+      localModels: [],
+    })?.id).toBe("vllm-reviewer");
   });
 
   test("executor and synthesizer ignore ollamaAvailable (no local-first)", () => {
@@ -1539,6 +1576,30 @@ describe("rollout local-only routing", () => {
     });
   });
 
+  test("self-hosted vLLM stays eligible and remote agents are filtered in rollout mode", () => {
+    const pool = new AgentPool([
+      {
+        id: "remote-executor",
+        provider: "openrouter",
+        model_id: "openrouter/free",
+        capabilities: { code: 0.9, reasoning: 0.9, speed: 0.9, cost: 1, json_reliability: 0.9 },
+        default_for: ["executor"],
+        enabled: true,
+      },
+      {
+        id: "vllm-executor",
+        provider: "vllm",
+        model_id: "qwen-local",
+        capabilities: { code: 0.7, reasoning: 0.7, speed: 0.9, cost: 1, json_reliability: 0.75 },
+        default_for: ["executor"],
+        enabled: true,
+      },
+    ]);
+    runRolloutLocalOnly(() => {
+      expect(pool.pickFor("executor", "refactor")?.id).toBe("vllm-executor");
+    });
+  });
+
   test("free-tier remote still wins outside a rollout (no behavior change)", () => {
     const pool = new AgentPool(mixed);
     // executor/synthesizer are deliberately NOT in preferLocalForStage's set,
@@ -1568,4 +1629,3 @@ describe("rollout local-only routing", () => {
     expect(preferLocalForStage("executor")).toBe(false);
   });
 });
-
