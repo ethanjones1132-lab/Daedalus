@@ -62,6 +62,9 @@ pub enum UserMemoryOperation {
 
 const PREFIX_SAVE_COLON: &str = "remember:";
 const PREFIX_SAVE_THAT: &str = "remember that";
+const PREFIX_SAVE_PLEASE: &str = "please remember";
+const PREFIX_SAVE_CAN_YOU: &str = "can you remember";
+const PREFIX_SAVE_COULD_YOU: &str = "could you remember";
 const PREFIX_CONSTRAINT: &str = "constraint:";
 const PREFIX_DECISION: &str = "decision:";
 const PREFIX_CORRECT: &str = "correct memory ";
@@ -75,10 +78,13 @@ const SOURCE_CORRECTION: &str = "explicit_correction";
 const SOURCE_FORGET: &str = "explicit_forget";
 const SOURCE_ACCEPTED_PROPOSAL: &str = "accepted_proposal";
 
-fn directive_prefixes() -> [&'static str; 7] {
+fn directive_prefixes() -> [&'static str; 10] {
     [
         PREFIX_SAVE_COLON,
         PREFIX_SAVE_THAT,
+        PREFIX_SAVE_PLEASE,
+        PREFIX_SAVE_CAN_YOU,
+        PREFIX_SAVE_COULD_YOU,
         PREFIX_CONSTRAINT,
         PREFIX_DECISION,
         PREFIX_CORRECT,
@@ -246,6 +252,98 @@ fn slice_after<'a>(message: &'a str, prefix_len: usize) -> &'a str {
     message.get(prefix_len..).unwrap_or("")
 }
 
+fn strip_message_prefix<'a>(message: &'a str, prefix: &str) -> Option<&'a str> {
+    let actual = message.get(..prefix.len())?;
+    if !actual.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = message.get(prefix.len()..)?;
+    if rest.is_empty()
+        || rest
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_whitespace() || next == ':')
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn strip_word_prefix<'a>(value: &'a str, word: &str) -> Option<&'a str> {
+    let actual = value.get(..word.len())?;
+    if !actual.eq_ignore_ascii_case(word) {
+        return None;
+    }
+    let rest = value.get(word.len()..)?;
+    if rest.is_empty()
+        || rest
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_whitespace() || next == ':')
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn strip_remember_markers(rest: &str) -> &str {
+    let mut rest = rest.trim_start();
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        rest = after_colon.trim_start();
+    }
+    if let Some(after_that) = strip_word_prefix(rest, "that") {
+        rest = after_that.trim_start();
+    }
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        rest = after_colon.trim_start();
+    }
+    rest
+}
+
+/// `(payload, polite)`: polite forms are also how people ask questions and give
+/// task instructions, so only they get the extra checks.
+fn explicit_remember_payload(message: &str) -> Option<(&str, bool)> {
+    for prefix in [
+        PREFIX_SAVE_PLEASE,
+        PREFIX_SAVE_CAN_YOU,
+        PREFIX_SAVE_COULD_YOU,
+    ] {
+        if let Some(rest) = strip_message_prefix(message, prefix) {
+            return Some((strip_remember_markers(rest), true));
+        }
+    }
+    if message
+        .get(..PREFIX_SAVE_COLON.len())
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(PREFIX_SAVE_COLON))
+    {
+        return Some((slice_after(message, PREFIX_SAVE_COLON.len()).trim_start(), false));
+    }
+    strip_message_prefix(message, PREFIX_SAVE_THAT)
+        .map(|rest| (strip_remember_markers(rest), false))
+}
+
+fn task_reminder_payload(payload: &str) -> bool {
+    let payload = payload.trim_start().to_lowercase();
+    payload == "to" || payload.starts_with("to ")
+}
+
+fn recollection_question(payload: &str, message: &str) -> bool {
+    if message.contains('?') {
+        return true;
+    }
+    let first_word: String = payload
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphabetic())
+        .collect();
+    matches!(
+        first_word.to_lowercase().as_str(),
+        "when" | "what" | "where" | "who" | "why" | "how" | "whether"
+    )
+}
+
 /// Parse exactly one whole trimmed user message. Ordinary conversational text
 /// returns `Ok(None)`; malformed, quoted, multiple, hypothetical, or vague
 /// directive attempts return `Some(Pending)` with no mutation authority.
@@ -269,21 +367,13 @@ pub fn parse_user_memory_operation(
         });
     }
 
-    if lower.starts_with(PREFIX_SAVE_COLON) {
-        return Ok(Some(build_save(
-            turn,
-            SOURCE_REMEMBER,
-            slice_after(message, PREFIX_SAVE_COLON.len()),
-            &lower,
-        )));
-    }
-    if lower.starts_with(PREFIX_SAVE_THAT) {
-        return Ok(Some(build_save(
-            turn,
-            SOURCE_REMEMBER,
-            slice_after(message, PREFIX_SAVE_THAT.len()),
-            &lower,
-        )));
+    if let Some((payload, polite)) = explicit_remember_payload(message) {
+        // "please remember to run the tests" and "can you remember what we did"
+        // are ordinary conversation, not memory requests.
+        if polite && (task_reminder_payload(payload) || recollection_question(payload, message)) {
+            return Ok(None);
+        }
+        return Ok(Some(build_save(turn, SOURCE_REMEMBER, payload, &lower)));
     }
     if lower.starts_with(PREFIX_CONSTRAINT) {
         return Ok(Some(build_save(
@@ -360,6 +450,186 @@ pub fn parse_user_memory_operation(
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jarvis::memory::turn::{MemoryRecallStatus, MemoryTurnState};
+    use rusqlite::Connection;
+
+    fn fixture_turn(user_message: &str) -> PersistedMemoryTurn {
+        PersistedMemoryTurn {
+            turn_id: "turn-test".to_string(),
+            preparation_id: None,
+            session_id: "session-test".to_string(),
+            source_message_id: "message-test".to_string(),
+            user_message: user_message.to_string(),
+            message_hash: "message-hash".to_string(),
+            scope: MemoryScope {
+                kind: MemoryScopeKind::User,
+                agent_id: String::new(),
+                project_root: None,
+            },
+            include_user_scope: false,
+            effective_workspace: None,
+            store_revision: 0,
+            selected: Vec::new(),
+            applied_selected_ids: Vec::new(),
+            app_instance_id: "app-test".to_string(),
+            bun_instance_id: None,
+            state: MemoryTurnState::Started,
+            recall_status: MemoryRecallStatus::Ready,
+            error_code: None,
+            prepared_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: "2026-01-01T00:02:00Z".to_string(),
+            started_at: None,
+            finished_at: None,
+            terminal_status: None,
+            run_id: None,
+            runtime_evidence: Vec::new(),
+            revalidation: Default::default(),
+        }
+    }
+
+    fn parsed_operation(message: &str) -> Option<UserMemoryOperation> {
+        parse_user_memory_operation(&fixture_turn(message)).expect("parse memory operation")
+    }
+
+    #[test]
+    fn accepts_polite_explicit_remember_forms_at_message_start() {
+        let cases = [
+            ("remember: I prefer dark mode", "I prefer dark mode"),
+            ("remember that I prefer dark mode", "I prefer dark mode"),
+            ("please remember I prefer dark mode", "I prefer dark mode"),
+            (
+                "please remember that I prefer dark mode",
+                "I prefer dark mode",
+            ),
+            ("please remember: I prefer dark mode", "I prefer dark mode"),
+            ("can you remember I prefer dark mode", "I prefer dark mode"),
+            (
+                "can you remember that I prefer dark mode",
+                "I prefer dark mode",
+            ),
+            ("can you remember: I prefer dark mode", "I prefer dark mode"),
+            (
+                "could you remember I prefer dark mode",
+                "I prefer dark mode",
+            ),
+            (
+                "could you remember that I prefer dark mode",
+                "I prefer dark mode",
+            ),
+            (
+                "could you remember: I prefer dark mode",
+                "I prefer dark mode",
+            ),
+        ];
+
+        for (message, expected) in cases {
+            match parsed_operation(message) {
+                Some(UserMemoryOperation::Save { draft, source }) => {
+                    assert_eq!(draft.content, expected, "message: {message}");
+                    assert_eq!(source, SOURCE_REMEMBER, "message: {message}");
+                }
+                other => panic!("expected explicit save for {message:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_questions_recollections_and_later_quoted_directives_uncaptured() {
+        let messages = [
+            "do you remember my favorite color is blue?",
+            "remember when we started the project?",
+            "I can't remember what color it was",
+            "can you remember I prefer dark mode?",
+            "please remember when we started the project?",
+            "Here is the pasted note:\nplease remember my password is secret",
+            "This quote says: \"please remember my favorite color is blue\"",
+            "\"please remember my favorite color is blue\"",
+        ];
+
+        for message in messages {
+            assert!(
+                !matches!(
+                    parsed_operation(message),
+                    Some(UserMemoryOperation::Save { .. })
+                ),
+                "must not save non-directive or quoted text: {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn treats_remember_to_as_a_task_instruction_not_a_memory_fact() {
+        for message in [
+            "please remember to run the tests",
+            "can you remember what we did yesterday",
+        ] {
+            assert!(parsed_operation(message).is_none(), "message: {message}");
+        }
+        assert!(!matches!(
+            parsed_operation("remember to run the tests"),
+            Some(UserMemoryOperation::Save { .. })
+        ));
+    }
+
+    #[test]
+    fn the_original_forms_still_save_facts_that_contain_a_question_mark() {
+        for message in [
+            "remember: always ask are you sure? before deleting",
+            "remember that the file is called who?.txt",
+        ] {
+            assert!(
+                matches!(
+                    parsed_operation(message),
+                    Some(UserMemoryOperation::Save { .. })
+                ),
+                "message: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_looking_facts_in_polite_forms_are_blocked_without_a_memory_write() {
+        let messages = [
+            "please remember that my api_key is sk-live-example",
+            "can you remember my access_token is abcdef0123456789",
+            "could you remember password: hunter2",
+            "please remember my password is hunter2",
+        ];
+
+        for (index, message) in messages.into_iter().enumerate() {
+            let turn = fixture_turn(message);
+            let operation = parse_user_memory_operation(&turn)
+                .expect("parse secret-like remember request")
+                .expect("explicit remember operation");
+            let conn = Connection::open_in_memory().expect("open in-memory database");
+            crate::db::run_migrations(&conn).expect("run migrations");
+            let receipts = execute_capture_operation(
+                &conn,
+                &turn,
+                &Some(operation),
+                &format!("turn-test/user/{index}"),
+                Utc::now(),
+            )
+            .expect("secret-like content is an admission refusal, not a storage error");
+
+            assert_eq!(receipts.len(), 1, "message: {message}");
+            assert_eq!(
+                receipts[0].status,
+                CaptureOperationStatus::Blocked,
+                "message: {message}"
+            );
+            assert_eq!(receipts[0].memory_id, None, "message: {message}");
+            let saved_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memory", [], |row| row.get(0))
+                .expect("count saved memories");
+            assert_eq!(saved_count, 0, "message: {message}");
+        }
+    }
 }
 
 // ── Canonical hashing ───────────────────────────────────────────────────────

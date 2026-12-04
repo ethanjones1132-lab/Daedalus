@@ -147,5 +147,5 @@ export function configuredInferenceFacts(cfg: JarvisConfig): { backend: BackendT
 
 export function runtimeFactsSystemMessage(cfg: JarvisConfig): string {
   const { backend, selectedModel } = configuredInferenceFacts(cfg);
-  return `Runtime facts: the active inference backend is ${backend}; the configured selected model is ${selectedModel || "unspecified"}. Do not claim a different backend or model unless the user explicitly supplies one.`;
+  return `Runtime facts: the active inference backend is ${backend}; the configured selected model is ${selectedModel || "unspecified"}. Do not claim a different backend or model unless the user explicitly supplies one. Explicit memory capture: the app handles requests to remember facts after inference and reports its own capture result. Do not claim that a fact was saved or refused. Do not say you cannot remember facts; briefly acknowledge the request and leave the outcome to the app.`;
 }
