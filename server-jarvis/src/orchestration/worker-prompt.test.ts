@@ -2,8 +2,18 @@ import { describe, expect, test } from "bun:test";
 import { countTokens } from "../tokens";
 import { PROMOTED_SKILL_BLOCK_BUDGET_TOKENS } from "../intelligence/skill-resolver";
 import { hashInstruction, resolveStagePrompt } from "./worker-prompt";
+import { loadPrompt } from "./prompt-loader";
 
 describe("resolveStagePrompt", () => {
+  test("worker prompts never instruct the model to expose internal persistence notes", () => {
+    for (const name of ["modes/planner.md", "modes/reviewer.md", "modes/synthesizer.md"]) {
+      const prompt = loadPrompt(name);
+      expect(prompt, name).not.toContain("> **Memory note:**");
+      expect(prompt, name).not.toContain("Otherwise include them in your response");
+    }
+    expect(loadPrompt("modes/synthesizer.md")).toContain("Do not mention or reproduce it in the user-facing response");
+  });
+
   test("returns static prompt when no worker instructions exist", () => {
     expect(resolveStagePrompt("planner", "BASE PROMPT")).toBe("BASE PROMPT");
   });
