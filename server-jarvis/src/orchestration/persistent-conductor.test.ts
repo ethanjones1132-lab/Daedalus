@@ -411,6 +411,77 @@ describe("PersistentConductor", () => {
     expect(body?.min_p).toBe(0);
   });
 
+  test("uses the selected local llama.cpp model when the configured conductor model is missing", async () => {
+    let body: Record<string, any> | undefined;
+    (globalThis as any).fetch = async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "http://127.0.0.1:8080/v1/models") {
+        return Response.json({ data: [{ id: "selected-local.gguf" }] });
+      }
+      if (url === "http://127.0.0.1:8080/v1/chat/completions") {
+        body = JSON.parse(String(init?.body ?? "{}"));
+        return Response.json({ choices: [{ message: { role: "assistant", content: '{"task_type":"general","pipeline":["synthesizer"],"topology":"linear","context":{"needs_workspace_inspection":false,"needs_memory":true,"estimated_complexity":"low"},"coordinator_rationale":"local fallback"}' } }] });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const cfg = llamaCppConfig();
+    cfg.orchestrator.conductor.model = "deleted-qwen.gguf";
+    cfg.llama_cpp.model = "selected-local.gguf";
+    const conductor = new PersistentConductor(() => cfg);
+    const result = await conductor.routeTurn({
+      sessionId: "llama-missing-conductor-model",
+      request: "hello",
+      turnNumber: 1,
+    });
+
+    expect(body?.model).toBe("selected-local.gguf");
+    expect(result.model).toBe("selected-local.gguf");
+    expect(cfg.orchestrator.conductor.model).toBe("deleted-qwen.gguf");
+  });
+
+  test("does not retry llama.cpp inference until a usable model appears in the model list", async () => {
+    let servedModels: string[] = [];
+    let modelListCalls = 0;
+    let inferenceCalls = 0;
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    (globalThis as any).fetch = async (input: string | URL) => {
+      const url = String(input);
+      if (url === "http://127.0.0.1:8080/v1/models") {
+        modelListCalls += 1;
+        return Response.json({ data: servedModels.map((id) => ({ id })) });
+      }
+      if (url === "http://127.0.0.1:8080/v1/chat/completions") {
+        inferenceCalls += 1;
+        return Response.json({ choices: [{ message: { role: "assistant", content: "ready" } }] });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    try {
+      const cfg = llamaCppConfig();
+      cfg.orchestrator.conductor.model = "deleted-qwen.gguf";
+      cfg.llama_cpp.model = "also-missing.gguf";
+      const conductor = new PersistentConductor(() => cfg);
+
+      await expect(conductor.warmUp()).rejects.toThrow(/no usable local model/i);
+      await expect(conductor.warmUp()).rejects.toThrow(/no usable local model/i);
+      expect(inferenceCalls).toBe(0);
+      expect(modelListCalls).toBe(2);
+      expect(warnings.filter((line) => line.includes("no usable local model"))).toHaveLength(1);
+
+      servedModels = ["newly-loaded-local.gguf"];
+      await conductor.warmUp();
+
+      expect(inferenceCalls).toBe(1);
+      expect(cfg.orchestrator.conductor.model).toBe("deleted-qwen.gguf");
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
   test("applies comparison generation settings to the final llama.cpp route body", async () => {
     let body: Record<string, any> | undefined;
     (globalThis as any).fetch = async (input: string | URL, init?: RequestInit) => {

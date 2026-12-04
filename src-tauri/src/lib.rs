@@ -1238,22 +1238,13 @@ fn spawn_claude_cli_proxy_child(
     let mut child = match process_lifecycle::spawn_managed(&mut command) {
         Ok(c) => c,
         Err(e) => {
-            log::error!(
-                target: "jarvis::startup",
-                "claude_cli_proxy spawn failed: {e} (interpreter={:?} {:?}, script={}, source={:?}, model={model})",
+            return Err(format!(
+                "Claude proxy spawn failed: {e} (interpreter={:?} {:?}, script={}, source={:?}, model={model})",
                 py.program,
                 py.prefix_args,
                 script.path.display(),
                 script.kind,
-            );
-            eprintln!(
-                "[Jarvis] claude_cli_proxy spawn failed: {e} (interpreter={:?} {:?}, script={}, source={:?}, model={model})",
-                py.program,
-                py.prefix_args,
-                script.path.display(),
-                script.kind,
-            );
-            return Err(format!("Claude proxy spawn failed: {e}"));
+            ));
         }
     };
     bind_child_stdio_logs(&mut child, stdout_log, stderr_log);
