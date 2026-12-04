@@ -33,7 +33,7 @@ export function protectLocalApi(token: string, route: (req: Request, path: strin
     if (origin !== null) cors.set("Access-Control-Allow-Origin", origin);
     // A browser preflight cannot carry credentials. This branch never routes.
     if (req.method === "OPTIONS" && origin !== null && req.headers.has("Access-Control-Request-Method")) {
-      cors.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      cors.set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
       cors.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
       return new Response(null, { status: 204, headers: cors });
     }

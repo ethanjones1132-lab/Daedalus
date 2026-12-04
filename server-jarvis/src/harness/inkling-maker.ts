@@ -28,6 +28,7 @@ export type HarnessMakerEvent =
 
 interface MakerRoundEvidence {
   round: number;
+  report?: string;
   model_id: string;
   cost_usd: 0;
   requests: number;
@@ -314,6 +315,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const action = choice?.finish_reason === "stop" ? decodeAction(choice.message?.content) : undefined;
       if (action?.action === "finish" && typeof action.summary === "string" && Object.keys(action).length === 2) {
         evidence.outcome = "finished";
+        if (action.summary.length > 0) evidence.report = Array.from(action.summary).slice(0, 8_000).join("");
         return { ok: true, narrative: action.summary };
       }
       if (action) messages.push({ role: "assistant", content: JSON.stringify(action) });

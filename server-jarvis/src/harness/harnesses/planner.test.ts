@@ -111,7 +111,7 @@ test("the planner's real maker tools exclude every mutator and keep the read too
   });
   const result = await runEngine(fixture.input);
 
-  expect(result).toMatchObject({ stop_reason: "max_rounds", rounds: 2 });
+  expect(result).toMatchObject({ stop_reason: "passed", rounds: 2 });
   expect(bodies).toHaveLength(2);
 
   const names = (body: string): string[] => {

@@ -32,7 +32,7 @@ import {
 import type { ExecutorDelegateRuntime } from "../orchestration/pipeline";
 import { renderHarnessGuides } from "../orchestration/harness-guides";
 import { parseReviewerVerdict, type ExecutorStageOutput } from "../orchestration/stage-output";
-import { isCloudProvider } from "../provider-availability";
+import { cloudHelpersAllowed, isCloudProvider } from "../provider-availability";
 import { resolveHarnessAgent, agentFamily, modelFamily, type HarnessAgentRef } from "./agents";
 import { getHarnessCommand } from "./commands";
 import { registerHarnessControl, type HarnessAdmission, type HarnessCheckerModel, type HarnessControllerInput, type HarnessMakerFailure, type HarnessMakerUsage, type HarnessSensorBatch } from "./controller";
@@ -993,9 +993,11 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
       ...new Set([makerFamily, ...(launchedMakerFamilies.get(manifest) ?? [])].filter(Boolean)),
     ];
     const remainingCloudBudget = cloudBudgetLeft(budget_left);
-    const checkerCanReachPaidProvider = remainingCloudBudget === 0 && (
+    const config = getConfig();
+    const cloudAllowed = cloudHelpersAllowed(config);
+    const checkerCanReachPaidProvider = (!cloudAllowed || remainingCloudBudget === 0) && (
       isCloudProvider(agent.provider) ||
-      await cascadeCanReachPaidProvider(getConfig(), {
+      await cascadeCanReachPaidProvider(config, {
         stage: "reviewer",
         ...(["openrouter", "opencode_zen", "opencode_go", "vllm"].includes(agent.provider)
           ? { primaryAgent: { provider: agent.provider as "openrouter" | "opencode_zen" | "opencode_go" | "vllm", model_id: agent.model_id } }
@@ -1003,8 +1005,14 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
         ...(excludeFamilies.length > 0 ? { excludeFamilies } : {}),
       })
     );
-    const budgetRefusal = cloudBudgetRefusal(remainingCloudBudget, checkerCanReachPaidProvider, "checker");
-    if (budgetRefusal) throw new Error(budgetRefusal);
+    if (!cloudAllowed && checkerCanReachPaidProvider) {
+      throw new Error("The checks passed, but the checker could not run because cloud helpers are disabled for the local backend. " +
+        "Turn the checker off for this recipe to rely on the sensor checks.");
+    }
+    if (remainingCloudBudget === 0 && checkerCanReachPaidProvider) {
+      throw new Error(`The checks passed, but the checker could not run because the cloud budget is $${remainingCloudBudget.toFixed(2)}. ` +
+        "Turn the checker off for this recipe to rely on the sensor checks.");
+    }
     const base = runBases.get(manifest);
     runBases.delete(manifest);
     const evidence = await collectRunDiff(spawn, manifest.project_root, signal, diffMaxChars, base);
@@ -1035,6 +1043,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     runMaker,
     localMakerModel: ({ manifest, signal }) => localMakerFor(manifest, signal)?.config.llama_cpp.model,
     runChecker,
+    consultationAllowed: () => cloudHelpersAllowed(getConfig()),
     // Supplying the seam is what leaves the fixed-worker loop (DD-207): only a
     // control-aware run reaches the escalation ladder and the planner/retry
     // handoff, so every route start registers its live handle instead of

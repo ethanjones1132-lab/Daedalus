@@ -77,6 +77,22 @@ describe("Inkling maker tool loop", () => {
     });
   });
 
+  test("stores the bounded final answer on the maker_round event", async () => {
+    const maker = fakeMaker([{ action: "finish", summary: "Final maker report" }]);
+    expect(await maker.run()).toEqual({ ok: true, narrative: "Final maker report" });
+    expect(maker.events.find((event) => event.event_type === "maker_round")?.payload)
+      .toMatchObject({ report: "Final maker report" });
+
+    const longMaker = fakeMaker([{ action: "finish", summary: "x".repeat(9_000) }]);
+    await longMaker.run();
+    const longPayload = longMaker.events.find((event) => event.event_type === "maker_round")?.payload;
+    expect(longPayload?.report).toHaveLength(8_000);
+
+    const emptyMaker = fakeMaker([{ action: "finish", summary: "" }]);
+    await emptyMaker.run();
+    expect(emptyMaker.events.find((event) => event.event_type === "maker_round")?.payload).not.toHaveProperty("report");
+  });
+
   test("rejects invalid argument shapes before dispatch if a backend violates the schema", async () => {
     const maker = fakeMaker([read(42), read("a.ts"), finish]);
     expect(await maker.run()).toMatchObject({ ok: true });

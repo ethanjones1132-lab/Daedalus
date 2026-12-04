@@ -15,6 +15,7 @@ export interface HarnessExecution {
   runMaker: HarnessControllerInput["runMaker"];
   localMakerModel?: HarnessControllerInput["localMakerModel"];
   runChecker: HarnessControllerInput["runChecker"];
+  consultationAllowed?: HarnessControllerInput["consultationAllowed"];
   /**
    * The control seam for this execution's runs. The shipped execution supplies
    * one, so a route start runs on a control-aware controller instead of always
@@ -137,6 +138,22 @@ export async function handleHarnessRequest(req: Request, options: HarnessRouteOp
     if (revision !== 0) return jsonError("expected_revision must be 0 for create", 400);
     try { return Response.json(store.saveManifest(manifest, 0), { status: 201 }); }
     catch (error) { return jsonError(String(error), /Stale manifest revision/.test(String(error)) ? 409 : 400); }
+  }
+
+  if (path === "/harness/approvals" && req.method === "GET") {
+    const inputRoot = url.searchParams.get("project_root");
+    const manifestId = url.searchParams.get("manifest_id");
+    if (!inputRoot || !manifestId) return jsonError("project_root and manifest_id are required", 400);
+    const root = resolveRoot(inputRoot);
+    if (!root) return jsonError("unknown_project_root", 404);
+    const saved = store.getManifest(root, manifestId);
+    if (!saved) return jsonError("manifest_not_found", 404);
+    const commands = saved.manifest.sensors.flatMap((sensor) => {
+      if (sensor.kind !== "command" || typeof sensor.command_id !== "string") return [];
+      const approval = store.findApproval(sensor.command_id, root, saved.manifest_hash);
+      return [{ command_id: sensor.command_id, decision: approval?.decision ?? null }];
+    });
+    return Response.json({ manifest_hash: saved.manifest_hash, commands });
   }
 
   // The only writer of an approval row. The client names the manifest it saw;
@@ -280,6 +297,7 @@ export async function handleHarnessRequest(req: Request, options: HarnessRouteOp
     };
     if (execution.agents) controllerInput.agents = execution.agents;
     if (execution.localMakerModel) controllerInput.localMakerModel = execution.localMakerModel;
+    if (execution.consultationAllowed) controllerInput.consultationAllowed = execution.consultationAllowed;
     // The seam and the ladder travel together: supplying `onControl` is what
     // leaves the fixed-worker loop, and `escalation` then makes the ladder
     // reachable for this run. An execution that supplies neither keeps the
