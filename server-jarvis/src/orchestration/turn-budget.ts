@@ -25,6 +25,8 @@ export interface TurnBudget {
    * and for zero/negative progress.
    */
   extendStageOnProgress(stage: string, newEvidenceCount: number): void;
+  /** Add bounded local-model startup time to the active turn and stage window. */
+  extendForLocalModelWarmup(stage: string, ms: number): void;
   /**
    * Mark a budgeted stage attempt as inflight. Usage accumulates only while
    * inflight (paired with endStage). Retries that re-enter before endStage
@@ -202,7 +204,7 @@ export function scaleLastQueuedStageBudget(
   return budget.stage_ms[stage];
 }
 
-const BUDGETS: Record<TurnRequirement, Omit<TurnBudget, "requirement" | "complexity" | "startedAt" | "deadlineAt" | "remainingMs" | "stageRemainingMs" | "stageUsedMs" | "canStart" | "extendStageOnProgress" | "beginStage" | "endStage" | "stageStreamDeadlineAt" | "finalStreamDeadlineAt">> = {
+const BUDGETS: Record<TurnRequirement, Omit<TurnBudget, "requirement" | "complexity" | "startedAt" | "deadlineAt" | "remainingMs" | "stageRemainingMs" | "stageUsedMs" | "canStart" | "extendStageOnProgress" | "extendForLocalModelWarmup" | "beginStage" | "endStage" | "stageStreamDeadlineAt" | "finalStreamDeadlineAt">> = {
   conversational: { turn_ms: 30_000, finalization_reserve_ms: 15_000, max_stage_attempts: 2, stage_ms: { coordinator: 15_000 } },
   answer_only: { turn_ms: 45_000, finalization_reserve_ms: 20_000, max_stage_attempts: 2, stage_ms: { coordinator: 15_000, planner: 15_000 } },
   // workspace_read's executor ceiling: 60_000 (not the original 25_000) — same
@@ -272,6 +274,7 @@ export function createTurnBudget(
   // long-haul window.
   const extendedDeep = Boolean(opts.forcedDeepRead || opts.deepTask);
   const absolute_cap_ms = extendedDeep ? EXTENDED_DEEP_TURN_MS : ABSOLUTE_TURN_CAP_MS;
+  let localWarmupExtensionMs = 0;
   let turn_ms = requirement === "full_execution" && complexity === "high"
     ? Math.min(180_000, base.turn_ms + 30_000)
     : base.turn_ms;
@@ -356,11 +359,19 @@ export function createTurnBudget(
     finalStreamDeadlineAt() {
       // Grace applies past the normal turn deadline so a streaming final
       // answer is not mid-word chopped. Absolute hard stop still applies.
-      const softCap = Math.min(this.deadlineAt, this.startedAt + absolute_cap_ms);
+      const extendedAbsoluteCap = absolute_cap_ms + localWarmupExtensionMs;
+      const softCap = Math.min(this.deadlineAt, this.startedAt + extendedAbsoluteCap);
       return Math.min(
         softCap + FINAL_STREAM_GRACE_MS,
-        this.startedAt + absolute_cap_ms + FINAL_STREAM_GRACE_MS,
+        this.startedAt + extendedAbsoluteCap + FINAL_STREAM_GRACE_MS,
       );
+    },
+    extendForLocalModelWarmup(stage, ms) {
+      const allowance = Math.max(0, ms);
+      this.turn_ms += allowance;
+      this.deadlineAt += allowance;
+      localWarmupExtensionMs += allowance;
+      if (this.stage_ms[stage] !== undefined) this.stage_ms[stage] += allowance;
     },
     extendStageOnProgress(stage, newEvidenceCount) {
       if (newEvidenceCount <= 0) return;

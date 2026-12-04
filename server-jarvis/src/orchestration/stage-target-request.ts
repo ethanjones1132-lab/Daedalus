@@ -3,6 +3,7 @@ import { ollamaBaseUrlCandidates } from "../ollama";
 import { fetchVllmChat, providerChatUrl, providerHeaders, resolveProviderTarget } from "../providers";
 import { buildSingleProviderRequestBody, normalizeSingleProviderResponse } from "../openrouter";
 import type { StageTarget } from "./stage-route-policy";
+import { requestLlamaCppWhileWarming } from "../llama-warmup";
 
 /** Send one provider/model request and preserve its stream, normalizing wire protocols as needed. */
 export async function requestStageTarget(
@@ -10,17 +11,18 @@ export async function requestStageTarget(
   target: StageTarget,
   body: Record<string, unknown>,
   signal: AbortSignal,
+  onLlamaWarming?: () => void,
 ): Promise<Response> {
   const requestBody = JSON.stringify({ ...body, model: target.model });
 
   if (target.provider === "llama_cpp") {
     const baseUrl = cfg.llama_cpp.base_url.replace(/\/+$/, "");
-    return fetch(`${baseUrl}/chat/completions`, {
+    return requestLlamaCppWhileWarming(() => fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: requestBody,
       signal,
-    });
+    }), { signal, onWarming: onLlamaWarming });
   }
 
   if (target.provider === "ollama") {
