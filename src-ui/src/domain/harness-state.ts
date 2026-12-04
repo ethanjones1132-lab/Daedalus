@@ -147,14 +147,16 @@ export function harnessReducer(state: HarnessState, action: HarnessAction): Harn
     case 'live-cancel-failed': return { ...state, live: { ...state.live, cancelStatus: 'error', cancelError: action.message } };
     case 'live-reset': return { ...state, live: initialLiveState };
     case 'history-loading': return {
-      ...state, runHistory: [], historyStatus: 'loading', historyError: null,
-      selectedHistoryRunId: null, selectedHistoryRun: null, selectedHistoryRunStatus: 'idle', selectedHistoryRunError: null,
+      ...state, historyStatus: 'loading', historyError: null,
     };
     case 'history-loaded': {
       const runs = orderRuns(action.runs);
+      const selectionStillExists = state.selectedHistoryRunId !== null && runs.some((run) => run.id === state.selectedHistoryRunId);
       return {
         ...state, runHistory: runs, historyStatus: runs.length ? 'loaded' : 'empty', historyError: null,
-        selectedHistoryRunId: null, selectedHistoryRun: null, selectedHistoryRunStatus: 'idle', selectedHistoryRunError: null,
+        ...(selectionStillExists ? {} : {
+          selectedHistoryRunId: null, selectedHistoryRun: null, selectedHistoryRunStatus: 'idle' as const, selectedHistoryRunError: null,
+        }),
       };
     }
     case 'history-error': return {
@@ -175,7 +177,9 @@ export function harnessReducer(state: HarnessState, action: HarnessAction): Harn
     }
     case 'history-run-loaded': {
       if (state.selectedHistoryRunId !== action.run.id) return state;
-      return { ...state, selectedHistoryRun: action.run, selectedHistoryRunStatus: 'loaded', selectedHistoryRunError: null };
+      const runHistory = orderRuns([action.run, ...state.runHistory.filter((run) => run.id !== action.run.id)]);
+      return { ...state, runHistory, historyStatus: 'loaded', selectedHistoryRun: action.run,
+        selectedHistoryRunStatus: 'loaded', selectedHistoryRunError: null };
     }
     case 'history-run-error': {
       if (state.selectedHistoryRunId !== action.id) return state;

@@ -106,6 +106,30 @@ function ApprovalList({ actions, onChange }: { actions: string[]; onChange: (act
   )
 }
 
+/** One allowed filesystem root per line; retain a trailing newline while the operator types. */
+function AllowedFolders({ folders, onChange }: { folders: string[]; onChange: (folders: string[]) => void }) {
+  const [typed, setTyped] = useState<string | null>(null);
+  return (
+    <Field label="Allowed folders" hint="Jarvis tools and the harness may read and write inside these folders.">
+      {(id) => (
+        <Textarea
+          id={id}
+          aria-label="Allowed folders"
+          mono
+          rows={4}
+          placeholder="C:\\work\\project"
+          value={typed ?? folders.join('\n')}
+          onChange={(event) => {
+            setTyped(event.target.value);
+            onChange(event.target.value.split(/\r?\n/).map((folder) => folder.trim()).filter(Boolean));
+          }}
+          onBlur={() => setTyped(null)}
+        />
+      )}
+    </Field>
+  );
+}
+
 export function ConfigPanels({
   draft,
   update,
@@ -464,6 +488,10 @@ export function ConfigPanels({
         <ApprovalList
           actions={draft.tools.require_approval}
           onChange={(require_approval) => patch('tools', { require_approval })}
+        />
+        <AllowedFolders
+          folders={draft.tools.allowed_roots}
+          onChange={(allowed_roots) => patch('tools', { allowed_roots })}
         />
         <Field
           label={

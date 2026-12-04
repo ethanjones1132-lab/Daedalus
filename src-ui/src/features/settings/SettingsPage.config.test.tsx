@@ -122,6 +122,22 @@ describe('Settings config round trip', () => {
       require_approval: ['filesystem.write', 'shell_exec'],
     });
   });
+
+  it('edits allowed folders one per line and persists them only when Save Config is clicked', async () => {
+    await open();
+    const folders = screen.getByRole('textbox', { name: 'Allowed folders' });
+    expect(folders).toHaveValue('');
+    expect(screen.getByText('Jarvis tools and the harness may read and write inside these folders.')).toBeInTheDocument();
+
+    fireEvent.change(folders, { target: { value: 'C:/work/project\n' } });
+    expect(folders).toHaveValue('C:/work/project\n');
+    expect(calls('jarvis_save_config')).toHaveLength(0);
+    fireEvent.change(folders, { target: { value: 'C:/work/project\nD:/experiments' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Config' }));
+    await screen.findByRole('button', { name: 'Saved' });
+
+    expect(savedConfig().tools).toEqual({ ...baseConfig.tools, allowed_roots: ['C:/work/project', 'D:/experiments'] });
+  });
 });
 
 describe('Settings unconfirmed Native readback', () => {

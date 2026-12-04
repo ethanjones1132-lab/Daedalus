@@ -82,10 +82,21 @@ export interface HarnessTemplateSummary {
   approval: HarnessManifest['approval'];
 }
 
+export interface HarnessApprovalCommand {
+  command_id: string;
+  decision: 'approved' | 'denied' | null;
+}
+
+export interface HarnessApprovals {
+  manifest_hash: string;
+  commands: HarnessApprovalCommand[];
+}
+
 export type HarnessApiErrorCode =
   | 'stale_revision'
   | 'run_not_running'
   | 'harness_execution_unavailable'
+  | 'unknown_project_root'
   | 'http_error';
 export class HarnessApiError extends Error {
   constructor(message: string, readonly status: number, readonly code: HarnessApiErrorCode) {
@@ -120,6 +131,40 @@ export class HarnessApiError extends Error {
   isExecutionUnavailable(): boolean {
     return this.code === 'harness_execution_unavailable';
   }
+
+  isUnknownProjectRoot(): boolean {
+    return this.code === 'unknown_project_root';
+  }
+
+  /**
+   * Authored copy for a refused request. The server's text only picks the
+   * sentence and is never rendered itself (read-error-guard); an unrecognised
+   * short code is named so it can be looked up.
+   */
+  refusalCopy(): string {
+    const reason = this.message;
+    const known: Record<string, string> = {
+      unknown_project_root: 'This folder is not allowed yet.',
+      invalid_manifest: 'This recipe is not valid.',
+      manifest_not_found: 'The server no longer has this manifest. Refresh and pick it again.',
+      manifest_hash_mismatch: 'The manifest changed since it was loaded. Refresh, then try again.',
+      unknown_command: 'The server does not know this check command.',
+      template_not_found: 'The server no longer has this template.',
+      run_not_found: 'The server has no record of this run.',
+      run_not_running: 'This run is no longer running.',
+      run_settlement_failed: 'The run did not stop cleanly. Refresh to see its state.',
+      harness_execution_unavailable: 'This server cannot start harness runs.',
+    };
+    if (Object.hasOwn(known, reason)) return known[reason];
+    if (/same model family|checker agent must differ/.test(reason)) {
+      return 'The checker and the maker use the same model. Turn the independent checker off for this recipe.';
+    }
+    if (reason.includes('missing a value for placeholder')) return 'A run input is missing. Fill every box and try again.';
+    if (reason.includes('Stale manifest revision')) return 'A newer revision was saved. Refresh and try again.';
+    if (reason.includes('Invalid harness manifest')) return known.invalid_manifest;
+    const code = /^[a-z_]{1,60}$/.test(reason) ? `, ${reason}` : '';
+    return `The server refused the request (HTTP ${this.status}${code}).`;
+  }
 }
 
 /**
@@ -131,6 +176,7 @@ export class HarnessApiError extends Error {
 function classifyHttpError(status: number, detail: string): HarnessApiErrorCode {
   if (detail === 'harness_execution_unavailable') return 'harness_execution_unavailable';
   if (detail === 'run_not_running') return 'run_not_running';
+  if (detail === 'unknown_project_root') return 'unknown_project_root';
   return status === 409 ? 'stale_revision' : 'http_error';
 }
 
@@ -180,6 +226,19 @@ export const harnessApi = {
       method: 'POST', body: JSON.stringify({ template_id: templateId, project_root: projectRoot, expected_revision: 0 }),
     });
   },
+  async listApprovals(projectRoot: string, manifestId: string): Promise<HarnessApprovals> {
+    const query = new URLSearchParams({ project_root: projectRoot, manifest_id: manifestId });
+    return request<HarnessApprovals>(`/harness/approvals?${query.toString()}`);
+  },
+  async setApproval(input: { projectRoot: string; manifestId: string; manifestHash: string; commandId: string; decision: 'approved' | 'denied' }): Promise<{
+    approval: { command_id: string; manifest_hash: string; decision: 'approved' | 'denied' };
+  }> {
+    return request<{ approval: { command_id: string; manifest_hash: string; decision: 'approved' | 'denied' } }>('/harness/approvals', {
+      method: 'POST',
+      body: JSON.stringify({ project_root: input.projectRoot, manifest_id: input.manifestId,
+        manifest_hash: input.manifestHash, command_id: input.commandId, decision: input.decision }),
+    });
+  },
   async listRuns(projectRoot: string): Promise<HarnessRun[]> {
     return (await request<{ runs: HarnessRun[] }>(`/harness/runs?${rootQuery(projectRoot)}`)).runs;
   },
@@ -191,17 +250,17 @@ export const harnessApi = {
    * project root and answers only the new run's id (202); the panel then reads
    * every round and event back through `getRun`, so nothing here is invented.
    */
-  async startRun(input: { projectRoot: string; manifestId: string }): Promise<{ run_id: string }> {
+  async startRun(input: { projectRoot: string; manifestId: string; briefValues: Record<string, string> }): Promise<{ run_id: string }> {
     return request<{ run_id: string }>('/harness/runs', {
       method: 'POST',
-      body: JSON.stringify({ project_root: input.projectRoot, manifest_id: input.manifestId }),
+      body: JSON.stringify({ project_root: input.projectRoot, manifest_id: input.manifestId, brief_values: input.briefValues }),
     });
   },
   /** Cancels an active run. The server answers once the run has settled. */
   async cancelRun(projectRoot: string, id: string): Promise<{ run_id: string; stop_reason: string }> {
     return request<{ run_id: string; stop_reason: string }>(
-      `/harness/runs/${encodeURIComponent(id)}/cancel?${rootQuery(projectRoot)}`,
-      { method: 'POST' },
+      `/harness/runs/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST', body: JSON.stringify({ project_root: projectRoot }) },
     );
   },
   async previewGuides(input: { project_root: string; manifest_id?: string; manifest?: HarnessManifest; role?: 'maker' | 'checker'; brief_values?: Record<string, string> }): Promise<{
