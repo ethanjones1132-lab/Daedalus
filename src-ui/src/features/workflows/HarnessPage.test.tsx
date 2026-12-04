@@ -102,7 +102,7 @@ describe('HarnessPage picker route', () => {
     expect(await screen.findByText('No saved manifest for this project and purpose.')).toBeInTheDocument();
     expect(screen.getByText(/No check or harness run has been started from this page/)).toBeInTheDocument();
     expect(await screen.findByText('No harness run has been recorded for this project.')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Create manifest from bug_fix template' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Create typescript node template' })).toBeEnabled();
     expect(screen.queryByText(/successful|passed|green/i)).not.toBeInTheDocument();
   });
 
@@ -194,20 +194,35 @@ describe('HarnessPage picker route', () => {
     mount();
     fireEvent.change(screen.getByRole('textbox', { name: 'Project root' }), { target: { value: 'C:/projects/one' } });
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Create manifest from bug_fix template' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Create typescript node template' }));
     expect(createFromTemplate).toHaveBeenCalledWith('template-1', 'C:/projects/one');
     expect(await screen.findByText(/^Manifest selected\./)).toBeInTheDocument();
   });
 
   it('offers only templates matching the chosen purpose', async () => {
     listManifests.mockResolvedValue([]);
-    listTemplates.mockResolvedValue([templateSummary, { ...templateSummary, id: 'feature-template', purpose: 'feature' }]);
+    listTemplates.mockResolvedValue([templateSummary, {
+      ...templateSummary, id: 'feature-template', purpose: 'feature', template_family: 'python_pytest',
+    }]);
     mount();
     fireEvent.change(screen.getByRole('textbox', { name: 'Project root' }), { target: { value: 'C:/projects/one' } });
     fireEvent.change(screen.getByRole('combobox', { name: 'Harness purpose' }), { target: { value: 'feature' } });
 
-    expect(await screen.findByRole('button', { name: 'Create manifest from feature template' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Create manifest from bug_fix template' })).not.toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Create python pytest template' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Create typescript node template' })).not.toBeInTheDocument();
+  });
+
+  it('names each template distinctly when a Rust project has TypeScript and Rust recipes', async () => {
+    listManifests.mockResolvedValue([]);
+    listTemplates.mockResolvedValue([
+      { ...templateSummary, id: 'rust-typescript', project_kind: 'rust', template_family: 'typescript_node' },
+      { ...templateSummary, id: 'rust-cargo', project_kind: 'rust', template_family: 'rust_cargo' },
+    ]);
+    mount();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Project root' }), { target: { value: 'C:/projects/one' } });
+
+    expect(await screen.findByRole('button', { name: 'Create typescript node template' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create rust cargo template' })).toBeInTheDocument();
   });
 
   it('requires and sends a value for every brief template placeholder', async () => {
@@ -398,6 +413,28 @@ describe('HarnessPage live run panel', () => {
     expect(await screen.findByText('Round 1 · Failed')).toBeInTheDocument();
     expect(screen.getByText('tests · failed')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Cancel run' })).toBeInTheDocument();
+  });
+
+  it('refreshes run history once when a live run settles', async () => {
+    const finished: HarnessRun = {
+      ...runningRun,
+      events: [{ id: 'stopped-live', run_id: 'run-live', event_type: 'stopped',
+        payload: { stop_reason: 'maker_failed' }, created_at: '2026-11-15T10:02:00.000Z' }],
+    };
+    listManifests.mockResolvedValue([savedManifest]);
+    listRuns.mockResolvedValueOnce([]).mockResolvedValueOnce([finished]);
+    startRun.mockResolvedValue({ run_id: 'run-live' });
+    getRun.mockResolvedValue(finished);
+    mount();
+    await selectManifestAndRoot();
+    const initialHistoryReads = listRuns.mock.calls.length;
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start harness run' }));
+
+    await waitFor(() => expect(listRuns).toHaveBeenCalledTimes(initialHistoryReads + 1));
+    expect(listRuns).toHaveBeenCalledTimes(initialHistoryReads + 1);
+    const historyRow = await screen.findByRole('button', { name: /run-live/ });
+    expect(historyRow).toHaveTextContent('Stop reason: Maker failed');
   });
 
   it('cancels an in-flight run and shows the cancelled stop reason the server returned', async () => {

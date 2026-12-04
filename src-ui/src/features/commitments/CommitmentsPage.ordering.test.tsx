@@ -13,6 +13,13 @@ function deferred<T>() {
 const a = { id: 'a', text: 'Alpha', status: 'open', due: null, created_at: '', completed_at: null, agent_id: null };
 const b = { ...a, id: 'b', text: 'Beta' };
 const row = (text: string) => within(screen.getByText(text).closest('li')!);
+async function confirmDelete(text: string) {
+  fireEvent.click(row(text).getByRole('button', { name: 'Delete' }));
+  // The dialog only exists once the click above has rendered, so confirm in its own act.
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete commitment' }));
+  });
+}
 afterEach(cleanup);
 
 it('ignores an obsolete failed read after another row reconciles both writes', async () => {
@@ -21,9 +28,9 @@ it('ignores an obsolete failed read after another row reconciles both writes', a
   await screen.findByText(a.text);
   const older = deferred<unknown[]>();
   invokeMock.mockResolvedValueOnce(true).mockReturnValueOnce(older.promise);
-  await act(async () => fireEvent.click(row(a.text).getByRole('button', { name: 'Delete' })));
+  await confirmDelete(a.text);
   invokeMock.mockResolvedValueOnce(true).mockResolvedValueOnce([]);
-  await act(async () => fireEvent.click(row(b.text).getByRole('button', { name: 'Delete' })));
+  await confirmDelete(b.text);
   await act(async () => older.reject(new Error('obsolete private failure')));
   expect(screen.getByText('Nothing here.')).toBeInTheDocument();
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
@@ -34,7 +41,7 @@ it('keeps an inconsistent post-write snapshot locked and never repeats the write
   render(<ToastProvider><CommitmentsPage /></ToastProvider>);
   await screen.findByText(a.text);
   invokeMock.mockResolvedValueOnce(true).mockResolvedValueOnce([a]);
-  await act(async () => fireEvent.click(row(a.text).getByRole('button', { name: 'Delete' })));
+  await confirmDelete(a.text);
   expect(row(a.text).getByRole('alert')).toHaveTextContent('does not confirm');
   fireEvent.click(row(a.text).getByRole('button', { name: 'Complete' }));
   invokeMock.mockResolvedValueOnce([]);

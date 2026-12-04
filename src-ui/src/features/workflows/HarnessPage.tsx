@@ -60,6 +60,7 @@ export default function HarnessPage() {
   const startInFlight = useRef(false);
   const cancelInFlight = useRef(false);
   const lastInputRoot = useRef('');
+  const historyRefreshRequestedRunId = useRef<string | null>(null);
 
   useEffect(() => {
     const root = projectRoot.trim();
@@ -180,6 +181,30 @@ export default function HarnessPage() {
     }, LIVE_POLL_MS);
     return () => { cancelled = true; clearInterval(timer); };
   }, [state.live.runId, state.live.phase, resolvedRoot]);
+
+  // Once the live read confirms settlement, refresh the saved list exactly
+  // once for this run so it appears without requiring a manual Refresh.
+  useEffect(() => {
+    const runId = state.live.runId;
+    const root = resolvedRoot;
+    if (state.live.phase !== 'settled' || !runId || !root
+      || historyRefreshRequestedRunId.current === runId) return;
+    historyRefreshRequestedRunId.current = runId;
+    let cancelled = false;
+    void harnessApi.listRuns(root)
+      .then((runs) => {
+        if (cancelled) return;
+        if (!Array.isArray(runs)) {
+          dispatch({ type: 'history-error', message: 'Could not read harness run history. The response was malformed; it is not an empty history.' });
+          return;
+        }
+        dispatch({ type: 'history-loaded', runs });
+      })
+      .catch(() => {
+        if (!cancelled) dispatch({ type: 'history-error', message: 'Could not read harness run history. Retry when the project is readable.' });
+      });
+    return () => { cancelled = true; };
+  }, [resolvedRoot, state.live.phase, state.live.runId]);
 
   const selected = state.selected && state.selected.manifest.purpose === purpose
     && state.manifests.some((saved) => saved.manifest.id === state.selected?.manifest.id)
@@ -608,19 +633,25 @@ export default function HarnessPage() {
               {templatesLoading && <p role="status" className="text-[12px] text-ink-3">Loading harness templates…</p>}
               {!templatesLoading && matchingTemplates.length > 0 && (
                 <ul className="space-y-2" aria-label="Matching harness templates">
-                  {matchingTemplates.map((template) => (
-                    <li key={template.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-panel p-3">
-                      <span className="text-[12px] text-ink-2">{template.project_kind} · {template.template_family}</span>
-                      <Button
-                        size="xs"
-                        aria-label={`Create manifest from ${template.purpose} template`}
-                        onClick={() => void createFromTemplate(template.id)}
-                        disabled={creatingTemplateId !== null}
-                      >
-                        {creatingTemplateId === template.id ? 'Creating…' : 'Create manifest'}
-                      </Button>
-                    </li>
-                  ))}
+                  {matchingTemplates.map((template) => {
+                    const templateName = template.template_family.replace(/_/g, ' ');
+                    const label = creatingTemplateId === template.id
+                      ? `Creating ${templateName}…`
+                      : `Create ${templateName} template`;
+                    return (
+                      <li key={template.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-panel p-3">
+                        <span className="text-[12px] text-ink-2">{template.project_kind} · {template.template_family}</span>
+                        <Button
+                          size="xs"
+                          aria-label={label}
+                          onClick={() => void createFromTemplate(template.id)}
+                          disabled={creatingTemplateId !== null}
+                        >
+                          {label}
+                        </Button>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
               {!templatesLoading && matchingTemplates.length === 0 && !templateError && (

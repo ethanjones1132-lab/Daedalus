@@ -7,6 +7,7 @@ import {
   AlertLine,
   Badge,
   Button,
+  ConfirmModal,
   EmptyState,
   IconButton,
   Input,
@@ -68,6 +69,7 @@ export default function CommitmentsPage() {
   const [filter, setFilter] = useState<Filter>('open');
   const { success } = useToast();
   const [operations, setOperations] = useState<Record<string, CommitmentOperation<Commitment>>>({});
+  const [pendingDelete, setPendingDelete] = useState<Commitment | null>(null);
   const operationsRef = useRef(operations);
   const requestId = useRef(0);
   const reading = useRef(false);
@@ -159,6 +161,13 @@ export default function CommitmentsPage() {
     await fetchCommitments();
   }, [fetchCommitments, publishOperations, success]);
 
+  const confirmDelete = useCallback(() => {
+    if (!pendingDelete) return;
+    const commitment = pendingDelete;
+    setPendingDelete(null);
+    void mutate(commitment, 'delete');
+  }, [mutate, pendingDelete]);
+
   const filtered = useMemo(() => {
     if (filter === 'all') return commitments;
     if (filter === 'completed') return commitments.filter((c) => c.status === 'completed');
@@ -169,6 +178,15 @@ export default function CommitmentsPage() {
 
   return (
     <Page>
+      <ConfirmModal
+        open={pendingDelete !== null}
+        message={`Delete commitment "${pendingDelete?.text ?? ''}"?`}
+        detail="This removes the commitment from the ledger."
+        confirmLabel="Delete commitment"
+        danger
+        onConfirm={confirmDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
       <PageHeader
         eyebrow="Automate"
         title="Commitments"
@@ -283,6 +301,7 @@ export default function CommitmentsPage() {
                 operation={operations[c.id]}
                 loading={loading}
                 onMutate={mutate}
+                onDelete={setPendingDelete}
                 onRetryRead={retryRead}
               />
             ))}
@@ -298,12 +317,14 @@ function CommitmentRow({
   operation,
   loading,
   onMutate,
+  onDelete,
   onRetryRead,
 }: {
   commitment: Commitment;
   operation: CommitmentOperation<Commitment> | undefined;
   loading: boolean;
   onMutate: (c: Commitment, action: 'complete' | 'delete') => void;
+  onDelete: (commitment: Commitment) => void;
   onRetryRead: () => void;
 }) {
   const done = c.status === 'completed';
@@ -348,7 +369,7 @@ function CommitmentRow({
             aria-label="Delete"
             title="Delete"
             className="opacity-0 transition-opacity focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
-            onClick={() => onMutate(c, 'delete')}
+            onClick={() => onDelete(c)}
             disabled={locked}
           >
             <Trash2 aria-hidden="true" />

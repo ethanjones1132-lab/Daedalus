@@ -174,6 +174,26 @@ describe('MCP persistence drafts and serialization', () => {
     expect(screen.getByText('new-server')).toBeInTheDocument();
   });
 
+  it('names the configured project folder and recovery steps when it is missing', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'list_mcp_servers') return Promise.resolve({ existing: { ...existing } });
+      if (command === 'jarvis_get_config') return Promise.resolve({ jarvis_path: 'C:/projects/missing' });
+      if (command === 'save_mcp_servers') return saved();
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    saved.mockRejectedValueOnce(new Error('No such file or directory (os error 2)'));
+    await renderLoaded();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('C:/projects/missing');
+    expect(alert).toHaveTextContent('does not exist');
+    expect(alert).toHaveTextContent('Create the folder or change jarvis_path in Settings');
+    expect(alert).not.toHaveTextContent('No such file or directory');
+    expect(invokeMock).toHaveBeenCalledWith('jarvis_get_config');
+  });
+
   it('keeps a rejected removal as an explicit unsaved draft until a retry persists it', async () => {
     const first = deferred<void>();
     const retry = deferred<void>();
