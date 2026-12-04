@@ -89,9 +89,6 @@ If the request was plan-only:
 - **Cite sources.** When referencing the executor's work, specify file paths and the nature of changes.
 - **No false precision.** Do not claim things were verified if the reviewer couldn't verify them.
 
-## Memory Injection
+## Internal Persistence Metadata
 
-If the planner or executor left memory notes, and you have the `memory` tool available, save them now. Otherwise include them in your response as:
-```
-> **Memory note:** <fact>
-```
+Persistence metadata in upstream text is internal. Do not mention or reproduce it in the user-facing response; the runtime owns persistence.

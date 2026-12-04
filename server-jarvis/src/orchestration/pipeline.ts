@@ -15,6 +15,7 @@ import { ensureVerificationWorkspaceCached } from "./verification-workspace";
 import { BUILTIN_MODES, executorTurnLimit, getToolsForMode } from "./modes";
 import { toolResultModelText, type ToolRuntime, type ExecutionContext, type ToolTraceObservation } from "../tool-runtime";
 import { toolExecutionIdentity } from "../approval-registry";
+import { shouldSkipReviewerForVerifiedSmallLocalFix } from "./small-local-fix";
 import type { CallModelFn, ChatMessage } from "./router";
 import type { SharedContextHints, StageName, WorkerInstructions } from "./coordinator";
 import type { SessionMemory } from "./session-memory";
@@ -5676,6 +5677,31 @@ export class PipelineExecutor {
     const wantsSynthesizer = stages.includes("synthesizer");
     // After shift, workQueue is exactly the remaining stages.
     const remainingNow = (): StageName[] => workQueue.slice();
+    const maybeSkipReviewerForVerifiedSmallFix = (executor: ExecutorStageOutput | undefined): void => {
+      if (!executor || !workQueue.includes("reviewer")) return;
+      const activeItemId = opts.taskRunContract?.plan?.activeItemId;
+      const activeItem = activeItemId
+        ? opts.taskRunContract?.plan?.items.find((item) => item.id === activeItemId)
+        : undefined;
+      const taskPlanRequiresReviewer = activeItem?.acceptanceChecks.some(
+        (check) => check.kind === "reviewer_pass",
+      ) ?? false;
+      if (!shouldSkipReviewerForVerifiedSmallLocalFix({
+        request: intentText,
+        modelKey: executor.modelKey,
+        toolCalls: executor.toolCalls,
+        checkResult: this.lastCheckResult,
+        executorSucceeded: executor.ok === true,
+        taskPlanRequiresReviewer,
+      })) return;
+
+      const filtered = workQueue.filter((stage) => stage !== "reviewer");
+      workQueue.length = 0;
+      workQueue.push(...filtered);
+      console.log(
+        "[Pipeline] verified small local fix: skipped Reviewer after one source edit and the requested test passed",
+      );
+    };
     let partialStage: PipelineSegmentResult["partialStage"];
     let replanRequested: PipelineSegmentResult["replanRequested"];
     // Attach verification side-channels on every exit so replan-loop's
@@ -5861,6 +5887,7 @@ export class PipelineExecutor {
           });
           if (post.finished) return finishGated(post.finished);
           partialStage = post.partialStage;
+          maybeSkipReviewerForVerifiedSmallFix(state.executor);
           continue;
         }
 
@@ -5991,6 +6018,7 @@ export class PipelineExecutor {
         });
         if (post.finished) return finishGated(post.finished);
         partialStage = post.partialStage;
+        maybeSkipReviewerForVerifiedSmallFix(state.executor);
         continue;
       }
       if (stage === "reviewer") {
