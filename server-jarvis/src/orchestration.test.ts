@@ -1935,7 +1935,7 @@ describe("PipelineExecutor Phase 2: live conductor observability + abort", () =>
       expect(noSynthResult.outcome).toBe("failed");
       expect(noSynthResult.error_code).toBe("effect_gate_no_write_effect");
       expect(noSynthResult.answer).toContain("PluginProcessor.h");
-      expect(noSynthResult.answer).toContain("Runtime-composed digest");
+      expect(noSynthResult.answer).toContain("status is based on recorded tool results");
 
       const withSynthExecutor = new PipelineExecutor(
         async (_messages: any[], options: any = {}) => options.stageLabel === "recursion_critique"

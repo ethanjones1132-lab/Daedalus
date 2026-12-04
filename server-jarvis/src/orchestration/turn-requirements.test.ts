@@ -304,6 +304,18 @@ describe("classifyTurnRequirements", () => {
     expect(classifyTurnRequirements("explain how TCP congestion control works").requirement).toBe("answer_only");
   });
 
+  test("writing an abstract explanation does not grant workspace execution authority", () => {
+    const result = classifyTurnRequirements("Write a detailed 600 word explanation of how a hash map works.");
+    expect(result.requirement).toBe("answer_only");
+    expect(result.signals).toContain("mutation_verb");
+  });
+
+  test("changing an existing document keeps write authority", () => {
+    for (const request of ["delete the old plan", "fix the report", "update the summary", "create a roadmap"]) {
+      expect(classifyTurnRequirements(request).requirement).toBe("full_execution");
+    }
+  });
+
   test("explicit mutation verbs → full_execution (even with a path)", () => {
     expect(classifyTurnRequirements("fix the bug in C:\\src\\app.ts").requirement).toBe("full_execution");
     expect(classifyTurnRequirements("add unit tests").requirement).toBe("full_execution");

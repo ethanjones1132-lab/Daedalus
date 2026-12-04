@@ -60,6 +60,8 @@ export interface ConductorStageEvidence {
   evidenceRef?: string;
   /** 2026-07-24: deterministic verification result for this change turn. */
   checkResult?: import("./check-runner").CheckResult;
+  /** Request-wide Stop/disconnect signal; never used as stage-local abort. */
+  turnAbort?: AbortSignal;
 }
 
 interface SupervisionDigest {
@@ -222,6 +224,7 @@ export class LiveConductor {
    * conductor, bounded per run so cost stays predictable.
    */
   async checkMidLoop(signal: MidLoopSignal): Promise<LoopIntervention> {
+    if (signal.turnAbort?.aborted) return { kind: "continue", decisionSource: "no_signal" };
     const reflex = decideMidLoopIntervention(signal);
     if (reflex.kind !== "continue") {
       return { ...reflex, decisionSource: "deterministic_reflex" };
@@ -264,6 +267,7 @@ export class LiveConductor {
       const userContent = formatMidLoopEscalationContext(signal);
       const conductorPrompt = loadPrompt("conductor.md");
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let abortListener: (() => void) | undefined;
       const timeoutPromise = new Promise<never>((_, reject) => {
         timeoutHandle = setTimeout(
           () => reject(new Error("mid-loop escalation timeout")),
@@ -272,16 +276,34 @@ export class LiveConductor {
       });
       let result: Awaited<ReturnType<typeof this.supervisorModel>>;
       try {
+        const turnAbort = signal.turnAbort;
+        const abortPromise = turnAbort
+          ? new Promise<never>((_, reject) => {
+              const onAbort = () => reject(new Error("Turn cancelled"));
+              abortListener = onAbort;
+              if (turnAbort.aborted) onAbort();
+              else turnAbort.addEventListener("abort", onAbort, { once: true });
+            })
+          : new Promise<never>(() => {});
         result = await Promise.race([
           this.supervisorModel(
             [{ role: "system", content: conductorPrompt }, { role: "user", content: userContent }],
-            { temperature: 0.1, max_tokens: 180, stageLabel: "coordinator", suppressActivity: true },
+            {
+              temperature: 0.1,
+              max_tokens: 180,
+              stageLabel: "coordinator",
+              suppressActivity: true,
+              stageAbort: signal.turnAbort,
+            },
           ),
+          abortPromise,
           timeoutPromise,
         ]);
       } finally {
         if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (signal.turnAbort && abortListener) signal.turnAbort.removeEventListener("abort", abortListener);
       }
+      if (signal.turnAbort?.aborted) return { kind: "continue", decisionSource: "no_signal" };
       const parsed = extractJson<{
         directive: string;
         reason?: string;
@@ -295,6 +317,9 @@ export class LiveConductor {
         escalationId,
       };
     } catch {
+      if (signal.turnAbort?.aborted) {
+        return { kind: "continue", decisionSource: "no_signal" };
+      }
       this.emitAttribution(Date.now() - startedAt, false, true, undefined, escalationId);
       return {
         kind: "continue",
@@ -313,6 +338,7 @@ export class LiveConductor {
     evidence: ConductorStageEvidence = {},
   ): Promise<ConductorDirective> {
     try {
+      if (evidence.turnAbort?.aborted) return { type: "continue" };
       // Reset verification side-channels each afterStage so stale flags do not leak.
       this.lastVerificationDroppedReviewer = false;
       this.lastVerificationEarlyStop = false;
@@ -451,7 +477,8 @@ export class LiveConductor {
       };
 
       this.supervisionCallsUsed += 1;
-      const directive = await this.supervise(digest);
+      const directive = await this.supervise(digest, evidence.turnAbort);
+      if (evidence.turnAbort?.aborted) return { type: "continue" };
       this.recentToolErrors = [];
       // Admission is enforced in pipeline.afterConductorStage (rejectReroute)
       // so illegal model directives are audited as directive_type=reroute_rejected.
@@ -609,9 +636,10 @@ export class LiveConductor {
     return undefined;
   }
 
-  private async supervise(digest: SupervisionDigest): Promise<ConductorDirective> {
+  private async supervise(digest: SupervisionDigest, signal?: AbortSignal): Promise<ConductorDirective> {
     const startedAt = Date.now();
     let parseOk = false;
+    if (signal?.aborted) return { type: "continue" };
     try {
       const conductorPrompt = loadPrompt("conductor.md");
       const userContent = [
@@ -634,11 +662,20 @@ export class LiveConductor {
         `Remaining queue: ${digest.remainingQueue.length > 0 ? digest.remainingQueue.join(" → ") : "(none)"}`,
       ].join("\n");
 
-      // Race: supervisory inference vs timeout
+      // Race: supervisory inference vs timeout or the request-wide Stop signal.
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<never>((_, reject) => {
         timeoutHandle = setTimeout(() => reject(new Error("Supervision timeout")), this.cfg.supervision_timeout_ms);
       });
+      let abortListener: (() => void) | undefined;
+      const abortPromise = signal
+        ? new Promise<never>((_, reject) => {
+            const onAbort = () => reject(new Error("Turn cancelled"));
+            abortListener = onAbort;
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          })
+        : new Promise<never>(() => {});
       let result: Awaited<ReturnType<typeof this.callModel>>;
       try {
         result = await Promise.race([
@@ -652,15 +689,19 @@ export class LiveConductor {
               max_tokens: 200,
               stageLabel: "coordinator",
               suppressActivity: true,
+              stageAbort: signal,
             }
           ),
           timeoutPromise,
+          abortPromise,
         ]);
-        clearTimeout(timeoutHandle);
       } catch (error) {
-        clearTimeout(timeoutHandle);
         throw error;
+      } finally {
+        clearTimeout(timeoutHandle);
+        if (signal && abortListener) signal.removeEventListener("abort", abortListener);
       }
+      if (signal?.aborted) return { type: "continue" };
 
       let parsed: {
         directive: string;
@@ -717,6 +758,7 @@ export class LiveConductor {
       // Default: continue (includes explicit "continue" directive)
       return { type: "continue" };
     } catch (error) {
+      if (signal?.aborted) return { type: "continue" };
       // Any error (timeout, parse failure, model error) → safe default
       console.warn(
         `[LiveConductor] supervision fallback run=${this.runId} stage=${digest.stage} ` +

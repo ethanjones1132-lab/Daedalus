@@ -2434,29 +2434,34 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       // them). Register first so a fast decision cannot outrun the registry.
       if (ctx.interactive && options.canRequestApproval) {
         installTurnApprovalMemo(ctx, async (req) => {
-          const decision = approvalRegistry.request({
-            call_id: req.call_id,
-            tool_name: req.name,
-            arguments: req.arguments,
-            policy_source: req.policy_source,
-            session_id: sessionId,
-            surface: "chat",
-            signal: streamAbort.signal,
-          });
-          const sent = writer.write(
-            encoder.encode(
-              `data: ${JSON.stringify({
-                type: "tool_approval_request",
-                call_id: req.call_id,
-                name: req.name,
-                arguments: req.arguments,
-                policy_source: req.policy_source,
-                session_id: sessionId,
-              })}\n\n`,
-            ),
-          );
-          const [approved] = await Promise.all([decision, sent]);
-          return approved;
+          const resumeDeadline = turnBudget.pauseForApproval();
+          try {
+            const decision = approvalRegistry.request({
+              call_id: req.call_id,
+              tool_name: req.name,
+              arguments: req.arguments,
+              policy_source: req.policy_source,
+              session_id: sessionId,
+              surface: "chat",
+              signal: streamAbort.signal,
+            });
+            const sent = writer.write(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  type: "tool_approval_request",
+                  call_id: req.call_id,
+                  name: req.name,
+                  arguments: req.arguments,
+                  policy_source: req.policy_source,
+                  session_id: sessionId,
+                })}\n\n`,
+              ),
+            );
+            const [approved] = await Promise.all([decision, sent]);
+            return approved;
+          } finally {
+            resumeDeadline();
+          }
         });
       }
 
@@ -4878,7 +4883,9 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         // stage timeout, token cap). Learning/reward keeps a 3-way vocabulary
         // and maps partial→degraded only at the reward boundary below.
         const pipelineOutcome: "success" | "degraded" | "failed" | "partial" =
-          result.outcome ?? (result.error || !trimmedAnswer ? "failed" : "success");
+          result.verifiedAtLimit
+            ? "success"
+            : result.outcome ?? (result.error || !trimmedAnswer ? "failed" : "success");
         const successfulToolCalls = (result.toolCalls ?? [])
           .filter((call) => !call.is_error && call.output.trim().length > 0);
         // Task acceptance must use the same evidence semantics as the
@@ -4972,10 +4979,12 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               result.reviewerAccepted === true,
             )
           : null;
-        const verifiedRunOutcome = applyStricterOutcomeFloor(
-          decision.runOutcome,
-          reward?.outcomeFloor,
-        );
+        const verifiedRunOutcome = result.verifiedAtLimit
+          ? "success"
+          : applyStricterOutcomeFloor(
+              decision.runOutcome,
+              reward?.outcomeFloor,
+            );
          if (ownsSessionState() && !turnInvalidated() && !continuityLocalTaskRun) {
            sessionMemory.updateTaskRun(sessionId, {
              status: decision.taskStatus,

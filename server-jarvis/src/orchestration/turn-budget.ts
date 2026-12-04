@@ -27,6 +27,8 @@ export interface TurnBudget {
   extendStageOnProgress(stage: string, newEvidenceCount: number): void;
   /** Add bounded local-model startup time to the active turn and stage window. */
   extendForLocalModelWarmup(stage: string, ms: number): void;
+  /** Exclude one or more interactive approval waits from the turn deadline. */
+  pauseForApproval(now?: number): (resumedAt?: number) => void;
   /**
    * Mark a budgeted stage attempt as inflight. Usage accumulates only while
    * inflight (paired with endStage). Retries that re-enter before endStage
@@ -204,7 +206,7 @@ export function scaleLastQueuedStageBudget(
   return budget.stage_ms[stage];
 }
 
-const BUDGETS: Record<TurnRequirement, Omit<TurnBudget, "requirement" | "complexity" | "startedAt" | "deadlineAt" | "remainingMs" | "stageRemainingMs" | "stageUsedMs" | "canStart" | "extendStageOnProgress" | "extendForLocalModelWarmup" | "beginStage" | "endStage" | "stageStreamDeadlineAt" | "finalStreamDeadlineAt">> = {
+const BUDGETS: Record<TurnRequirement, Omit<TurnBudget, "requirement" | "complexity" | "startedAt" | "deadlineAt" | "remainingMs" | "stageRemainingMs" | "stageUsedMs" | "canStart" | "extendStageOnProgress" | "extendForLocalModelWarmup" | "pauseForApproval" | "beginStage" | "endStage" | "stageStreamDeadlineAt" | "finalStreamDeadlineAt">> = {
   conversational: { turn_ms: 30_000, finalization_reserve_ms: 15_000, max_stage_attempts: 2, stage_ms: { coordinator: 15_000 } },
   answer_only: { turn_ms: 45_000, finalization_reserve_ms: 20_000, max_stage_attempts: 2, stage_ms: { coordinator: 15_000, planner: 15_000 } },
   // workspace_read's executor ceiling: 60_000 (not the original 25_000) — same
@@ -291,6 +293,8 @@ export function createTurnBudget(
   // not wall-clock since first entry).
   const stageUsedAccumMs = new Map<string, number>();
   const stageInflightStart = new Map<string, number>();
+  let approvalWaitCount = 0;
+  let approvalWaitStartedAt: number | undefined;
   // Extended stages may start above the default 90s progress ceiling; never
   // shrink them via extendStageOnProgress, and allow growth up to absolute_cap.
   const stageExtensionCeilingMs = extendedDeep
@@ -307,12 +311,20 @@ export function createTurnBudget(
     stage_ms,
     deadlineAt: startedAt + turn_ms,
     remainingMs(now = Date.now()) {
-      return Math.max(0, this.deadlineAt - now);
+      const activeApprovalWait = approvalWaitStartedAt === undefined
+        ? 0
+        : Math.max(0, now - approvalWaitStartedAt);
+      return Math.max(0, this.deadlineAt + activeApprovalWait - now);
     },
     stageUsedMs(stage, now = Date.now()) {
       const accumulated = stageUsedAccumMs.get(stage) ?? 0;
       const inflightStart = stageInflightStart.get(stage);
-      const inflight = inflightStart !== undefined ? Math.max(0, now - inflightStart) : 0;
+      const activeApprovalWait = approvalWaitStartedAt === undefined
+        ? 0
+        : Math.max(0, now - approvalWaitStartedAt);
+      const inflight = inflightStart !== undefined
+        ? Math.max(0, now - inflightStart - activeApprovalWait)
+        : 0;
       return accumulated + inflight;
     },
     stageRemainingMs(stage, now = Date.now()) {
@@ -359,12 +371,36 @@ export function createTurnBudget(
     finalStreamDeadlineAt() {
       // Grace applies past the normal turn deadline so a streaming final
       // answer is not mid-word chopped. Absolute hard stop still applies.
+      const activeApprovalWait = approvalWaitStartedAt === undefined
+        ? 0
+        : Math.max(0, Date.now() - approvalWaitStartedAt);
       const extendedAbsoluteCap = absolute_cap_ms + localWarmupExtensionMs;
-      const softCap = Math.min(this.deadlineAt, this.startedAt + extendedAbsoluteCap);
+      const softCap = Math.min(
+        this.deadlineAt + activeApprovalWait,
+        this.startedAt + extendedAbsoluteCap + activeApprovalWait,
+      );
       return Math.min(
         softCap + FINAL_STREAM_GRACE_MS,
-        this.startedAt + extendedAbsoluteCap + FINAL_STREAM_GRACE_MS,
+        this.startedAt + extendedAbsoluteCap + activeApprovalWait + FINAL_STREAM_GRACE_MS,
       );
+    },
+    pauseForApproval(now = Date.now()) {
+      if (approvalWaitCount === 0) approvalWaitStartedAt = now;
+      approvalWaitCount += 1;
+      let resumed = false;
+      return (resumedAt = Date.now()) => {
+        if (resumed) return;
+        resumed = true;
+        approvalWaitCount = Math.max(0, approvalWaitCount - 1);
+        if (approvalWaitCount > 0 || approvalWaitStartedAt === undefined) return;
+        const elapsed = Math.max(0, resumedAt - approvalWaitStartedAt);
+        approvalWaitStartedAt = undefined;
+        this.startedAt += elapsed;
+        this.deadlineAt += elapsed;
+        for (const [stage, start] of stageInflightStart) {
+          stageInflightStart.set(stage, start + elapsed);
+        }
+      };
     },
     extendForLocalModelWarmup(stage, ms) {
       const allowance = Math.max(0, ms);

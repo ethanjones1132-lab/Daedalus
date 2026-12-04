@@ -450,6 +450,46 @@ describe("LiveConductor", () => {
       expect(dir.newRemaining).toContain("synthesizer");
     }
   });
+
+  test("Stop aborts in-flight supervision and discards a late reroute", async () => {
+    let beginModel!: () => void;
+    let finishModel!: (result: { content: string }) => void;
+    const modelStarted = new Promise<void>((resolve) => { beginModel = resolve; });
+    const pendingModel = new Promise<{ content: string }>((resolve) => { finishModel = resolve; });
+    let attributed = 0;
+    const { conductor } = makeConductor(
+      {},
+      async (_messages, options) => {
+        expect(options?.stageAbort).toBeInstanceOf(AbortSignal);
+        beginModel();
+        return pendingModel;
+      },
+      () => { attributed++; },
+    );
+    conductor.setContext("general", "high", "run-stop-supervision");
+    const controller = new AbortController();
+    const supervision = conductor.afterStage(
+      "planner",
+      "failed",
+      "planner failed",
+      ["executor", "synthesizer"],
+      { turnAbort: controller.signal },
+    );
+
+    await modelStarted;
+    controller.abort("user stop");
+    await expect(supervision).resolves.toEqual({ type: "continue" });
+    finishModel({
+      content: JSON.stringify({
+        directive: "reroute",
+        newRemaining: ["executor", "synthesizer"],
+        reason: "late response after stop",
+      }),
+    });
+    await Promise.resolve();
+
+    expect(attributed).toBe(0);
+  });
 });
 
 // ── 2026-07-18: write-effect supervision ──
