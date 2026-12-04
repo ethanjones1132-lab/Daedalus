@@ -118,6 +118,22 @@ export interface CreateTurnBudgetOptions {
   deepTask?: boolean;
 }
 
+/**
+ * The tier windows above are sized for cloud latency. Routing alone takes about
+ * 25s on a local model, so every non-deep turn served locally gets at least this.
+ */
+export const LOCAL_INFERENCE_MIN_TURN_MS = 300_000;
+
+/**
+ * Widen a local-backend turn after its route has been chosen (so a longer window
+ * does not add stages). Only ever extends; cloud backends are untouched.
+ */
+export function extendForLocalInference(budget: TurnBudget, activeBackend: string | undefined): void {
+  if (activeBackend !== "llama_cpp" && activeBackend !== "ollama") return;
+  const shortfall = LOCAL_INFERENCE_MIN_TURN_MS - budget.turn_ms;
+  if (shortfall > 0) budget.extendForLocalModelWarmup("executor", shortfall);
+}
+
 /** Runtime starvation codes — not model failure for learning consumers. */
 export const RUNTIME_STARVATION_ERROR_CODES = new Set([
   "stage_window_exhausted",

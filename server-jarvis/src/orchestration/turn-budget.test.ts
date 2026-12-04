@@ -5,6 +5,8 @@ import {
   computeRequestTimeoutMs,
   EXTENDED_DEEP_EXECUTOR_MS,
   EXTENDED_DEEP_TURN_MS,
+  extendForLocalInference,
+  LOCAL_INFERENCE_MIN_TURN_MS,
   FINAL_STREAM_GRACE_MS,
   FORCED_DEEP_READ_EXECUTOR_MS,
   FORCED_DEEP_READ_TURN_MS,
@@ -47,6 +49,31 @@ describe("turn budgets", () => {
     expect(budget.deadlineAt).toBe(210_000);
     expect(budget.stageRemainingMs("coordinator", 0)).toBe(195_000);
     expect(budget.finalStreamDeadlineAt()).toBe(240_000);
+  });
+
+  test("a local backend gets a window sized for local latency, cloud backends do not", () => {
+    // Installed app, 2026-12-04: a plain question died at the 45s answer_only
+    // window, 26s of which was routing.
+    for (const backend of ["llama_cpp", "ollama"]) {
+      const budget = createTurnBudget("answer_only", "medium", 0);
+      extendForLocalInference(budget, backend);
+      expect(budget.deadlineAt).toBe(LOCAL_INFERENCE_MIN_TURN_MS);
+      expect(budget.remainingMs(26_000)).toBe(LOCAL_INFERENCE_MIN_TURN_MS - 26_000);
+      extendForLocalInference(budget, backend);
+      expect(budget.deadlineAt).toBe(LOCAL_INFERENCE_MIN_TURN_MS);
+    }
+    const read = createTurnBudget("workspace_read", "medium", 0);
+    extendForLocalInference(read, "llama_cpp");
+    expect(read.stageRemainingMs("executor", 0)).toBe(60_000 + LOCAL_INFERENCE_MIN_TURN_MS - 75_000);
+
+    const cloud = createTurnBudget("answer_only", "medium", 0);
+    extendForLocalInference(cloud, "openrouter");
+    expect(cloud.deadlineAt).toBe(45_000);
+
+    const deep = createTurnBudget("full_execution", "high", 0, { deepTask: true });
+    const before = deep.deadlineAt;
+    extendForLocalInference(deep, "llama_cpp");
+    expect(deep.deadlineAt).toBe(before);
   });
 
   test("request timeouts follow stage remaining time with a 60s floor", () => {

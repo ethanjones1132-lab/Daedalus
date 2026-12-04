@@ -256,7 +256,7 @@ import { PipelineExecutor, productionExecutorDelegateRuntime } from "./orchestra
 import { extractRootGrants } from "./orchestration/workspace-grants";
 import { combinedStageExclusions, StageHealthRegistry, type RecoverableFailureKind } from "./orchestration/stage-health";
 import { ModelScorecard, type ScorecardAttempt } from "./orchestration/model-scorecard";
-import { computeBoundedRequestTimeoutMs, createTurnBudget, requestTimeoutMessage } from "./orchestration/turn-budget";
+import { computeBoundedRequestTimeoutMs, createTurnBudget, extendForLocalInference, requestTimeoutMessage } from "./orchestration/turn-budget";
 import { assessWorkspaceEvidence, isDeepReadRequest, resolveWorkspaceReadScope } from "./orchestration/evidence-sufficiency";
 import { FORCE_DEEP_READ_PATTERN } from "./orchestration/repetition-guard";
 import { acquireAdmissionForStream } from "./orchestration/admission-boundary";
@@ -4356,6 +4356,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             `(requirement=${turnReq.requirement} turn_ms=${turnBudget.turn_ms})`,
           );
         }
+        extendForLocalInference(turnBudget, cfg.active_backend);
         const executablePipeline = reconciled.pipeline;
         const executableRoute = { ...route, pipeline: executablePipeline as typeof route.pipeline };
         const executionProfile: ExecutionProfile = normalized.profile;
