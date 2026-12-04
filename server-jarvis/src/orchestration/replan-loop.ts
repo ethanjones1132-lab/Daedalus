@@ -13,6 +13,7 @@ import type { TurnRequirement } from "./turn-requirements";
 import { normalizeRoute } from "./route-normalization";
 import { splitPipelineAtReplan, buildReplanRequest } from "./replan";
 import type { PipelineStageState } from "./stage-output";
+import { composeLimitAnswer, hasVerifiedWriteAtLimit } from "./pipeline";
 import type { SessionReplanCounter, ReplanCapKind } from "./replan-telemetry";
 import { segmentOutcomeFromCarry } from "./replan-telemetry";
 import {
@@ -104,6 +105,13 @@ export interface ReplanLoopArgs {
  * (graceful degradation — never an aborted turn).
  */
 export async function runPipelineWithReplanning(args: ReplanLoopArgs): Promise<PipelineResult> {
+  const isCancelled = () => args.routeOptions.signal?.aborted === true;
+  const cancelledResult = (): PipelineResult => ({
+    answer: "",
+    cancelled: true,
+    outcome: "failed",
+    error_code: "turn_cancelled",
+  });
   let decision = args.initialDecision;
   let carry: PipelineStageState = {};
   let replans = 0;
@@ -130,6 +138,7 @@ export async function runPipelineWithReplanning(args: ReplanLoopArgs): Promise<P
   };
 
   while (true) {
+    if (isCancelled()) return cancelledResult();
     const normalized = normalizeRoute(decision, args.turnRequirement, "model");
     const hasReplanMarker = decision.pipeline.includes("conductor_replan");
     // B-04: when a session counter is in play, the per-turn cap is the
@@ -188,6 +197,7 @@ export async function runPipelineWithReplanning(args: ReplanLoopArgs): Promise<P
         },
         carry,
       );
+      if (isCancelled()) return cancelledResult();
       // T2.4: mid-run replan trigger. When caps remain, re-route and continue.
       if (segment.replanRequested && !budgetExhausted) {
         carry = segment.state;
@@ -205,6 +215,7 @@ export async function runPipelineWithReplanning(args: ReplanLoopArgs): Promise<P
             { ...args.baseOptions, allowMidRunReplan: false },
             carry,
           );
+          if (isCancelled()) return cancelledResult();
           return finalizeSegment(finalSegment, sessionCapHit);
         }
         args.onStateChange({
@@ -226,10 +237,12 @@ export async function runPipelineWithReplanning(args: ReplanLoopArgs): Promise<P
         try {
           replanDecision = await args.coordinator.route(replanRequestText, args.routeOptions);
         } catch (routeErr) {
+          if (isCancelled()) return cancelledResult();
           console.warn(
             `[replan-loop] mid-run replan coordinator failed (${(routeErr as Error)?.message ?? routeErr}) — finishing without replan`,
           );
         }
+        if (isCancelled()) return cancelledResult();
         if (!replanDecision) {
           const finalSegment = await args.executor.executeSegment(
             args.contextMessage,
@@ -239,6 +252,7 @@ export async function runPipelineWithReplanning(args: ReplanLoopArgs): Promise<P
             { ...args.baseOptions, allowMidRunReplan: false },
             carry,
           );
+          if (isCancelled()) return cancelledResult();
           return finalizeSegment(finalSegment, sessionCapHit);
         }
         decision = replanDecision;
@@ -281,6 +295,7 @@ export async function runPipelineWithReplanning(args: ReplanLoopArgs): Promise<P
       },
       carry,
     );
+    if (isCancelled()) return cancelledResult();
     carry = segment.state;
 
     // The executor exhausted its bounded failed-write recovery and already
@@ -298,8 +313,10 @@ export async function runPipelineWithReplanning(args: ReplanLoopArgs): Promise<P
     // replan marker and runs the remainder to completion.
     try {
       decision = await args.coordinator.route(replanRequestText, args.routeOptions);
+      if (isCancelled()) return cancelledResult();
       decisionRevised = true;
     } catch (routeErr) {
+      if (isCancelled()) return cancelledResult();
       console.warn(
         `[replan-loop] conductor_replan coordinator failed (${(routeErr as Error)?.message ?? routeErr}) — continuing with planned stages`,
       );
@@ -374,6 +391,30 @@ function finalizeSegment(segment: PipelineSegmentResult, sessionCapHit: boolean)
   // T2.4: propagate partialStage so truncation honesty does not regress when
   // all turns flow through the replan wrapper.
   const partialErrorCode = segment.partialStage?.errorCode;
+
+  const limitCode = partialErrorCode === "turn_deadline" || partialErrorCode === "stage_window_exhausted"
+    ? partialErrorCode
+    : undefined;
+  if (limitCode) {
+    const verifiedAtLimit =
+      !segment.synthesizerFatalError &&
+      segment.checkResult?.passed !== false &&
+      segment.state.reviewer?.hasIssues !== true &&
+      hasVerifiedWriteAtLimit(segment.state.executor?.toolCalls ?? []);
+    return {
+      // A streamed or finished answer is never replaced by the status text.
+      answer: segment.synthesizerAnswer?.trim()
+        ? segment.synthesizerAnswer
+        : composeLimitAnswer(segment.state, limitCode),
+      error: segment.synthesizerFatalError,
+      outcome: verifiedAtLimit ? "success" : "partial",
+      error_code: verifiedAtLimit ? undefined : limitCode,
+      verifiedAtLimit,
+      toolCalls: segment.state.executor?.toolCalls,
+      replanRequested: segment.replanRequested,
+      ...checkFields,
+    };
+  }
 
   if (segment.synthesizerAnswer === undefined) {
     let gated = applyEffectGate(

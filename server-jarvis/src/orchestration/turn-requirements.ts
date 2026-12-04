@@ -281,7 +281,7 @@ function findWorkCommencement(text: string): WorkCommencementMatch | null {
 }
 
 const ABSTRACT_DELIVERABLE =
-  /\b(plan|report|summary|analysis|roadmap|proposal|assessment|overview|recommendation|strategy|outline|write[- ]?up)\b/i;
+  /\b(plan|report|summary|analysis|roadmap|proposal|assessment|overview|recommendation|strategy|outline|write[- ]?up|explanation)\b/i;
 // Work-item nouns (phase/task/step/...) are concrete: "implement phase 1"
 // means "do the work of phase 1", which in an implementation session means
 // mutating files. (2026-07-17 incident: "Begin implementing phase 1" carried
@@ -296,6 +296,24 @@ const ABSTRACT_DELIVERABLE =
 // turn shipped as `success` (self-tuning.db run_247d1cf1).
 const CONCRETE_WRITE_TARGET =
   /\b(file|repo(?:sitory)?|path|workspace|code|source|doc(?:ument)?|config(?:uration)?|test|script|directory|folder|module|package|app(?:lication)?|project|table|database|schema|target|phase|task|step|item|milestone|feature|functionality|fix(?:es)?|bug|crash|issue|chang(?:e|es)|edit(?:s)?|modification(?:s)?|patch(?:es)?|diff(?:s)?|update(?:s)?|improvement(?:s)?)\b/i;
+
+function asksOnlyForAbstractDeliverables(
+  text: string,
+  mutationMatches: RegExpMatchArray[],
+): boolean {
+  const actionable = mutationMatches.filter((match) => !isNegatedMutation(text, match.index ?? 0));
+  return actionable.length > 0 && actionable.every((match) => {
+    // Only composing prose qualifies: "delete the old plan" or "fix the
+    // report" still change something that exists.
+    if (!/^writ/i.test(match[0])) return false;
+    const objectStart = (match.index ?? 0) + match[0].length;
+    const objectWindow = text
+      .slice(objectStart, objectStart + 90)
+      .split(/[!?;\n]|\.(?=\s+[A-Z]|\s*$)/, 1)[0];
+    const hasConcreteTarget = Boolean(detectPath(objectWindow)) || CONCRETE_WRITE_TARGET.test(objectWindow);
+    return ABSTRACT_DELIVERABLE.test(objectWindow) && !hasConcreteTarget;
+  });
+}
 
 // Generic action verb + mutation-ARTIFACT noun ("make the fixes", "do the
 // edits", "handle the remaining changes"). These verbs are far too ambiguous
@@ -605,7 +623,7 @@ export function classifyTurnRequirements(message: string): TurnRequirementResult
   // Unnegated mutation intent wins outright — even with a path present,
   // "fix C:\x.ts" is a change request, not a read. Negated mutation language
   // remains observable in signals but cannot grant write/command authority.
-  if (hasMutation) {
+  if (hasMutation && !asksOnlyForAbstractDeliverables(intentText, mutationMatches)) {
     return { requirement: "full_execution", signals };
   }
 

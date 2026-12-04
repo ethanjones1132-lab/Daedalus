@@ -14,6 +14,7 @@ import { runBuildCheck, writtenPathsFrom } from "./build-check";
 import { ensureVerificationWorkspaceCached } from "./verification-workspace";
 import { BUILTIN_MODES, executorTurnLimit, getToolsForMode } from "./modes";
 import { toolResultModelText, type ToolRuntime, type ExecutionContext, type ToolTraceObservation } from "../tool-runtime";
+import { toolExecutionIdentity } from "../approval-registry";
 import type { CallModelFn, ChatMessage } from "./router";
 import type { SharedContextHints, StageName, WorkerInstructions } from "./coordinator";
 import type { SessionMemory } from "./session-memory";
@@ -432,26 +433,48 @@ export function verifiedInspectionOnlySincePassingTest(
   stageStart: number,
   currentTurnStart: number,
 ): boolean {
-  let testIndex = -1;
-  for (let index = stageStart; index < calls.length; index++) {
-    if (isTestCommandRecord(calls[index])) testIndex = index;
-  }
-  if (testIndex < 0 || calls[testIndex].is_error) return false;
-  const writeIndex = calls.findLastIndex((call, index) =>
-    index >= stageStart && index < testIndex && !call.is_error && WRITE_EFFECT_TOOLS.has(call.name),
+  const first = Math.max(0, stageStart);
+  const latestSuccessfulWrite = calls.findLastIndex((call, index) =>
+    index >= first && !call.is_error && WRITE_EFFECT_TOOLS.has(call.name),
   );
-  if (writeIndex < 0) return false;
+  if (latestSuccessfulWrite < 0) return false;
 
-  const earlierAfterTest = calls.slice(testIndex + 1, currentTurnStart);
-  const currentTurn = calls.slice(currentTurnStart);
-  const afterTest = [...earlierAfterTest, ...currentTurn];
-  if (currentTurn.length === 0 || afterTest.some((call) =>
-    call.is_error || !VERIFIED_STAGE_INSPECTION_TOOLS.has(call.name),
+  // Pin the first passing check after the latest edit. A later repeat of that
+  // same executable command is not new evidence and must not move this anchor.
+  const passingTestIndex = calls.findIndex((call, index) =>
+    index > latestSuccessfulWrite && isTestCommandRecord(call) && !call.is_error,
+  );
+  if (passingTestIndex < 0) return false;
+  const passingTest = calls[passingTestIndex];
+  const passingTestIdentity = toolExecutionIdentity("bash", passingTest.arguments);
+  if (passingTestIdentity === undefined) return false;
+
+  const earlierEnd = Math.max(passingTestIndex + 1, Math.min(currentTurnStart, calls.length));
+  const earlierAfterTest = calls.slice(passingTestIndex + 1, earlierEnd);
+  const currentTurn = calls.slice(Math.max(passingTestIndex + 1, currentTurnStart));
+  if (currentTurn.length === 0) return false;
+
+  const isRepeatedPassingTest = (call: ToolCallRecord): boolean =>
+    isTestCommandRecord(call) && !call.is_error &&
+    toolExecutionIdentity("bash", call.arguments) === passingTestIdentity;
+  const identity = (call: ToolCallRecord) =>
+    toolExecutionIdentity(call.name, call.arguments) ?? `${call.name}\n${JSON.stringify(call.arguments)}`;
+  const isInspection = (call: ToolCallRecord): boolean =>
+    !call.is_error && VERIFIED_STAGE_INSPECTION_TOOLS.has(call.name);
+
+  // A failed check, different command, edit, or other operation is meaningful
+  // new information and cancels the repeat-inspection stop condition.
+  if ([...earlierAfterTest, ...currentTurn].some((call) =>
+    !isRepeatedPassingTest(call) && !isInspection(call),
   )) return false;
 
-  const identity = (call: ToolCallRecord) => `${call.name}\n${JSON.stringify(call.arguments)}`;
-  const seen = new Set(earlierAfterTest.map(identity));
-  return currentTurn.every((call) => seen.has(identity(call)));
+  const earlierInspections = earlierAfterTest.filter(isInspection);
+  const currentInspections = currentTurn.filter(isInspection);
+  if (currentInspections.length === 0) return false;
+  const seen = new Set(earlierInspections.map(identity));
+  return currentTurn.every((call) =>
+    isRepeatedPassingTest(call) || (isInspection(call) && seen.has(identity(call))),
+  );
 }
 const PIPELINE_TOOL_RESULT_NOTE =
   "Result recorded in full for verification. Re-run the tool with a narrower target if you need the elided middle.";
@@ -663,41 +686,97 @@ export function selectAnchorFiles(listingEntries: string[]): string[] {
  * user a transient model issue produced nothing.
  */
 export function composeEvidenceFallbackAnswer(state: PipelineStageState): string {
-  const calls = (state.executor?.toolCalls ?? []).filter(
+  const allCalls = (state.executor?.toolCalls ?? []).filter(
+    (c) => !isDuplicateToolDeflection(c),
+  );
+  const calls = allCalls.filter(
     (c) => !c.is_error && c.output.trim().length > 0 && !isDuplicateToolDeflection(c),
   );
-  if (calls.length === 0) return "";
-  const reads = calls.filter((c) => c.name === "read_file" || c.name === "grep");
-  const listings = calls.filter((c) => c.name === "list_directory" || c.name === "glob");
-  const other = calls.filter((c) => !reads.includes(c) && !listings.includes(c));
-  const target = (c: ToolCallRecord): string => {
-    const args = c.arguments as Record<string, unknown> | undefined;
-    if (typeof args?.path === "string") return args.path;
-    if (typeof args?.pattern === "string") return args.pattern;
-    return JSON.stringify(c.arguments ?? {});
-  };
-  const lines: string[] = [
-    "The synthesis model produced no final answer this turn, so here is the evidence that was actually gathered, unsummarized:",
-    "",
-  ];
-  for (const call of reads.slice(0, 6)) {
-    lines.push(`### ${call.name}: \`${target(call)}\``, "", "```", call.output.slice(0, 1_500), "```", "");
+  const lastCheck = allCalls.filter(isCheckCommandRecord).at(-1);
+  const writes = allCalls.filter((call) => !call.is_error && WRITE_EFFECT_TOOLS.has(call.name));
+  // Names only: what was inspected is useful, the raw bodies are not an answer.
+  const inspected = [...new Set(calls
+    .filter((call) => VERIFIED_STAGE_INSPECTION_TOOLS.has(call.name))
+    .map((call) => writeTarget(call).split(/[\\/]/).filter(Boolean).at(-1))
+    .filter(Boolean))].slice(0, 8);
+  if (calls.length === 0 && writes.length === 0 && !lastCheck) return "";
+  const changedPaths = [...new Set(writes.map(writeTarget).filter(Boolean))].slice(0, 6);
+  const changeSummary = changedPaths.length > 0
+    ? changedPaths.map((path) => `\`${path}\``).join(", ")
+    : writes.length > 0
+      ? `${writes.length} successful write operation(s); no path was recorded`
+      : "no successful workspace changes were recorded";
+  const checkSummary = lastCheck
+    ? `${checkLabel(lastCheck)} — ${lastCheck.is_error ? "failed" : "passed"}`
+    : "none recorded";
+  return [
+    "No complete assistant summary is available, so this status is based on recorded tool results.",
+    `**Changes recorded:** ${changeSummary}.`,
+    `**Last check:** ${checkSummary}.`,
+    ...(inspected.length > 0 ? [`**Looked at:** ${inspected.map((name) => `\`${name}\``).join(", ")}.`] : []),
+    "**Not completed:** final answer synthesis.",
+  ].join("\n");
+}
+
+function writeTarget(call: ToolCallRecord): string {
+  const args = call.arguments as Record<string, unknown> | undefined;
+  for (const key of ["path", "file_path", "target_path", "target"]) {
+    const value = args?.[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
   }
-  if (listings.length > 0) {
-    lines.push(
-      `**Directories inspected:** ${listings.slice(0, 8).map((c) => `\`${target(c)}\``).join(", ")}`,
-      "",
-    );
+  return "";
+}
+
+function isCheckCommandRecord(call: ToolCallRecord): boolean {
+  if (isTestCommandRecord(call)) return true;
+  if (call.name !== "bash") return false;
+  const command = (call.arguments as Record<string, unknown> | undefined)?.command;
+  return typeof command === "string" &&
+    /(?:^|[;&|\s])(?:cargo\s+(?:check|build)|go\s+(?:test|build)|(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:test|check|build|lint|typecheck)|(?:tsc|eslint|ruff|mypy|pytest))\b/i.test(command);
+}
+
+function checkLabel(call: ToolCallRecord): string {
+  const command = String((call.arguments as Record<string, unknown> | undefined)?.command ?? "");
+  const pythonTest = command.match(/\bpython(?:3)?\s+([^\s;&|]+)/i)?.[1];
+  if (pythonTest) return pythonTest.split(/[\\/]/).at(-1) ?? "Python test command";
+  const known = command.match(/\b(?:bun(?:x)?\s+test|pytest|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|cargo\s+(?:check|test|build)|go\s+(?:test|build)|tsc(?:\s+--noEmit)?|eslint|ruff|mypy)\b/i)?.[0];
+  return known ?? "check command";
+}
+
+export type LimitStopReason = "turn_deadline" | "stage_window_exhausted";
+
+/**
+ * Short, evidence-only answer for a deadline exit. With no evidence it stays
+ * empty, so the caller's "ran out of time" notice applies.
+ */
+export function composeLimitAnswer(
+  state: PipelineStageState,
+  stopReason: LimitStopReason,
+): string {
+  const stoppedAt = stopReason === "turn_deadline" ? "turn deadline" : "stage time limit";
+  return composeEvidenceFallbackAnswer(state).replace(
+    "No complete assistant summary is available, so this status is based on recorded tool results.",
+    `The ${stoppedAt} expired before final answer synthesis completed. This status is based on recorded tool results.`,
+  );
+}
+
+/** Passing check after a write, with no later write or different shell action. */
+export function hasVerifiedWriteAtLimit(calls: readonly ToolCallRecord[]): boolean {
+  const lastWriteIndex = calls.findLastIndex((call) =>
+    !call.is_error && WRITE_EFFECT_TOOLS.has(call.name),
+  );
+  if (lastWriteIndex < 0) return false;
+  const lastCheckIndex = calls.findLastIndex((call) => isTestCommandRecord(call));
+  if (lastCheckIndex <= lastWriteIndex || calls[lastCheckIndex]?.is_error) return false;
+  const check = calls[lastCheckIndex]!;
+  const identity = toolExecutionIdentity("bash", check.arguments);
+  if (!identity) return false;
+  for (let index = lastCheckIndex + 1; index < calls.length; index++) {
+    const call = calls[index]!;
+    if (WRITE_EFFECT_TOOLS.has(call.name)) return false;
+    if (call.name === "bash" && toolExecutionIdentity("bash", call.arguments) !== identity) return false;
   }
-  for (const call of other.slice(0, 3)) {
-    lines.push(`**${call.name}** \`${target(call)}\`: ${call.output.slice(0, 300)}`, "");
-  }
-  const reviewerNotes = state.reviewer?.feedback?.trim();
-  if (reviewerNotes && reviewerNotes !== "No review stage executed.") {
-    lines.push(`**Reviewer notes:** ${reviewerNotes.slice(0, 600)}`, "");
-  }
-  lines.push("_Runtime-composed digest (no synthesizer output). A follow-up request continues from this evidence._");
-  return lines.join("\n");
+  return true;
 }
 
 /**
@@ -879,6 +958,8 @@ export interface PipelineResult {
   error?: string;
   /** Terminal request cancellation; production maps this to StreamCancelledError. */
   cancelled?: boolean;
+  /** Successful write + passing post-write test established from tool records before a limit. */
+  verifiedAtLimit?: boolean;
   recursion_depth?: number;
   /** Truthful run outcome. Absent is treated as "success" by legacy callers. */
   outcome?: PipelineOutcome;
@@ -1253,15 +1334,21 @@ export class PipelineExecutor {
     remainingQueue: StageName[],
     evidence?: ConductorStageEvidence,
   ): Promise<ConductorDirective | null> {
-    if (!this.conductor) return null;
+    if (!this.conductor || options.turnAbort?.aborted) return null;
     let directive: ConductorDirective;
     try {
       // The executor owns the real stage ordering; pass the actual remaining
       // queue so the conductor can avoid work when a stage completed cleanly.
-      directive = await this.conductor.live.afterStage(stage, outcome, output, remainingQueue, evidence);
+      directive = await this.conductor.live.afterStage(stage, outcome, output, remainingQueue, {
+        ...evidence,
+        turnAbort: options.turnAbort,
+      });
     } catch {
       return null;
     }
+    // Stop may arrive while conductor inference is in flight. No late directive
+    // from this run may mutate its work queue or be relayed as an applied reroute.
+    if (options.turnAbort?.aborted) return null;
 
     if (directive.type === "abort_stage") {
       this.conductor.bus.resolveAbort(directive.stage);
@@ -2360,6 +2447,7 @@ export class PipelineExecutor {
       });
       const { totalSuccessfulReads, ...midLoopEvidence } = evidence;
       const base: MidLoopSignal = {
+              turnAbort: options.turnAbort,
               totalSuccessfulReads,
               writeIntent: requiresWriteEffect,
               turnCount: turnCountForSignal,
@@ -5432,17 +5520,23 @@ export class PipelineExecutor {
       // run's gathered evidence in `state` — composing a digest costs zero
       // model time even at the deadline, so the user gets grounded content
       // instead of "(no output: turn_deadline)".
-      const deadlineSalvage = hasPartialDeadlineAnswer ? streamedAnswer : composeEvidenceFallbackAnswer(state);
+      // What the user already watched stream in always wins over a status text.
+      const limitSalvage = hasPartialDeadlineAnswer
+        ? streamedAnswer
+        : composeLimitAnswer(
+            state,
+            starvationCode === "stage_window_exhausted" ? "stage_window_exhausted" : "turn_deadline",
+          );
       if (deadlineStopReason === "turn_deadline" || starvationCode === "turn_deadline") {
         return {
-          answer: deadlineSalvage,
+          answer: limitSalvage,
           emptyCompletion: false,
           partialErrorCode: "turn_deadline",
         };
       }
       if (starvationCode === "stage_window_exhausted") {
         return {
-          answer: deadlineSalvage,
+          answer: limitSalvage,
           emptyCompletion: false,
           partialErrorCode: "stage_window_exhausted",
         };

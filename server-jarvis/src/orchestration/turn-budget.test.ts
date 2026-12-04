@@ -17,6 +17,28 @@ import { AgentPool, firstTokenTimeoutFor } from "./agent-pool";
 import { resolveTurnRequirement } from "./turn-requirements";
 
 describe("turn budgets", () => {
+  test("approval waits pause turn and inflight stage clocks, including overlapping approvals", () => {
+    const budget = createTurnBudget("full_execution", "high", 0);
+    const originalDeadline = budget.deadlineAt;
+    budget.beginStage("executor", 100);
+
+    const resumeFirst = budget.pauseForApproval(200);
+    const resumeSecond = budget.pauseForApproval(250);
+    expect(budget.remainingMs(1_000)).toBe(originalDeadline - 200);
+    expect(budget.stageUsedMs("executor", 1_000)).toBe(100);
+
+    resumeFirst(1_200);
+    expect(budget.deadlineAt).toBe(originalDeadline);
+    resumeSecond(1_500);
+    expect(budget.deadlineAt).toBe(originalDeadline + 1_300);
+    expect(budget.startedAt).toBe(1_300);
+    expect(budget.stageUsedMs("executor", 1_500)).toBe(100);
+
+    // A settled approval wait can be closed from a finally block more than once.
+    resumeSecond(1_700);
+    expect(budget.deadlineAt).toBe(originalDeadline + 1_300);
+  });
+
   test("local model warm-up extends the turn, stage, and final stream cap together", () => {
     const budget = createTurnBudget("conversational", "medium", 0);
     budget.extendForLocalModelWarmup("coordinator", 180_000);

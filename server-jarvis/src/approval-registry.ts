@@ -28,6 +28,43 @@ const NON_MUTATING_TOOLS = new Set([
   "git_metadata", "git_log", "git_diff", "web_fetch",
 ]);
 
+function stableJson(value: unknown): string | undefined {
+  try {
+    const normalize = (item: unknown): unknown => {
+      if (Array.isArray(item)) return item.map(normalize);
+      if (item && typeof item === "object") {
+        return Object.fromEntries(
+          Object.entries(item as Record<string, unknown>)
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([key, child]) => [key, normalize(child)]),
+        );
+      }
+      return item;
+    };
+    const serialized = JSON.stringify(normalize(value));
+    return serialized === undefined ? undefined : serialized;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Identity of the inputs that can change a tool's execution. */
+export function toolExecutionIdentity(
+  name: string,
+  args: Record<string, unknown> | undefined,
+): string | undefined {
+  let executionArgs = args;
+  // bash's description is UI text only; command, cwd, timeout_ms, and any
+  // future execution argument remain part of the approval identity.
+  if (name === "bash" && args && Object.hasOwn(args, "description")) {
+    executionArgs = Object.fromEntries(
+      Object.entries(args).filter(([key]) => key !== "description"),
+    );
+  }
+  const serialized = stableJson(executionArgs);
+  return serialized === undefined ? undefined : `${name.length}:${name}${serialized}`;
+}
+
 export function createTurnApprovalMemo(
   request: (details: TurnApprovalRequest) => Promise<boolean>,
 ): {
@@ -36,16 +73,8 @@ export function createTurnApprovalMemo(
 } {
   const approved = new Set<string>();
   const pending = new Map<string, Promise<boolean>>();
-  const keyFor = (details: { name: string; arguments?: Record<string, unknown> }) => {
-    let serialized: string;
-    try {
-      serialized = JSON.stringify(details.arguments);
-    } catch {
-      return undefined;
-    }
-    if (serialized === undefined) return undefined;
-    return `${details.name.length}:${details.name}${serialized}`;
-  };
+  const keyFor = (details: { name: string; arguments?: Record<string, unknown> }) =>
+    toolExecutionIdentity(details.name, details.arguments);
   return {
     async request(details) {
       const key = keyFor(details);

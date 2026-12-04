@@ -986,3 +986,142 @@ describe("runPipelineWithReplanning — B-04 session cap + telemetry", () => {
     expect(counter.used("b04-s5")).toBe(1);
   });
 });
+
+describe("runPipelineWithReplanning cancellation", () => {
+  test("Stop during a replan discards the late route and returns cancelled", async () => {
+    let beginRoute!: () => void;
+    let finishRoute!: (decision: CoordinatorResult) => void;
+    const routeStarted = new Promise<void>((resolve) => { beginRoute = resolve; });
+    const pendingRoute = new Promise<CoordinatorResult>((resolve) => { finishRoute = resolve; });
+    const controller = new AbortController();
+    const states: Array<{ stage: string; status: string }> = [];
+    let executions = 0;
+    const executor = {
+      executeSegment: async () => {
+        executions++;
+        return {
+          state: { executor: { ok: true, narrative: "executor completed", toolCalls: [] } },
+        };
+      },
+    } as unknown as PipelineExecutor;
+    const coordinator = new Coordinator((async () => ({ content: "unused" })) as any);
+    coordinator.route = (async () => {
+      beginRoute();
+      return pendingRoute;
+    }) as typeof coordinator.route;
+
+    const run = runPipelineWithReplanning({
+      contextMessage: "fix the bug and run its test",
+      initialDecision: baseDecision({
+        pipeline: ["executor", "conductor_replan", "reviewer", "synthesizer"],
+      }),
+      turnRequirement: "full_execution",
+      coordinator,
+      routeOptions: { sessionId: "stop-during-replan", signal: controller.signal },
+      executor,
+      agentRunId: "run-stop-during-replan",
+      onStateChange: (state) => states.push({ stage: state.stage, status: state.status }),
+      baseOptions: {},
+      maxReplans: 2,
+    });
+
+    await routeStarted;
+    controller.abort("user stop");
+    finishRoute(baseDecision({ pipeline: ["reviewer", "synthesizer"] }));
+    const result = await run;
+
+    expect(result.cancelled).toBe(true);
+    expect(result.error_code).toBe("turn_cancelled");
+    expect(executions).toBe(1);
+    expect(states.some((state) => state.stage === "conductor_replan" && state.status === "done")).toBe(false);
+  });
+});
+
+describe("runPipelineWithReplanning deadline finalization", () => {
+  test("a passing post-write test is success at the limit; unverified work remains partial", async () => {
+    const write = {
+      name: "write_file",
+      arguments: { path: "pricing.py", content: "fixed" },
+      output: "Wrote pricing.py",
+      is_error: false,
+      duration_ms: 1,
+    };
+    const passingTest = {
+      name: "bash",
+      arguments: { command: "python test_pricing.py", cwd: "D:/jarvis-lab/py-shop" },
+      output: "Ran 3 tests: OK",
+      is_error: false,
+      duration_ms: 1,
+    };
+    const runAtLimit = async (toolCalls: any[]) => {
+      const executor = {
+        executeSegment: async () => ({
+          state: { executor: { ok: true, narrative: "completed edit", toolCalls } },
+          partialStage: { stage: "synthesizer", errorCode: "turn_deadline" },
+        }),
+      } as unknown as PipelineExecutor;
+      const coordinator = new Coordinator((async () => ({ content: "unused" })) as any);
+      return runPipelineWithReplanning({
+        contextMessage: "fix pricing and verify it",
+        initialDecision: baseDecision({ pipeline: ["executor", "synthesizer"] }),
+        turnRequirement: "full_execution",
+        coordinator,
+        routeOptions: { sessionId: "deadline-finalization" },
+        executor,
+        agentRunId: "run-deadline-finalization",
+        onStateChange: () => {},
+        baseOptions: {},
+        maxReplans: 0,
+      });
+    };
+
+    const verified = await runAtLimit([write, passingTest]);
+    expect(verified.verifiedAtLimit).toBe(true);
+    expect(verified.outcome).toBe("success");
+    expect(verified.error_code).toBeUndefined();
+    expect(verified.answer).toContain("turn deadline");
+    expect(verified.answer).toContain("pricing.py");
+    expect(verified.answer).toContain("passed");
+    expect(verified.answer).toContain("Not completed:");
+
+    const unverified = await runAtLimit([write]);
+    expect(unverified.verifiedAtLimit).toBe(false);
+    expect(unverified.outcome).toBe("partial");
+    expect(unverified.error_code).toBe("turn_deadline");
+    expect(unverified.answer).toContain("Not completed:");
+  });
+});
+
+describe("runPipelineWithReplanning limit answers", () => {
+  test("a real answer survives an earlier stage running out of time, and review issues block success", async () => {
+    const calls = [
+      { name: "write_file", arguments: { path: "pricing.py" }, output: "Wrote pricing.py", is_error: false, duration_ms: 1 },
+      { name: "bash", arguments: { command: "python test_pricing.py" }, output: "OK", is_error: false, duration_ms: 1 },
+    ];
+    const executor = {
+      executeSegment: async () => ({
+        state: {
+          executor: { ok: true, narrative: "edited", toolCalls: calls },
+          reviewer: { ok: true, feedback: "REJECT: only one of two bugs fixed", hasIssues: true },
+        },
+        partialStage: { stage: "executor", errorCode: "stage_window_exhausted" },
+        synthesizerAnswer: "I fixed one bug; the second is still open.",
+      }),
+    } as unknown as PipelineExecutor;
+    const result = await runPipelineWithReplanning({
+      contextMessage: "fix pricing and verify it",
+      initialDecision: baseDecision({ pipeline: ["executor", "synthesizer"] }),
+      turnRequirement: "full_execution",
+      coordinator: new Coordinator((async () => ({ content: "unused" })) as any),
+      routeOptions: { sessionId: "limit-answer" },
+      executor,
+      agentRunId: "run-limit-answer",
+      onStateChange: () => {},
+      baseOptions: {},
+      maxReplans: 0,
+    });
+    expect(result.answer).toBe("I fixed one bug; the second is still open.");
+    expect(result.outcome).toBe("partial");
+    expect(result.verifiedAtLimit).toBe(false);
+  });
+});

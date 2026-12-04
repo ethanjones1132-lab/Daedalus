@@ -50,6 +50,8 @@ export interface MidLoopVerificationSnapshot {
 }
 
 export interface MidLoopSignal {
+  /** Request-wide Stop signal for in-flight resident supervision. */
+  turnAbort?: AbortSignal;
   writeIntent: boolean;
   successfulWrites: number;
   distinctSuccessfulReads: number;

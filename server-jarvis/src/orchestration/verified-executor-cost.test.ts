@@ -57,6 +57,48 @@ describe("verified executor cost", () => {
     expect(verifiedInspectionOnlySincePassingTest([write, passingTest, write, read, read], 0, 4)).toBe(false);
   });
 
+  test("ignores a repeated identical passing command but rejects new evidence", () => {
+    const write = {
+      name: "write_file", arguments: { path: "pricing.py", content: "fixed" },
+      output: "Wrote pricing.py", is_error: false, duration_ms: 1,
+    };
+    const passingTest = {
+      name: "bash",
+      arguments: { command: "python test_pricing.py", cwd: "D:/jarvis-lab/py-shop", timeout_ms: 30_000 },
+      output: "OK", is_error: false, duration_ms: 1,
+    };
+    const read = {
+      name: "read_file", arguments: { path: "pricing.py" },
+      output: "fixed", is_error: false, duration_ms: 1,
+    };
+    const repeatedTest = {
+      ...passingTest,
+      arguments: { ...passingTest.arguments, description: "Same check, new wording" },
+    };
+    const differentTest = {
+      ...passingTest,
+      arguments: { ...passingTest.arguments, command: "python test_other.py" },
+    };
+    const edit = { ...write, arguments: { path: "pricing.py", content: "edited again" } };
+    const newRead = { ...read, arguments: { path: "unread.py" } };
+
+    expect(verifiedInspectionOnlySincePassingTest(
+      [write, passingTest, read, repeatedTest, read], 0, 4,
+    )).toBe(true);
+    expect(verifiedInspectionOnlySincePassingTest(
+      [write, passingTest, read, { ...passingTest, is_error: true }, read], 0, 4,
+    )).toBe(false);
+    expect(verifiedInspectionOnlySincePassingTest(
+      [write, passingTest, read, edit, read], 0, 4,
+    )).toBe(false);
+    expect(verifiedInspectionOnlySincePassingTest(
+      [write, passingTest, read, differentTest, read], 0, 4,
+    )).toBe(false);
+    expect(verifiedInspectionOnlySincePassingTest(
+      [write, passingTest, read, newRead], 0, 3,
+    )).toBe(false);
+  });
+
   test("stops repeated inspections within two turns of a passing test and returns success", async () => {
     const workspace = mkdtempSync(join(process.cwd(), ".m4-verified-executor-"));
     try {
@@ -78,7 +120,12 @@ describe("verified executor cost", () => {
         writeFileSync(String(path), String(content));
         return `Wrote ${path}`;
       });
-      runtime.register(definition("bash", { command: { type: "string" } }, true), async () => "Ran 1 test: OK");
+      runtime.register(definition("bash", {
+        command: { type: "string" },
+        cwd: { type: "string" },
+        timeout_ms: { type: "number" },
+        description: { type: "string" },
+      }, true), async () => "Ran 1 test: OK");
 
       const ctx = makeExecutionContext("chat", config, { workspace_path: workspace });
       let approvalPrompts = 0;
@@ -90,7 +137,7 @@ describe("verified executor cost", () => {
       });
 
       let executorTurns = 0;
-      let lastPassingTestTurn = 0;
+      let firstPassingTestTurn = 0;
       const callModel = async (_messages: any[], options: any = {}) => {
         if (options.stageLabel === "executor") {
           executorTurns++;
@@ -107,17 +154,36 @@ describe("verified executor cost", () => {
               ],
             };
           }
-          if (executorTurns === 2 || executorTurns === 3) {
-            lastPassingTestTurn = executorTurns;
+          if (executorTurns === 2) {
+            firstPassingTestTurn = executorTurns;
             return {
               content: "The test passes.",
-              tool_calls: [call(`test-${executorTurns}`, "bash", { command: "python test_stats.py" })],
+              tool_calls: [call(`test-${executorTurns}`, "bash", {
+                command: "python test_stats.py",
+                cwd: workspace,
+                timeout_ms: 30_000,
+                description: "Run the test suite",
+              })],
             };
           }
-          if (executorTurns === 4 || executorTurns === 5) {
+          if (executorTurns === 3) {
+            return {
+              content: "Rechecking the file and repeating the same check.",
+              tool_calls: [
+                call("reread-3", "read_file", { path: statsPath }),
+                call("test-3", "bash", {
+                  command: "python test_stats.py",
+                  cwd: workspace,
+                  timeout_ms: 30_000,
+                  description: "Confirm the successful test result",
+                }),
+              ],
+            };
+          }
+          if (executorTurns === 4) {
             return {
               content: "Checking the file again.",
-              tool_calls: [call(`reread-${executorTurns}`, "read_file", { path: statsPath })],
+              tool_calls: [call("reread-4", "read_file", { path: statsPath })],
             };
           }
           return { content: "No additional changes needed." };
@@ -151,10 +217,15 @@ describe("verified executor cost", () => {
         maxReplans: 0,
       });
 
-      expect(lastPassingTestTurn).toBeGreaterThan(0);
-      expect(executorTurns - lastPassingTestTurn).toBeLessThanOrEqual(2);
-      expect(executorTurns).toBe(5);
-      expect(approvedArgs).toEqual([{ command: "python test_stats.py" }]);
+      expect(firstPassingTestTurn).toBeGreaterThan(0);
+      expect(executorTurns - firstPassingTestTurn).toBeLessThanOrEqual(2);
+      expect(executorTurns).toBe(4);
+      expect(approvedArgs).toEqual([{
+        command: "python test_stats.py",
+        cwd: workspace,
+        timeout_ms: 30_000,
+        description: "Run the test suite",
+      }]);
       expect(approvalPrompts).toBe(1);
       expect(result.outcome).toBe("success");
       expect(result.error_code).toBeUndefined();

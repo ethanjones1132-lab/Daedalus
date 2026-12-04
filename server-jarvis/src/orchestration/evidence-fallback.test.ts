@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { composeEvidenceFallbackAnswer, shouldCutToSynthesis, SYNTHESIS_RUNWAY_MS } from "./pipeline";
-import type { PipelineStageState } from "./stage-output";
-import type { ToolCallRecord } from "./stage-output";
+import {
+  composeEvidenceFallbackAnswer,
+  composeLimitAnswer,
+  hasVerifiedWriteAtLimit,
+  shouldCutToSynthesis,
+  SYNTHESIS_RUNWAY_MS,
+} from "./pipeline";
+import type { PipelineStageState, ToolCallRecord } from "./stage-output";
 
 function call(partial: Partial<ToolCallRecord> & Pick<ToolCallRecord, "name" | "output">): ToolCallRecord {
   return {
@@ -22,22 +27,18 @@ function stateWith(toolCalls: ToolCallRecord[], reviewerFeedback?: string): Pipe
 }
 
 describe("composeEvidenceFallbackAnswer", () => {
-  test("composes a grounded digest from reads, listings, and reviewer notes", () => {
-    const state = stateWith(
-      [
-        call({ name: "read_file", arguments: { path: "C:\\Projects\\Versutus\\src\\lib\\gateway\\client.ts" }, output: "export class GatewayClient { /* websocket logic */ }" }),
-        call({ name: "read_file", arguments: { path: "C:\\Projects\\Versutus\\src\\app\\_layout.tsx" }, output: "export default function Layout() {}" }),
-        call({ name: "list_directory", arguments: { path: "C:\\Projects\\Versutus\\src" }, output: "3 items in src:\napp\nlib\ncontext" }),
-      ],
-      "ACCEPT — evidence covers the gateway client but not reconnection paths.",
-    );
-    const digest = composeEvidenceFallbackAnswer(state);
-    expect(digest).toContain("client.ts");
-    expect(digest).toContain("_layout.tsx");
-    expect(digest).toContain("GatewayClient");
-    expect(digest).toContain("Directories inspected");
-    expect(digest).toContain("Reviewer notes");
-    expect(digest).toContain("Runtime-composed digest");
+  test("composes a short status from trusted writes and the last check, without raw output", () => {
+    const digest = composeEvidenceFallbackAnswer(stateWith([
+      call({ name: "write_file", arguments: { path: "pricing.py" }, output: "Wrote pricing.py" }),
+      call({ name: "bash", arguments: { command: "python test_pricing.py" }, output: "Ran 3 tests: OK" }),
+      call({ name: "read_file", arguments: { path: "pricing.py" }, output: "secret raw source body" }),
+    ]));
+    expect(digest).toContain("**Changes recorded:** `pricing.py`");
+    expect(digest).toContain("**Last check:** test_pricing.py");
+    expect(digest).toContain("passed");
+    expect(digest).toContain("Not completed:");
+    expect(digest).not.toContain("secret raw source body");
+    expect(digest.length).toBeLessThan(600);
   });
 
   test("returns empty string when there is no usable evidence", () => {
@@ -53,7 +54,7 @@ describe("composeEvidenceFallbackAnswer", () => {
     ).toBe("");
   });
 
-  test("caps digest size: at most 6 read excerpts, each excerpt bounded", () => {
+  test("keeps a large evidence set summarized instead of dumping read excerpts", () => {
     const reads = Array.from({ length: 10 }, (_, i) =>
       call({
         name: "read_file",
@@ -62,8 +63,33 @@ describe("composeEvidenceFallbackAnswer", () => {
       }),
     );
     const digest = composeEvidenceFallbackAnswer(stateWith(reads));
-    expect((digest.match(/### read_file/g) ?? []).length).toBe(6);
-    expect(digest.length).toBeLessThan(6 * 1_700 + 2_000);
+    expect(digest).toContain("**Changes recorded:** no successful workspace changes were recorded");
+    expect(digest.length).toBeLessThan(600);
+    expect(digest).not.toContain("x".repeat(200));
+  });
+});
+
+describe("limit answers and verified completion", () => {
+  test("deadline status names the limit, and stays empty without tool evidence", () => {
+    expect(composeLimitAnswer({} as PipelineStageState, "turn_deadline")).toBe("");
+    const answer = composeLimitAnswer(
+      stateWith([call({ name: "write_file", arguments: { path: "pricing.py" }, output: "Wrote pricing.py" })]),
+      "turn_deadline",
+    );
+    expect(answer).toContain("turn deadline expired");
+    expect(answer).toContain("**Last check:** none recorded");
+    expect(answer).toContain("Not completed:");
+  });
+
+  test("only a passing check after the last write with no later mutation is verified at the limit", () => {
+    const write = call({ name: "write_file", arguments: { path: "pricing.py" }, output: "Wrote pricing.py" });
+    const pass = call({ name: "bash", arguments: { command: "python test_pricing.py" }, output: "OK" });
+    const fail = { ...pass, is_error: true, output: "tests failed" };
+    const edit = call({ name: "edit_file", arguments: { path: "pricing.py" }, output: "Edited pricing.py" });
+    expect(hasVerifiedWriteAtLimit([write, pass])).toBe(true);
+    expect(hasVerifiedWriteAtLimit([write, pass, fail])).toBe(false);
+    expect(hasVerifiedWriteAtLimit([write, pass, edit])).toBe(false);
+    expect(hasVerifiedWriteAtLimit([pass, write])).toBe(false);
   });
 });
 

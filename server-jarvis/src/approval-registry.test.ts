@@ -63,6 +63,51 @@ describe("approval-registry", () => {
     expect(prompts).toBe(4);
   });
 
+  test("bash approval identity ignores description but includes every execution input", async () => {
+    let prompts = 0;
+    const context: any = {};
+    installTurnApprovalMemo(context, async () => {
+      prompts++;
+      return true;
+    });
+    const request = {
+      call_id: "bash-1",
+      name: "bash",
+      arguments: {
+        command: "python test_pricing.py",
+        cwd: "D:/jarvis-lab/py-shop",
+        timeout_ms: 30_000,
+        description: "Run the focused pricing test",
+      },
+      policy_source: "tool_requires_approval",
+    };
+
+    expect(await context.requestApproval(request)).toBe(true);
+    expect(await context.requestApproval({
+      ...request,
+      call_id: "bash-2",
+      arguments: { ...request.arguments, description: "Verify the pricing fix" },
+    })).toBe(true);
+    expect(prompts).toBe(1);
+
+    expect(await context.requestApproval({
+      ...request,
+      call_id: "bash-3",
+      arguments: { ...request.arguments, cwd: "D:/jarvis-lab/other" },
+    })).toBe(true);
+    expect(await context.requestApproval({
+      ...request,
+      call_id: "bash-4",
+      arguments: { ...request.arguments, timeout_ms: 45_000 },
+    })).toBe(true);
+    expect(await context.requestApproval({
+      ...request,
+      call_id: "bash-5",
+      arguments: { ...request.arguments, command: "python test_other.py" },
+    })).toBe(true);
+    expect(prompts).toBe(4);
+  });
+
   test("does not memoize denied approvals", async () => {
     let prompts = 0;
     const context: any = {};
