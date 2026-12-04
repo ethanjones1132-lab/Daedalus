@@ -17,6 +17,16 @@ import { AgentPool, firstTokenTimeoutFor } from "./agent-pool";
 import { resolveTurnRequirement } from "./turn-requirements";
 
 describe("turn budgets", () => {
+  test("local model warm-up extends the turn, stage, and final stream cap together", () => {
+    const budget = createTurnBudget("conversational", "medium", 0);
+    budget.extendForLocalModelWarmup("coordinator", 180_000);
+
+    expect(budget.turn_ms).toBe(210_000);
+    expect(budget.deadlineAt).toBe(210_000);
+    expect(budget.stageRemainingMs("coordinator", 0)).toBe(195_000);
+    expect(budget.finalStreamDeadlineAt()).toBe(240_000);
+  });
+
   test("request timeouts follow stage remaining time with a 60s floor", () => {
     const budget = {
       turn_ms: 150_000,

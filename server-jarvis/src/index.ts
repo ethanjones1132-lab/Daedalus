@@ -340,6 +340,7 @@ import { createToolTraceObserver } from "./orchestration/tool-trace";
 import { applyComparisonGeneration } from "./orchestration/comparison-generation";
 import { hasStageRouteOverride, resolveStageRoute, runStageRoute, stageTargetKey, type StageTarget } from "./orchestration/stage-route-policy";
 import { requestStageTarget } from "./orchestration/stage-target-request";
+import { extendTurnForLlamaWarmup, LLAMA_UNAVAILABLE_MESSAGE, LLAMA_WARMUP_BUDGET_MS, requestLlamaCppWhileWarming, LlamaWarmupError } from "./llama-warmup";
 import { finishSinglePassCompletion } from "./single-pass-completion";
 import { classifySinglePassToolArgs } from "./single-pass-tool-args";
 import { nextVerifiedWebSearchState } from "./verified-web-search";
@@ -1279,6 +1280,8 @@ async function compactHistory(
   ollamaTarget: { chatUrl: string; modelName: string } | null,
   resolvedOpenRouterModel: string | null,
   keepRecent: number = 20,
+  signal?: AbortSignal,
+  onLlamaWarming?: () => void,
 ): Promise<Array<any>> {
   if (messages.length <= keepRecent + 10) return messages;
 
@@ -1335,15 +1338,24 @@ async function compactHistory(
   }
 
   const ctrl = new AbortController();
-  const timeout = setTimeout(() => ctrl.abort(), 60_000);
+  const cleanupAbort = signal ? registerAbortHandler(signal, () => ctrl.abort()) : () => {};
+  const timeout = setTimeout(() => ctrl.abort(), 60_000 + (isLlamaCpp ? LLAMA_WARMUP_BUDGET_MS : 0));
 
-  const resp = await fetch(chatUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(requestBody),
-    signal: ctrl.signal,
-  });
-  clearTimeout(timeout);
+  let resp: Response;
+  try {
+    const request = () => fetch(chatUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(requestBody),
+      signal: ctrl.signal,
+    });
+    resp = isLlamaCpp
+      ? await requestLlamaCppWhileWarming(request, { signal: ctrl.signal, onWarming: onLlamaWarming })
+      : await request();
+  } finally {
+    clearTimeout(timeout);
+    cleanupAbort();
+  }
 
   if (!resp.ok) {
     throw new Error(`Compaction API ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
@@ -1749,6 +1761,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
     turnStartedAt,
     { forcedDeepRead: effectiveForcedDeepRead, deepTask: effectiveDeepTaskIntent || effectiveWriteTaskIntent },
   );
+  let llamaWarmupBudgetGranted = false;
   let activeTaskRun: TaskRunContract;
   try {
     // Depth is classified from the effective task: preserve/clear/replace use
@@ -1829,6 +1842,20 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         return false;
       }
     };
+    const withLlamaWarmup = (
+      stage: string,
+      signal: AbortSignal,
+      request: () => Promise<Response>,
+    ): Promise<Response> => requestLlamaCppWhileWarming(request, {
+        signal,
+        onWarming: () => {
+          if (!llamaWarmupBudgetGranted) {
+            llamaWarmupBudgetGranted = true;
+            extendTurnForLlamaWarmup(turnBudget, stage, LLAMA_WARMUP_BUDGET_MS);
+          }
+          void streamWrite(`data: ${JSON.stringify({ type: "model_warming", session_id: sessionId })}\n\n`);
+        },
+      });
     // ── Per-turn native memory observations ────────────────────────────────
     // All observations are gated on a validated consumed snapshot
     // (`activeTurnMemory`). A raw/forged/failed reference never attaches
@@ -2882,10 +2909,13 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             reserveMs,
           );
           let turnDeadlineAbortedRequest = false;
+          const transportBudgetMs = isLlamaCpp || forcedTarget?.provider === "llama_cpp"
+            ? requestBudgetMs + LLAMA_WARMUP_BUDGET_MS
+            : requestBudgetMs;
           const timeout = setTimeout(() => {
             turnDeadlineAbortedRequest = Date.now() >= turnBudget.deadlineAt;
             ctrl.abort();
-          }, requestBudgetMs);
+          }, transportBudgetMs);
           const cleanupRequestAbort = registerAbortHandler(streamAbort.signal, () => ctrl.abort());
           // Stage-local cancellation (live-Conductor `abort_stage`). The stage
           // signal is separate from the turn-wide streamAbort, so stopping one
@@ -2995,10 +3025,18 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               }
             } else {
               fetchRes = forcedTarget
-                ? await requestStageTarget(cfg, forcedTarget, requestBody, ctrl.signal)
+                ? await requestStageTarget(cfg, forcedTarget, requestBody, ctrl.signal, () => {
+                    if (!llamaWarmupBudgetGranted) {
+                      llamaWarmupBudgetGranted = true;
+                      extendTurnForLlamaWarmup(turnBudget, stageLabel ?? "orchestrator", LLAMA_WARMUP_BUDGET_MS);
+                    }
+                    void streamWrite(`data: ${JSON.stringify({ type: "model_warming", session_id: sessionId })}\n\n`);
+                  })
                 : effectiveProvider === "vllm"
                 ? await fetchVllmChat(cfg, providerTarget!, modelName, requestBody, { signal: ctrl.signal })
-                : await fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(requestBody), signal: ctrl.signal });
+                : isLlamaCpp
+                  ? await withLlamaWarmup(stageLabel ?? "orchestrator", ctrl.signal, () => fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(requestBody), signal: ctrl.signal }))
+                  : await fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(requestBody), signal: ctrl.signal });
             }
           } catch (fetchErr: any) {
             clearTimeout(timeout);
@@ -3099,12 +3137,13 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 request: retryCtrl,
               });
               try {
-                fetchRes = await fetch(providerChatUrl(retryTarget, actualModelUsed), {
+                const retryRequest = () => fetch(providerChatUrl(retryTarget, actualModelUsed), {
                   method: "POST",
                   headers: providerHeaders(cfg, retryTarget, actualModelUsed),
                   body: JSON.stringify(requestBody),
                   signal: retryCtrl.signal,
                 });
+                fetchRes = await retryRequest();
                 if (!fetchRes.ok) {
                   const retryErrText = await fetchRes.text();
                   throw new Error(`API ${fetchRes.status}: ${retryErrText.slice(0, 300)}`);
@@ -4009,7 +4048,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 }
                 return { usable: true, value: result };
               } catch (error) {
-                if (routeSignal.aborted || error instanceof StageDeadlineExceededError || error instanceof StageBudgetExhaustedError || error instanceof TurnDeadlineExceededError) {
+                if (routeSignal.aborted || error instanceof LlamaWarmupError || error instanceof StageDeadlineExceededError || error instanceof StageBudgetExhaustedError || error instanceof TurnDeadlineExceededError) {
                   throw error;
                 }
                 fallbackReason = error instanceof Error ? error.message : String(error);
@@ -5462,7 +5501,15 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
 
             activeHistory = await compactHistory(
               activeHistory, cfg, isOllama && !isLlamaCpp, isLlamaCpp, ollamaTarget, resolvedOpenRouterModel,
-              keepRecent
+              keepRecent,
+              streamAbort.signal,
+              () => {
+                if (!llamaWarmupBudgetGranted) {
+                  llamaWarmupBudgetGranted = true;
+                  extendTurnForLlamaWarmup(turnBudget, "agent_loop", LLAMA_WARMUP_BUDGET_MS);
+                }
+                void streamWrite(`data: ${JSON.stringify({ type: "model_warming", session_id: sessionId })}\n\n`);
+              },
             );
 
             // Store the new compaction result in the cache
@@ -5477,6 +5524,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             console.log(`[Jarvis] Compacted to ${activeHistory.length} messages`);
           }
         } catch (compactionErr: any) {
+          if (compactionErr instanceof LlamaWarmupError) throw compactionErr;
           console.warn(`[Jarvis] Compaction failed, continuing without: ${compactionErr.message}`);
         }
 
@@ -5638,10 +5686,11 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         const ctrl = new AbortController();
         const requestBudgetMs = computeBoundedRequestTimeoutMs("agent_loop", turnBudget, requestTimeout);
         let turnDeadlineAbortedRequest = false;
+        const transportBudgetMs = isLlamaCpp ? requestBudgetMs + LLAMA_WARMUP_BUDGET_MS : requestBudgetMs;
         const timeout = setTimeout(() => {
           turnDeadlineAbortedRequest = Date.now() >= turnBudget.deadlineAt;
           ctrl.abort();
-        }, requestBudgetMs);
+        }, transportBudgetMs);
         const cleanupRequestAbort = registerAbortHandler(streamAbort.signal, () => ctrl.abort());
 
         let fetchRes: Response;
@@ -5707,7 +5756,10 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             // request still happens (recordInference needs SOMETHING to bucket
             // the turn under).
             lastProviderUsed = isLlamaCpp ? "llama_cpp" : isOllama ? "ollama" : "openrouter";
-            fetchRes = await fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(requestBody), signal: ctrl.signal });
+            const directRequest = () => fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(requestBody), signal: ctrl.signal });
+            fetchRes = isLlamaCpp
+              ? await withLlamaWarmup("agent_loop", ctrl.signal, directRequest)
+              : await directRequest();
             pendingDirectRoute = {
               provider: lastProviderUsed,
               model: actualModelUsed,
@@ -5811,7 +5863,10 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 choice: "fallback",
                 startedAt: Date.now(),
               };
-              fetchRes = await fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(requestBody), signal: retryCtrl.signal });
+              const retryRequest = () => fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(requestBody), signal: retryCtrl.signal });
+              fetchRes = isLlamaCpp
+                ? await withLlamaWarmup("agent_loop", retryCtrl.signal, retryRequest)
+                : await retryRequest();
               if (!fetchRes.ok) {
                 const retryErrText = await fetchRes.text();
                 clearTimeout(retryTimeout);
@@ -6548,6 +6603,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       const isDegenerateStream = error?.name === "DegenerateStreamError";
       // DD-102: the fitter refused to build a request it could not make valid.
       const isContextTooSmall = error?.name === "ContextTooSmallError";
+      const isLlamaWarmupFailure = error instanceof LlamaWarmupError || error?.code === "llama_model_unavailable";
       const errorCode = isFirstTokenTimeout
         ? "first_token_timeout"
         : isStreamIdleTimeout
@@ -6560,8 +6616,12 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 ? "degenerate_stream"
                 : isContextTooSmall
                   ? CONTEXT_TOO_SMALL
+                  : isLlamaWarmupFailure
+                    ? "llama_model_unavailable"
           : undefined;
-      const userFacingMsg = isFirstTokenTimeout
+      const userFacingMsg = isLlamaWarmupFailure
+        ? LLAMA_UNAVAILABLE_MESSAGE
+        : isFirstTokenTimeout
         ? `The model did not produce any output within the per-model first-token window. ` +
           `This usually means the model is loading, overloaded, or the configured backend is unreachable. ` +
           `Try again, or switch backend in Settings. (${error?.model ?? "unknown model"}, stage=${error?.stage ?? "unknown"}, window=${error?.windowMs ?? "?"}ms)`

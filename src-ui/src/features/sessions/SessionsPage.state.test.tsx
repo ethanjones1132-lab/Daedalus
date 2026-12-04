@@ -96,6 +96,28 @@ describe('ChatPanel state machine', () => {
     expect(screen.getByLabelText('Inference route')).toHaveTextContent('OpenCode Go · deepseek-v4-flash');
   });
 
+  it('shows the local model warm-up status while the stream waits for llama.cpp', async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, {
+      headers: { 'Content-Type': 'text/event-stream' },
+    })));
+    render(<ChatPanel {...props} />);
+    const composer = await screen.findByLabelText('Chat input');
+    fireEvent.change(composer, { target: { value: 'hello local model' } });
+    fireEvent.keyDown(composer, { key: 'Enter' });
+    await screen.findByRole('status', { name: 'Session turn progress' });
+
+    await act(async () => {
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'model_warming' })}\n\n`));
+    });
+    expect(await screen.findByRole('status', { name: 'Warming up the local model' })).toHaveTextContent('Warming up the local model…');
+    await act(async () => {
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'result', result: 'ready' })}\n\n`));
+    });
+    await act(async () => { controller.close(); });
+  });
+
   it('keeps the newest route when a later stage returns to an earlier provider', async () => {
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });

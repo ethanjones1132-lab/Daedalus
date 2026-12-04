@@ -19,7 +19,6 @@
 import {
   SelfTuningStore,
   type TuningOutcome,
-  type TuningProposal,
 } from "./store";
 import {
   DEFAULT_MIN_POST_APPLY_SAMPLES,
@@ -46,42 +45,57 @@ export function evaluatePendingTuningOutcomes(
 ): TuningOutcome[] {
   const minSamples = Math.max(1, opts.minSamples ?? DEFAULT_MIN_POST_APPLY_SAMPLES);
   const pending = store.getProposalsPendingMeasurement();
-  const written: TuningOutcome[] = [];
-
+  const permanentlyUnmeasurable: Array<{
+    id: string;
+    reason: "baseline_unavailable" | "apply_snapshot_unavailable";
+  }> = [];
+  const eligible: typeof pending = [];
   for (const prop of pending) {
-    const outcome = maybeMeasureProposal(store, prop, minSamples);
-    if (outcome) written.push(outcome);
+    if (prop.baseline_success_rate == null) {
+      permanentlyUnmeasurable.push({ id: prop.id, reason: "baseline_unavailable" });
+    } else if (prop.pre_apply_run_ids == null && prop.pre_apply_run_count == null && !prop.applied_at) {
+      permanentlyUnmeasurable.push({ id: prop.id, reason: "apply_snapshot_unavailable" });
+    } else {
+      eligible.push(prop);
+    }
   }
-  return written;
-}
+  store.closeUnmeasurableTuningProposals(permanentlyUnmeasurable);
 
-function maybeMeasureProposal(
-  store: SelfTuningStore,
-  prop: TuningProposal,
-  minSamples: number,
-): TuningOutcome | null {
-  // Prefer id-set captured at apply (immune to same-ms created_at ordering).
-  const all = store.getCompletedAgentRunsForTaskType(prop.task_type);
-  const verdict = decideProposalMeasurement({ proposal: prop, outcome: null, completedRuns: all, minSamples });
-
-  if (verdict.state !== "measured") {
-    // Nothing to conclude yet. The reason is recoverable from the read path
-    // (/tuning/proposals) rather than a note on a row that does not exist.
-    return null;
+  // Each completed-run history is immutable for this evaluation pass. Reuse it
+  // for every proposal of that task type instead of issuing a query per row.
+  const runsByTaskType = new Map<string, ReturnType<SelfTuningStore["getCompletedAgentRunsForTaskType"]>>();
+  for (const prop of eligible) {
+    if (!runsByTaskType.has(prop.task_type)) {
+      runsByTaskType.set(prop.task_type, store.getCompletedAgentRunsForTaskType(prop.task_type));
+    }
   }
 
-  const measured = verdict.measured as number;
-  const baseline = verdict.baseline as number;
-  const notes =
-    `task_type=${prop.task_type} proposal_type=${prop.proposal_type}: ` +
-    `post-apply success_rate=${measured.toFixed(3)} vs baseline=${baseline.toFixed(3)} ` +
-    `over sample_n=${verdict.sample_n} (min=${minSamples})`;
+  const measurements: Array<{ proposalId: string; measurement: {
+    measured: number; baseline: number; improved: boolean; sample_n: number; notes: string;
+  } }> = [];
+  for (const prop of eligible) {
+    const verdict = decideProposalMeasurement({
+      proposal: prop,
+      outcome: null,
+      completedRuns: runsByTaskType.get(prop.task_type) ?? [],
+      minSamples,
+    });
+    if (verdict.state !== "measured") continue;
+    const measured = verdict.measured as number;
+    const baseline = verdict.baseline as number;
+    measurements.push({
+      proposalId: prop.id,
+      measurement: {
+        measured,
+        baseline,
+        improved: verdict.improved === 1,
+        sample_n: verdict.sample_n,
+        notes: `task_type=${prop.task_type} proposal_type=${prop.proposal_type}: ` +
+          `post-apply success_rate=${measured.toFixed(3)} vs baseline=${baseline.toFixed(3)} ` +
+          `over sample_n=${verdict.sample_n} (min=${minSamples})`,
+      },
+    });
+  }
 
-  return store.recordTuningOutcome(prop.id, {
-    measured,
-    baseline,
-    improved: verdict.improved === 1,
-    sample_n: verdict.sample_n,
-    notes,
-  });
+  return store.recordTuningOutcomes(measurements);
 }
