@@ -45,9 +45,11 @@
 
 use crate::commands::system::SupervisorStatus;
 use crate::jarvis::types::{JarvisBackend, JarvisState};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 const TICK: Duration = Duration::from_secs(20);
@@ -80,6 +82,21 @@ pub(crate) static LLAMA_CPP_FAILS: AtomicU32 = AtomicU32::new(0);
 /// grace bound stops it from advancing.
 static LLAMA_CPP_WARMING_TICKS: AtomicU32 = AtomicU32::new(0);
 static BUN_LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PROXY_RETRY_STATE: OnceLock<Mutex<ProxyRetryState>> = OnceLock::new();
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProxyConfigSignature {
+    required: bool,
+    ollama_model: String,
+    openrouter_key_fingerprint: u64,
+}
+
+#[derive(Default)]
+struct ProxyRetryState {
+    config_signature: Option<ProxyConfigSignature>,
+    last_start_error: Option<String>,
+    retry_not_before: Option<Instant>,
+}
 
 /// Boot-stage reasons that must outlive whatever service finally came up
 /// (DD-080).
@@ -326,6 +343,77 @@ fn record_proxy_tick_outcome(listening: bool) -> (ProxyTickVerdict, u32) {
     )
 }
 
+fn proxy_retry_state() -> &'static Mutex<ProxyRetryState> {
+    PROXY_RETRY_STATE.get_or_init(|| Mutex::new(ProxyRetryState::default()))
+}
+
+fn proxy_config_signature(
+    required: bool,
+    ollama_model: &str,
+    openrouter_api_key: &str,
+) -> ProxyConfigSignature {
+    let mut hasher = DefaultHasher::new();
+    openrouter_api_key.hash(&mut hasher);
+    ProxyConfigSignature {
+        required,
+        ollama_model: ollama_model.to_string(),
+        openrouter_key_fingerprint: hasher.finish(),
+    }
+}
+
+/// Re-arm failed proxy starts when the launch configuration changes. The key
+/// itself stays out of the signature and logs; only an in-process fingerprint
+/// participates in equality.
+fn observe_proxy_config(signature: ProxyConfigSignature) {
+    let changed = {
+        let mut state = proxy_retry_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.config_signature.as_ref() {
+            Some(current) if current != &signature => {
+                state.config_signature = Some(signature);
+                true
+            }
+            None => {
+                state.config_signature = Some(signature);
+                false
+            }
+            _ => false,
+        }
+    };
+    if changed {
+        reset_failures(SupervisedService::Proxy);
+    }
+}
+
+fn proxy_retry_delay(failures: u32) -> Duration {
+    let multiplier = 1_u32 << failures.min(5);
+    TICK.saturating_mul(multiplier)
+}
+
+fn proxy_retry_due(now: Instant) -> bool {
+    proxy_retry_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retry_not_before
+        .is_none_or(|retry_not_before| now >= retry_not_before)
+}
+
+/// Count consecutive identical start failures and schedule an exponential
+/// delay. A different failure starts a fresh run of identical failures.
+fn record_proxy_start_failure(error: &str) -> u32 {
+    let mut state = proxy_retry_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.last_start_error.as_deref() != Some(error) {
+        PROXY_FAILS.store(0, Ordering::Relaxed);
+        state.last_start_error = Some(error.to_string());
+    }
+    let next = record_restart_failure(SupervisedService::Proxy, error);
+    state.retry_not_before = Some(Instant::now() + proxy_retry_delay(next));
+    next
+}
+
 /// Why llama.cpp that spawned but has not opened its port is charged to the
 /// escalation budget (DD-114).
 ///
@@ -491,6 +579,13 @@ fn bun_diagnostic(failures: u32, last_error: Option<&str>) -> Option<String> {
 /// auto-restarting it. Called when the user forces a manual restart.
 pub(crate) fn reset_failures(service: SupervisedService) {
     failure_counter(service).store(0, Ordering::Relaxed);
+    if matches!(service, SupervisedService::Proxy) {
+        let mut state = proxy_retry_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.last_start_error = None;
+        state.retry_not_before = None;
+    }
     if matches!(service, SupervisedService::LlamaCpp) {
         // DD-125: a serving port, or a restart the user asked for, re-arms the
         // warm-up window together with the budget so the next load gets the
@@ -586,6 +681,11 @@ async fn tick(handle: &AppHandle) {
             cfg.openrouter.api_key.clone(),
         )
     };
+    observe_proxy_config(proxy_config_signature(
+        proxy_required,
+        &ollama_model,
+        &openrouter_api_key,
+    ));
 
     // DD-054: how each backend is launched decides whether a closed local port
     // may also be probed inside WSL. A native backend reads as closed without
@@ -668,7 +768,7 @@ async fn tick(handle: &AppHandle) {
 
     match proxy_tick_action(proxy_required, proxy_listening, proxy_owned) {
         ProxyAction::StopOwned => {
-            PROXY_FAILS.store(0, Ordering::Relaxed);
+            reset_failures(SupervisedService::Proxy);
             crate::process_lifecycle::stop(crate::process_lifecycle::ManagedProcess::ClaudeProxy);
         }
         ProxyAction::Leave => {
@@ -702,13 +802,15 @@ async fn tick(handle: &AppHandle) {
         }
         ProxyAction::Start => {
             let fails = PROXY_FAILS.load(Ordering::Relaxed);
-            if may_restart(fails) {
+            if may_restart(fails) && proxy_retry_due(Instant::now()) {
                 // DD-077: no restart may begin after the app started quitting.
                 if !may_start_child() {
                     return;
                 }
-                match crate::restart_claude_cli_proxy(ollama_model.clone(), openrouter_api_key.clone())
-                {
+                match crate::restart_claude_cli_proxy(
+                    ollama_model.clone(),
+                    openrouter_api_key.clone(),
+                ) {
                     Ok(_) => {
                         // DD-114: the spawn returning is not the proxy serving.
                         // Re-probe the port before claiming a relaunch or
@@ -736,10 +838,19 @@ async fn tick(handle: &AppHandle) {
                         }
                     }
                     Err(error) => {
-                        let next = record_restart_failure(SupervisedService::Proxy, &error);
-                        eprintln!(
-                            "[supervisor] claude_cli_proxy restart failed ({next}/{MAX_CONSECUTIVE_RESTARTS}): {error}"
-                        );
+                        let next = record_proxy_start_failure(&error);
+                        if next >= MAX_CONSECUTIVE_RESTARTS {
+                            log::error!(
+                                target: "jarvis::supervisor",
+                                "claude_cli_proxy automatic restart paused after {next}/{MAX_CONSECUTIVE_RESTARTS} identical start failures. Use Restart or change its configuration to try again. Last error: {error}"
+                            );
+                        } else {
+                            let retry_seconds = proxy_retry_delay(next).as_secs();
+                            log::warn!(
+                                target: "jarvis::supervisor",
+                                "claude_cli_proxy start failed ({next}/{MAX_CONSECUTIVE_RESTARTS}); next retry in at least {retry_seconds}s: {error}"
+                            );
+                        }
                     }
                 }
             }
@@ -1469,6 +1580,85 @@ mod tests {
     }
 
     #[test]
+    fn identical_proxy_start_failures_back_off_then_pause_with_one_final_diagnostic() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_failures(SupervisedService::Proxy);
+
+        for expected in 1..=MAX_CONSECUTIVE_RESTARTS {
+            assert_eq!(
+                record_proxy_start_failure("Access is denied. (os error 5)"),
+                expected
+            );
+        }
+        assert_eq!(proxy_retry_delay(1), Duration::from_secs(40));
+        assert_eq!(proxy_retry_delay(2), Duration::from_secs(80));
+        assert!(
+            !proxy_retry_due(Instant::now()),
+            "a failed start must wait for the scheduled backoff"
+        );
+        assert!(!may_restart(PROXY_FAILS.load(Ordering::Relaxed)));
+        assert!(give_up_status().proxy_give_up);
+
+        let production = supervisor_production_source();
+        let proxy = production
+            .split_once("// ── claude_cli_proxy")
+            .and_then(|(_, rest)| rest.split_once("// ── Ollama"))
+            .map(|(block, _)| block)
+            .expect("the proxy supervisor block must sit between its section markers");
+        let start_arm = proxy
+            .split_once("ProxyAction::Start =>")
+            .map(|(_, arm)| arm)
+            .expect("the proxy block must keep its Start arm");
+        assert!(
+            start_arm.contains("proxy_retry_due(Instant::now())"),
+            "the start arm must honor the backoff schedule:\n{start_arm}"
+        );
+        let error_arm = start_arm
+            .split_once("Err(error) => {")
+            .map(|(_, arm)| arm)
+            .expect("the proxy start arm must handle spawn failures");
+        assert!(
+            error_arm.contains("claude_cli_proxy automatic restart paused")
+                && error_arm.contains("log::error!"),
+            "the final failed attempt must emit one clear durable diagnostic:\n{error_arm}"
+        );
+        assert!(
+            !error_arm.contains("eprintln!"),
+            "the failure branch must not duplicate the final diagnostic to stderr:\n{error_arm}"
+        );
+
+        reset_failures(SupervisedService::Proxy);
+    }
+
+    #[test]
+    fn changing_proxy_launch_configuration_rearms_the_retry_budget() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_failures(SupervisedService::Proxy);
+
+        observe_proxy_config(proxy_config_signature(true, "model-a", "key-a"));
+        record_proxy_start_failure("Access is denied. (os error 5)");
+        assert_eq!(PROXY_FAILS.load(Ordering::Relaxed), 1);
+        assert!(!proxy_retry_due(Instant::now()));
+
+        observe_proxy_config(proxy_config_signature(true, "model-b", "key-a"));
+        assert_eq!(PROXY_FAILS.load(Ordering::Relaxed), 0);
+        assert!(proxy_retry_due(Instant::now()));
+
+        record_proxy_start_failure("Access is denied. (os error 5)");
+        observe_proxy_config(proxy_config_signature(true, "model-b", "key-b"));
+        assert_eq!(PROXY_FAILS.load(Ordering::Relaxed), 0);
+        assert!(proxy_retry_due(Instant::now()));
+
+        assert_ne!(
+            proxy_config_signature(true, "model-b", "key-a"),
+            proxy_config_signature(true, "model-b", "key-b"),
+            "credential changes must re-arm without retaining or logging the credential"
+        );
+
+        reset_failures(SupervisedService::Proxy);
+    }
+
+    #[test]
     fn a_foreign_bun_listener_is_not_healthy_and_does_not_reset_failures() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         // DD-072: the tick decides health from the identity-probing state, not
@@ -1715,9 +1905,11 @@ mod tests {
         // Same contract for the other two services.
         PROXY_FAILS.store(MAX_CONSECUTIVE_RESTARTS, Ordering::Relaxed);
         OLLAMA_FAILS.store(MAX_CONSECUTIVE_RESTARTS, Ordering::Relaxed);
+        record_proxy_start_failure("manual-restart-fixture");
         reset_failures(SupervisedService::Proxy);
         reset_failures(SupervisedService::Ollama);
         assert_eq!(PROXY_FAILS.load(Ordering::Relaxed), 0);
+        assert!(proxy_retry_due(Instant::now()));
         assert_eq!(OLLAMA_FAILS.load(Ordering::Relaxed), 0);
     }
 

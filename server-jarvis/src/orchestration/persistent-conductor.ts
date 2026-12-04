@@ -342,6 +342,8 @@ export interface ConductorTimerApi {
 let cachedTarget: ResolvedConductorTarget | null = null;
 let cachedTargetKey = "";
 let cachedTargetAt = 0;
+let lastLlamaCppResolutionKey = "";
+let lastLlamaCppNoticeKey = "";
 const TARGET_CACHE_TTL_MS = 10_000;
 const TARGET_RUNTIME_FAILURE_TTL_MS = 5 * 60_000;
 const RUNTIME_HEALTH_FAILURE_TTL_MS = 30_000;
@@ -362,6 +364,8 @@ export function __resetPersistentConductorCachesForTests(): void {
   cachedTarget = null;
   cachedTargetKey = "";
   cachedTargetAt = 0;
+  lastLlamaCppResolutionKey = "";
+  lastLlamaCppNoticeKey = "";
   runtimeFailedTargets.clear();
 }
 
@@ -381,6 +385,10 @@ function modelAvailable(models: string[], requested: string): boolean {
     return models.includes(`${base}:latest`) || models.includes(base);
   }
   return models.includes(base) || models.includes(`${base}:latest`);
+}
+
+function servedModelMatching(models: string[], requested: string): string | undefined {
+  return models.find((model) => modelAvailable([model], requested));
 }
 
 function conductorModelCandidates(conductor: ConductorConfig): string[] {
@@ -604,19 +612,16 @@ export class PersistentConductor {
 
   async isAvailable(): Promise<boolean> {
     if (!this.config().enabled) return false;
-    if (this.hasRecentRuntimeFailure()) return false;
     const conductor = this.config();
     if (conductor.kv_backend === "llama_cpp") {
       try {
-        const response = await fetch(`${this.llamaCppBaseUrl()}/models`, { signal: AbortSignal.timeout(3_000) });
-        if (!response.ok) return false;
-        const body = await response.json() as { data?: Array<{ id?: string }> };
-        const models = (body.data ?? []).map((item) => item.id ?? "").filter(Boolean);
-        return models.length > 0 && modelAvailable(models, conductor.model);
+        await this.resolveTarget(true);
+        return !this.hasRecentRuntimeFailure();
       } catch {
         return false;
       }
     }
+    if (this.hasRecentRuntimeFailure()) return false;
     for (const model of conductorModelCandidates(conductor)) {
       const health = await checkOllamaHealth({ ...this.ollamaConfig(), model });
       if (health.running && health.modelAvailable) return true;
@@ -1061,27 +1066,66 @@ export class PersistentConductor {
     return this.sessions.get(sessionId);
   }
 
-  private async resolveTarget(): Promise<ResolvedConductorTarget> {
+  private async resolveTarget(forceRefresh = false): Promise<ResolvedConductorTarget> {
     const conductor = this.config();
     if (conductor.kv_backend === "llama_cpp") {
       const baseUrl = this.llamaCppBaseUrl();
-      const cacheKey = `llama_cpp|${baseUrl}|${conductor.model}`;
+      const selectedModel = this.getConfig().llama_cpp.model.trim();
+      const cacheKey = `llama_cpp|${baseUrl}|${conductor.model}|${selectedModel}`;
       const now = Date.now();
-      if (cachedTarget && cachedTargetKey === cacheKey && now - cachedTargetAt < TARGET_CACHE_TTL_MS) return cachedTarget;
+      if (!forceRefresh && cachedTarget && cachedTargetKey === cacheKey && now - cachedTargetAt < TARGET_CACHE_TTL_MS) return cachedTarget;
       try {
         const response = await fetch(`${baseUrl}/models`, { signal: AbortSignal.timeout(3_000) });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const body = await response.json() as { data?: Array<{ id?: string }> };
         const models = (body.data ?? []).map((item) => item.id ?? "").filter(Boolean);
-        if (!modelAvailable(models, conductor.model)) {
-          throw new Error(`configured model '${conductor.model}' is not served`);
+        const resolutionKey = `${cacheKey}|${[...models].sort().join(",")}`;
+        if (lastLlamaCppResolutionKey && lastLlamaCppResolutionKey !== resolutionKey) {
+          this.clearRuntimeFailure();
         }
-        const target: ResolvedConductorTarget = { baseUrl, model: conductor.model, backend: "llama_cpp" };
+        lastLlamaCppResolutionKey = resolutionKey;
+
+        let model: string | undefined;
+        if (modelAvailable(models, conductor.model)) {
+          model = conductor.model;
+          lastLlamaCppNoticeKey = "";
+        } else {
+          model = servedModelMatching(models, selectedModel)
+            ?? (models.length === 1 ? models[0] : undefined);
+          if (!model) {
+            if (cachedTargetKey === cacheKey) {
+              cachedTarget = null;
+              cachedTargetKey = "";
+              cachedTargetAt = 0;
+            }
+            if (lastLlamaCppNoticeKey !== resolutionKey) {
+              console.warn(
+                `[PersistentConductor] configured llama.cpp conductor model '${conductor.model}' is unavailable and no selected local model is served; waiting for configuration or model-list changes`,
+              );
+              lastLlamaCppNoticeKey = resolutionKey;
+            }
+            throw new PersistentConductorError(
+              `Local conductor unavailable: no usable local model is served by llama.cpp at ${baseUrl}`,
+              { code: "no_usable_local_model" },
+            );
+          }
+          if (lastLlamaCppNoticeKey !== resolutionKey) {
+            console.warn(
+              `[PersistentConductor] configured llama.cpp conductor model '${conductor.model}' is unavailable; using loaded local model '${model}' at runtime (saved config unchanged)`,
+            );
+            lastLlamaCppNoticeKey = resolutionKey;
+          }
+        }
+
+        const target: ResolvedConductorTarget = { baseUrl, model, backend: "llama_cpp" };
         cachedTarget = target;
         cachedTargetKey = cacheKey;
         cachedTargetAt = now;
         return target;
       } catch (error) {
+        if (error instanceof PersistentConductorError && error.code === "no_usable_local_model") {
+          throw error;
+        }
         throw new PersistentConductorError(`Local conductor unreachable. Tried llama.cpp at ${baseUrl}: ${errorText(error)}`);
       }
     }
@@ -1151,9 +1195,11 @@ export class PersistentConductor {
     this.keepWarmInFlight = this.warmUp()
       .then(() => undefined)
       .catch((error) => {
-        console.warn(
-          `[PersistentConductor] keep-warm skipped: ${error instanceof Error ? error.message : String(error)}`,
-        );
+        if (!(error instanceof PersistentConductorError && error.code === "no_usable_local_model")) {
+          console.warn(
+            `[PersistentConductor] keep-warm skipped: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       })
       .finally(() => {
         this.keepWarmInFlight = null;
