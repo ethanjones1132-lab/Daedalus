@@ -3971,11 +3971,19 @@ async fn bootstrap_services(handle: tauri::AppHandle) {
         Ok(_) => {}
         Err(e) => log::warn!(target: "jarvis::startup", "memory capture recovery failed: {e:?}"),
     }
+    let config_load = crate::commands::load_jarvis_config(&db_state);
+    let canonical_config_available = config_load.is_ok();
     let cfg = load_boot_config(
-        crate::commands::load_jarvis_config(&db_state),
+        config_load,
         report_boot_failure,
     );
     log::info!(target: "jarvis::startup", "bootstrap config load complete");
+    // Rewrite the Bun projection from SQLite before Bun starts and caches it, so
+    // stale or hand-edited values cannot win. Never project the fallback
+    // defaults: after a failed load the existing file is the better copy.
+    if canonical_config_available && crate::jarvis::save_jarvis_config(&cfg).is_err() {
+        report_boot_failure("Bun config projection failed at boot; Bun may be reading stale settings.");
+    }
     {
         let state = handle.state::<crate::jarvis::types::JarvisState>();
         *state.config.lock().await = cfg.clone();

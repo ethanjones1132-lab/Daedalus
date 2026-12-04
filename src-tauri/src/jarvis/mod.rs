@@ -59,11 +59,15 @@ pub fn load_jarvis_config() -> JarvisConfig {
         jarvis_path,
         ..Default::default()
     };
-    if let Some(parent) = config_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&config) {
-        let _ = fs::write(&config_path, json);
+    // Loading defaults in a unit test must remain side-effect free too.
+    #[cfg(not(test))]
+    {
+        if let Some(parent) = config_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&config) {
+            let _ = fs::write(&config_path, json);
+        }
     }
     config
 }
@@ -110,6 +114,13 @@ pub(crate) fn save_jarvis_config_to_path(
     config_path: &std::path::Path,
     config: &JarvisConfig,
 ) -> Result<(), String> {
+    // Unit tests must never touch the user's live Bun config, even when a
+    // caller forgets to add its own `#[cfg(not(test))]` around this writer.
+    #[cfg(test)]
+    if is_test_user_config_path(config_path) {
+        return Ok(());
+    }
+
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {}", e))?;
     }
@@ -117,24 +128,67 @@ pub(crate) fn save_jarvis_config_to_path(
     let new_value =
         serde_json::to_value(config).map_err(|e| format!("Failed to serialize config: {}", e))?;
 
-    let final_value = if let Ok(existing_str) = fs::read_to_string(config_path) {
-        if let (Ok(serde_json::Value::Object(mut merged)), serde_json::Value::Object(new_map)) = (
-            serde_json::from_str::<serde_json::Value>(&existing_str),
-            new_value.clone(),
-        ) {
-            deep_merge_obj(&mut merged, new_map);
-            serde_json::Value::Object(merged)
-        } else {
-            new_value
-        }
-    } else {
-        new_value
+    let final_value = match fs::read_to_string(config_path) {
+        Ok(existing_str) => match serde_json::from_str::<serde_json::Value>(&existing_str) {
+            Ok(serde_json::Value::Object(mut merged)) => {
+                if let serde_json::Value::Object(new_map) = new_value.clone() {
+                    deep_merge_obj(&mut merged, new_map);
+                }
+                serde_json::Value::Object(merged)
+            }
+            // A syntactically damaged file cannot be merged. Retain the exact
+            // bytes in a sidecar before repairing it; never put config values
+            // (which may contain secrets) in logs.
+            Ok(_) | Err(_) => {
+                preserve_unparseable_config(config_path)?;
+                new_value
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => new_value,
+        Err(error) => return Err(format!("Failed to read config file: {error}")),
     };
 
     let json = serde_json::to_string_pretty(&final_value)
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
     fs::write(config_path, json).map_err(|e| format!("Failed to write config: {}", e))?;
     Ok(())
+}
+
+fn preserve_unparseable_config(config_path: &std::path::Path) -> Result<(), String> {
+    let content =
+        fs::read(config_path).map_err(|e| format!("Failed to preserve config file: {e}"))?;
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let backup = config_path.with_extension(format!("invalid-{suffix}.json"));
+    fs::write(backup, content).map_err(|e| format!("Failed to preserve config file: {e}"))
+}
+
+#[cfg(test)]
+fn is_test_user_config_path(config_path: &std::path::Path) -> bool {
+    fn normalized(path: &std::path::Path) -> PathBuf {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(path)
+        };
+        let mut result = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    result.pop();
+                }
+                other => result.push(other.as_os_str()),
+            }
+        }
+        result
+    }
+
+    normalized(config_path)
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&normalized(&get_config_path()).to_string_lossy())
 }
 
 /// Native config base dir: `<native-home>/.openclaw/jarvis`.
@@ -254,5 +308,47 @@ mod tests {
         assert_eq!(ollama["auto_pull"], true);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_build_writer_refuses_the_live_config_path() {
+        // Pure path guard check: do not read or modify the real user config.
+        assert!(is_test_user_config_path(&get_config_path()));
+        let alias = get_config_path().parent().unwrap().join("./config.json");
+        assert!(is_test_user_config_path(&alias));
+        let temp = temp_config_path("allowed-test-path");
+        assert!(!is_test_user_config_path(&temp));
+    }
+
+    #[test]
+    fn save_repairs_unparseable_projection_and_preserves_original_bytes() {
+        let path = temp_config_path("corrupt-projection");
+        let _ = fs::remove_file(&path);
+        let original = b"{ hand-corrupted config with file-only data";
+        fs::write(&path, original).unwrap();
+
+        let mut canonical = JarvisConfig::default();
+        canonical.tools.enabled = true;
+        save_jarvis_config_to_path(&path, &canonical).unwrap();
+
+        let repaired: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(repaired["tools"]["enabled"], true);
+        let prefix = format!("{}.invalid-", path.file_stem().unwrap().to_string_lossy());
+        let backup = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|candidate| {
+                candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .expect("original corrupt config must be preserved");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(backup);
     }
 }

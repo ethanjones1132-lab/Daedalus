@@ -99,6 +99,29 @@ describe('Settings config round trip', () => {
     await screen.findByRole('button', { name: 'Saved' });
     expect(savedConfig().orchestrator).toEqual({ enabled: false, max_stages: 4 });
   });
+
+  it('shows tool protection state and explicitly saves tool enablement and required approvals', async () => {
+    await open();
+    expect(screen.getByText('Tool execution is currently disabled.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Toggle tool execution' })).toHaveAttribute('aria-pressed', 'false');
+    const approvals = screen.getByRole('textbox', { name: 'Actions that require approval' });
+    expect(approvals).toHaveValue('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Toggle tool execution' }));
+    expect(screen.getByText('Tool execution is currently enabled.')).toBeInTheDocument();
+    // A trailing newline must survive, or a second action can never be typed.
+    fireEvent.change(approvals, { target: { value: 'filesystem.write\n' } });
+    expect(approvals).toHaveValue('filesystem.write\n');
+    fireEvent.change(approvals, { target: { value: 'filesystem.write\nshell_exec' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Config' }));
+    await screen.findByRole('button', { name: 'Saved' });
+
+    expect(savedConfig().tools).toEqual({
+      ...baseConfig.tools,
+      enabled: true,
+      require_approval: ['filesystem.write', 'shell_exec'],
+    });
+  });
 });
 
 describe('Settings unconfirmed Native readback', () => {

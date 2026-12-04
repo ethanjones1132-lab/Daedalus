@@ -692,6 +692,39 @@ mod tests {
     }
 
     #[test]
+    fn projection_repairs_stale_values_from_sqlite_and_keeps_file_only_fields() {
+        let db = mem_db();
+        let mut canonical = JarvisConfig::default();
+        canonical.tools.enabled = true;
+        canonical.tools.require_approval = vec!["filesystem.write".to_string()];
+        persist_jarvis_config(&db, &canonical).expect("persist canonical config");
+        let canonical = load_jarvis_config(&db).expect("read canonical config");
+
+        let path = std::env::temp_dir().join(format!(
+            "jarvis-settings-projection-{}.json",
+            std::process::id()
+        ));
+        let stale_file = serde_json::json!({
+            "tools": { "enabled": false, "require_approval": [] },
+            "bun_only_marker": "preserve"
+        });
+        std::fs::write(&path, serde_json::to_vec(&stale_file).unwrap()).unwrap();
+
+        crate::jarvis::save_jarvis_config_to_path(&path, &canonical)
+            .expect("project canonical SQLite config");
+        let projected: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(projected["tools"]["enabled"], true);
+        assert_eq!(
+            projected["tools"]["require_approval"][0],
+            "filesystem.write"
+        );
+        assert_eq!(projected["bun_only_marker"], "preserve");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn set_setting_rejects_unknown_key() {
         let db = mem_db();
         let err =

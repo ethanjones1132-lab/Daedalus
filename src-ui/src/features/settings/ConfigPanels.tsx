@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Eye, EyeOff, TriangleAlert } from 'lucide-react';
 import { Badge, Button, Field, Input, Panel, PanelHeader, Select, Switch, Textarea, cn } from '../../design';
 import { OPENROUTER_MODELS, type JarvisBackend, type JarvisConfig } from '../../domain/types';
@@ -78,6 +78,33 @@ const SEARCH_PROVIDERS = [
   { id: 'brave', title: 'Brave', description: 'Higher quality; needs an API key.' },
   { id: 'tavily', title: 'Tavily', description: 'Built for agents; needs an API key.' },
 ] as const;
+
+/** One action per line. The typed text is kept locally so Enter can start a new line. */
+function ApprovalList({ actions, onChange }: { actions: string[]; onChange: (actions: string[]) => void }) {
+  const [typed, setTyped] = useState<string | null>(null)
+  return (
+    <Field
+      label="Actions that require approval"
+      hint="One action name per line. These entries are retained even while tool execution is disabled."
+    >
+      {(id) => (
+        <Textarea
+          id={id}
+          aria-label="Actions that require approval"
+          mono
+          rows={4}
+          placeholder="filesystem.write"
+          value={typed ?? actions.join('\n')}
+          onChange={(event) => {
+            setTyped(event.target.value)
+            onChange(event.target.value.split(/\r?\n/).map((action) => action.trim()).filter(Boolean))
+          }}
+          onBlur={() => setTyped(null)}
+        />
+      )}
+    </Field>
+  )
+}
 
 export function ConfigPanels({
   draft,
@@ -423,7 +450,21 @@ export function ConfigPanels({
         )}
       </SettingsPanel>
 
-      <SettingsPanel id="shell" title="Shell" description="How the shell tool finds bash, and how long a command may run.">
+      <SettingsPanel id="shell" title="Shell" description="Whether tools may run, which actions require approval, and how the shell tool runs commands.">
+        <ToggleRow
+          label="Enable tool execution"
+          description="When off, tool calls cannot run. This setting changes only when you explicitly toggle it and save."
+          checked={Boolean(draft.tools.enabled)}
+          toggleLabel="Toggle tool execution"
+          onChange={(enabled) => patch('tools', { enabled })}
+        />
+        <p className="text-[11.5px] text-ink-3">
+          Tool execution is currently {draft.tools.enabled ? 'enabled' : 'disabled'}.
+        </p>
+        <ApprovalList
+          actions={draft.tools.require_approval}
+          onChange={(require_approval) => patch('tools', { require_approval })}
+        />
         <Field
           label={
             <>
