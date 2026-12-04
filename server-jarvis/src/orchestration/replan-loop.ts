@@ -400,7 +400,13 @@ function finalizeSegment(segment: PipelineSegmentResult, sessionCapHit: boolean)
       !segment.synthesizerFatalError &&
       segment.checkResult?.passed !== false &&
       segment.state.reviewer?.hasIssues !== true &&
-      hasVerifiedWriteAtLimit(segment.state.executor?.toolCalls ?? []);
+      hasVerifiedWriteAtLimit(segment.state.executor?.toolCalls ?? []) &&
+      // The same write gate a finished turn passes: a status note is not the fix.
+      applyEffectGate("success", undefined, segment.effectGate ?? evaluateEffectGate({
+        profile: "full",
+        executor: segment.state.executor,
+        rewriter: segment.state.rewriter,
+      })).outcome === "success";
     return {
       // A streamed or finished answer is never replaced by the status text.
       answer: segment.synthesizerAnswer?.trim()

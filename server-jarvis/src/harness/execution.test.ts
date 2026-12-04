@@ -1791,14 +1791,10 @@ describe("harness execution", () => {
     });
 
     test("a refused checker leaves its reason in the run record after sensor success", async () => {
+      // The built-in local maker: a named delegate maker is refused with helpers off.
       const manifest = fixtureManifest({
-        maker_agent_id: "local-maker",
         checker: { enabled: true, agent_id: "cloud-reviewer", rubric: "Review independently" },
       });
-      const localMaker: OrchestratorAgent = {
-        ...AGENTS[0]!, id: "local-maker", provider: "ollama", model_id: "qwen-local",
-        default_for: ["executor"], enabled: true,
-      };
       const cloudReviewer: OrchestratorAgent = {
         ...AGENTS[1]!, id: "cloud-reviewer", provider: "opencode_go", model_id: "reviewer-model",
         default_for: ["reviewer"], enabled: true,
@@ -1808,13 +1804,16 @@ describe("harness execution", () => {
       config.orchestrator.allow_cloud_helpers = false;
       let modelCalls = 0;
       const { store, execution } = setupHarness({ manifest, initialErrors: 0, deps: {
-        agents: [localMaker, cloudReviewer],
+        agents: [cloudReviewer],
         getConfig: () => config,
+        requestMaker: async () => Response.json({ choices: [{ finish_reason: "stop",
+          message: { content: JSON.stringify({ action: "finish", summary: "done" }) } }] }),
         callModel: async () => { modelCalls++; return { text: "ACCEPT" }; },
       } });
       const runId = "checker-cloud-helper-disabled";
 
-      const result = await runHarness({ manifest, store, run_id: runId, ...execution });
+      const result = await withHarnessMakerEvents(store, runId, () =>
+        runHarness({ manifest, store, run_id: runId, ...execution }));
       expect(result.stop_reason).toBe("run_failed");
       expect(modelCalls).toBe(0);
       const stopped = store.getRun(runId)?.events.find((event) => event.event_type === "stopped")?.payload as
@@ -1852,4 +1851,23 @@ describe("harness execution", () => {
       expect(state.checkerPrompts).toHaveLength(1);
     });
   });
+});
+
+test("a named maker never reaches the cloud delegate when cloud helpers are off", async () => {
+  const manifest = fixtureManifest({ maker_agent_id: "named-maker" });
+  const config = defaultConfig(ROOT);
+  config.active_backend = "llama_cpp";
+  config.orchestrator.allow_cloud_helpers = false;
+  const named: OrchestratorAgent = {
+    ...AGENTS[0]!, id: "named-maker", provider: "opencode_go", model_id: "minimax-m3",
+    default_for: ["executor"], enabled: true,
+  };
+  const { state, execution } = setupHarness({ manifest, deps: { agents: [named, AGENTS[1]!], getConfig: () => config } });
+
+  const turn = await execution.runMaker({
+    manifest, round: 1, signal: new AbortController().signal,
+    budget_left: { max_rounds: 1, max_ms: 60_000, max_cloud_usd: 1 },
+  });
+  expect(turn).toMatchObject({ failed: true, failureDetail: expect.stringContaining("cloud helpers are off") });
+  expect(state.makerTurns).toEqual([]);
 });

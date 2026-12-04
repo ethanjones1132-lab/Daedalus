@@ -4979,12 +4979,11 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               result.reviewerAccepted === true,
             )
           : null;
-        const verifiedRunOutcome = result.verifiedAtLimit
-          ? "success"
-          : applyStricterOutcomeFloor(
-              decision.runOutcome,
-              reward?.outcomeFloor,
-            );
+        // A weaker check still lowers a verified-at-limit result.
+        const verifiedRunOutcome = applyStricterOutcomeFloor(
+          result.verifiedAtLimit ? "success" : decision.runOutcome,
+          reward?.outcomeFloor,
+        );
          if (ownsSessionState() && !turnInvalidated() && !continuityLocalTaskRun) {
            sessionMemory.updateTaskRun(sessionId, {
              status: decision.taskStatus,

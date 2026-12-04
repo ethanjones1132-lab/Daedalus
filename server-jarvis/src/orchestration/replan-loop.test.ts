@@ -1084,6 +1084,13 @@ describe("runPipelineWithReplanning deadline finalization", () => {
     expect(verified.answer).toContain("passed");
     expect(verified.answer).toContain("Not completed:");
 
+    const noteOnly = await runAtLimit([
+      { ...write, arguments: { path: "IMPLEMENTATION_STATUS.md", content: "done" }, output: "Wrote IMPLEMENTATION_STATUS.md" },
+      passingTest,
+    ]);
+    expect(noteOnly.verifiedAtLimit).toBe(false);
+    expect(noteOnly.outcome).toBe("partial");
+
     const unverified = await runAtLimit([write]);
     expect(unverified.verifiedAtLimit).toBe(false);
     expect(unverified.outcome).toBe("partial");

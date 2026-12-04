@@ -875,6 +875,16 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
       };
     }
 
+    // The delegate's models are cloud, so the local boundary covers every way of
+    // reaching it, including a named maker that never tried the local one.
+    if (!cloudHelpersAllowed(getConfig())) {
+      return {
+        failed: true, cost_usd: 0,
+        failureDetail: `maker "${manifest.maker_agent_id}" runs on the cloud delegate and cloud helpers are off; ` +
+          `use the local "${INKLING_MAKER_ID}" maker or turn cloud helpers on`,
+      };
+    }
+
     const agent = resolveHarnessAgent(agents, manifest.maker_agent_id, "executor");
     if (!agent) {
       throw new Error(`no executor agent is available for harness maker "${manifest.maker_agent_id}"`);
