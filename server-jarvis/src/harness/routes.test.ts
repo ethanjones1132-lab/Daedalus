@@ -11,6 +11,11 @@ import { DEFAULT_RUN_BUDGET, type EngineControl } from "./engine";
 import { harnessControlFor } from "./controller";
 
 const ROOT = "/known/project";
+function testConfig() {
+  const config = defaultConfig(ROOT);
+  config.orchestrator.allow_cloud_helpers = true;
+  return config;
+}
 function manifest(id = "bug-fix", root = ROOT): HarnessManifest {
   return {
     schema_version: 1, id, project_root: root, project_kind: "typescript_node", purpose: "bug_fix", template_family: "typescript_node",
@@ -74,6 +79,7 @@ function captureMakerPrompts(makerTurn: HarnessMakerTurn) {
   const execution = createHarnessExecution({
     store: new HarnessStore({ dbPath: ":memory:" }),
     agents: promptAgents,
+    getConfig: testConfig,
     // Diff/base probes stay offline; a prompt is recorded before any evidence.
     spawn: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
     runMakerTurn: async (input) => {
@@ -224,9 +230,8 @@ describe("harness routes", () => {
       await Bun.sleep(5);
     }
     const run = store.getRun(run_id);
-    // The checker is off here, so the worker keeps looping to max_rounds; what
-    // this pins is the handoff: the seam starts the planner and the recorded
-    // switch then puts every later round on the worker.
+    // The planner handoff is still honored before the worker's passing sensor
+    // result settles the checkerless run; this pins that handoff boundary.
     expect(attachedAtMaker.slice(0, 2)).toEqual([
       { round: 1, id: "planner", cloudBudget: 0.45 },
       { round: 2, id: "worker", cloudBudget: 0.45 },
@@ -289,9 +294,10 @@ describe("harness routes", () => {
     const live = createHarnessExecution({
       store: new HarnessStore({ dbPath: ":memory:" }),
       agents: promptAgents,
-      // A green sensor pass with the checker off keeps the run looping, so the
+      getConfig: testConfig,
+      // A failing sensor keeps the run eligible for another round, so the
       // switch requested below has a round boundary to land on.
-      spawn: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      spawn: async () => ({ stdout: "errors: 3", stderr: "", exitCode: 1 }),
       runMakerTurn: async ({ round }) => {
         if (round === 1) await gate.promise;
         seen.push({ round, id: harnessControlFor(runId)?.state().attached.id ?? "missing" });
@@ -551,6 +557,7 @@ describe("harness routes", () => {
     const live = createHarnessExecution({
       store: new HarnessStore({ dbPath: ":memory:" }),
       agents: liveAgents,
+      getConfig: testConfig,
       runMakerTurn: async () => ({ ok: true }),
       callModel: async () => ({ text: "ACCEPT\nLooks independent." }),
     });

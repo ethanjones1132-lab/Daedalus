@@ -396,7 +396,7 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       if (typeof roundCost === "number" && Number.isFinite(roundCost) && roundCost > 0) chargeReported(roundCost);
       const afterMaker = elapsedStop();
       if (afterMaker) { reason = afterMaker; break; }
-      if (maker?.failed) {
+      if (maker?.failed && maker.errorCode !== "request_limit") {
         reason = "maker_failed";
         // The delegate's real cause, never a replacement for `maker_failed`:
         // `delegate_timeout` stays visible as its own code.
@@ -437,6 +437,11 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       // includes spend reported by either the maker or the sensor pass.
       const exhausted = legacyWorker ? undefined : spendStop();
       if (exhausted) { reason = exhausted; break; }
+      if (!manifest.checker.enabled && !manifest.sensors.some((sensor) => sensor.required)) {
+        reason = "harness_stop";
+        detail = "There are no checks to verify; read the report for the maker's work.";
+        break;
+      }
       if (batch.sensors.some((result) => result.status === "unapproved")) { reason = "approval_denied"; break; }
       const focused = focus ? {
         sensors: batch.sensors.filter((result) => focus.has(result.sensor_id)),
@@ -468,6 +473,11 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
             break;
           }
           if (plan.next === "consult") {
+            if (input.consultationAllowed?.() === false) {
+              reason = "harness_stop";
+              detail = "consultation was not run because cloud helpers are disabled for the local backend";
+              break;
+            }
             const beforeConsult = elapsedStop() ?? spendStop();
             if (beforeConsult) { reason = beforeConsult; break; }
             // A run that may spend nothing cannot buy a consultation. The
@@ -553,7 +563,8 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
         } catch (error) { reason = stepFailure(error); }
         break;
       }
-      if (legacyWorker && evidenceComplete && !manifest.checker.enabled && manifest.sensors.some((sensor) =>
+      if (!queued && !forced && (legacyWorker || input.onControl !== undefined) && evidenceComplete &&
+        !manifest.checker.enabled && manifest.sensors.some((sensor) =>
         sensor.required && batch.sensors.some((result) => sensor.id === result.sensor_id && isPassingSensorResult(result)))) {
         reason = "passed";
         break;

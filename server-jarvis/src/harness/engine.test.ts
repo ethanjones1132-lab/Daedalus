@@ -112,8 +112,46 @@ test("passed requires full sensors and checker", async () => {
   expect(checks).toBe(1);
 
   input.manifest.checker.enabled = false;
-  expect(await runEngine(input)).toMatchObject({ stop_reason: "max_rounds", rounds: 5 });
+  // Production supplies the control seam; checkerless success must not depend
+  // on the legacy fixed-worker path.
+  expect(await runEngine({ ...input, onControl: () => {} })).toMatchObject({ stop_reason: "passed", rounds: 1 });
   expect(checks).toBe(1);
+});
+
+test.each([
+  ["failed", failing],
+  ["unapproved", { counter_vector: { tests: 0 }, sensors: [{ sensor_id: "tests", status: "unapproved" as const }] }],
+  ["missing", { counter_vector: {}, sensors: [] }],
+])("checkerless control-aware runs do not pass with %s sensor evidence", async (_name, batch) => {
+  const { input } = setup({ sensors: async () => batch });
+  input.manifest.checker.enabled = false;
+  const result = await runEngine({ ...input, onControl: () => {} });
+  expect(result.stop_reason).not.toBe("passed");
+});
+
+test("checkerless manifests with no required sensors stop once and direct the user to the report", async () => {
+  const { input, store } = setup({ sensors: async () => ({ counter_vector: {}, sensors: [] }) });
+  input.manifest.checker.enabled = false;
+  input.manifest.sensors = [];
+  const result = await runEngine({ ...input, onControl: () => {} });
+  expect(result).toMatchObject({ stop_reason: "harness_stop", rounds: 1 });
+  expect(store.getRun(result.run_id)?.events.find((event) => event.event_type === "stop")?.payload)
+    .toMatchObject({ reason: expect.stringMatching(/no checks to verify.*read the report/i) });
+});
+
+test("checkerless success waits for a queued harness handoff before settling", async () => {
+  registerTestHarness("checkerless-handoff", {
+    afterSensors: () => ({ kind: "suggest_switch", id: "worker", why: "continue after planning" }),
+  });
+  let control!: EngineControl;
+  const attachedAtMaker: string[] = [];
+  const { input } = setup({ runMaker: async () => { attachedAtMaker.push(control.state().attached.id); } });
+  input.manifest.checker.enabled = false;
+  const result = await runEngine({
+    ...input, initial: { id: "checkerless-handoff" }, onControl: (value) => { control = value; },
+  });
+  expect(result).toMatchObject({ stop_reason: "passed", rounds: 2 });
+  expect(attachedAtMaker).toEqual(["checkerless-handoff", "worker"]);
 });
 
 test("a switch preserves elapsed time and cloud spend", async () => {
@@ -330,6 +368,28 @@ test("a zero-budget run refuses the consultation before it is bought and records
   }
 });
 
+test("a disabled local cloud-helper policy blocks consultation even with a positive budget", async () => {
+  let consults = 0;
+  installConsultantTools({ consult: async () => { consults++; return { report: "cloud advice", cost_usd: 0.01 }; } });
+  try {
+    const { input, store } = setup({
+      runMaker: async () => ({ continue: false }),
+      sensors: async () => failing,
+    });
+    input.initial = { id: "planner" };
+    input.escalation = true;
+    input.budget = { max_rounds: 3, max_cloud_usd: 0.5 };
+    input.consultationAllowed = () => false;
+    const result = await runEngine(input);
+    expect(result.stop_reason).toBe("harness_stop");
+    expect(consults).toBe(0);
+    expect(store.getRun(result.run_id)?.events.find((event) => event.event_type === "stop")?.payload)
+      .toMatchObject({ reason: expect.stringMatching(/cloud helpers are disabled/i) });
+  } finally {
+    installConsultantTools(undefined);
+  }
+});
+
 test("a positive cloud budget still consults and charges the reported spend", async () => {
   let consults = 0;
   installConsultantTools({
@@ -442,6 +502,26 @@ test("a maker that throws records the thrown message on the maker_failed stop", 
     stop_reason: "maker_failed", abandoned: false,
     failureDetail: "delegate lane crashed before its first turn",
   });
+});
+
+test.each([
+  { evidence: zero, expected: "passed" },
+  { evidence: failing, expected: "max_rounds" },
+])("a request-limit maker round is settled by its sensors ($expected)", async ({ evidence, expected }) => {
+  let sensorCalls = 0;
+  let checkerCalls = 0;
+  const { input, store } = setup({
+    runMaker: async () => ({ failed: true, errorCode: "request_limit", failureDetail: "used all requests" }),
+    sensors: async () => { sensorCalls++; return evidence; },
+    runChecker: async () => { checkerCalls++; return { passed: true }; },
+  });
+  input.manifest.loop.abort_on_no_progress = false;
+  const result = await runEngine(input);
+  expect(result.stop_reason).toBe(expected);
+  expect(sensorCalls).toBeGreaterThan(0);
+  expect(checkerCalls).toBe(expected === "passed" ? 1 : 0);
+  expect(store.getRun(result.run_id)?.events.find((event) => event.event_type === "stopped")?.payload)
+    .not.toHaveProperty("errorCode");
 });
 
 test("a longer caller deadline does not extend the switchable engine's wall budget", async () => {

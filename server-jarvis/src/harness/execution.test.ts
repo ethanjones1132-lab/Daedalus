@@ -146,6 +146,11 @@ function setupHarness(options: HarnessFixtureOptions) {
     runMakerTurn,
     makerDelegate: pinnedMakerDelegate(),
     callModel,
+    getConfig: () => {
+      const config = defaultConfig(ROOT);
+      config.orchestrator.allow_cloud_helpers = true;
+      return config;
+    },
     now: () => 0,
     ...options.deps,
   });
@@ -174,9 +179,11 @@ test("the built-in maker records a refusal and zero spend without reading the CL
     { action: "finish", summary: "Probe refused" },
   ];
   let configReads = 0;
+  const config = defaultConfig(ROOT);
+  config.orchestrator.allow_cloud_helpers = true;
   const { state, store, execution } = setupHarness({ manifest, initialErrors: 0, deps: {
     agents: AGENTS,
-    getConfig: () => { configReads++; return defaultConfig(ROOT); },
+    getConfig: () => { configReads++; return config; },
     makerDelegate: {
       config: () => { throw new Error("the local maker must not read the CLI model"); },
       isAvailable: async () => { throw new Error("the local maker must not probe the CLI"); },
@@ -195,7 +202,8 @@ test("the built-in maker records a refusal and zero spend without reading the CL
   const runId = "local-maker";
   const result = await withHarnessMakerEvents(store, runId, () => runHarness({ manifest, store, run_id: runId, ...execution }));
   expect(result.stop_reason).toBe("passed");
-  expect(configReads).toBe(1);
+  // One read for the maker turn, one for the checker's cloud-helper policy.
+  expect(configReads).toBe(2);
   expect(state.makerTurns).toEqual([]);
   const run = store.getRun(runId);
   expect(run?.cost_usd).toBe(0);
@@ -270,8 +278,12 @@ test("the fallback's concrete CLI family cannot match the pinned checker", async
 });
 
 describe("local maker failure evidence", () => {
-  function localConfig(): JarvisConfig {
-    return defaultConfig(ROOT);
+  // Cloud helpers stay off unless a test needs the checker to launch: "no cloud
+  // fallback" is what the maker failure cases below are about.
+  function localConfig(cloudHelpers = false): JarvisConfig {
+    const config = defaultConfig(ROOT);
+    config.orchestrator.allow_cloud_helpers = cloudHelpers;
+    return config;
   }
 
   function stoppedPayload(store: HarnessStore, runId: string) {
@@ -297,24 +309,32 @@ describe("local maker failure evidence", () => {
     expect(stopped?.failureDetail).toContain("HTTP 500");
   });
 
-  test("a request-limit round reaches the run record as request_limit", async () => {
+  test.each([
+    { initialErrors: 0, expected: "passed" },
+    { initialErrors: 2, expected: "no_progress" },
+  ])("sensors still decide a request-limit round ($expected)", async ({ initialErrors, expected }) => {
     const manifest = fixtureManifest();
-    const { store, execution } = setupHarness({ manifest, deps: {
+    const { store, execution, state } = setupHarness({ manifest, deps: {
       agents: AGENTS,
-      getConfig: () => localConfig(),
+      getConfig: () => localConfig(true),
       requestMaker: async () => Response.json({
         choices: [{ finish_reason: "stop", message: { content: "not a maker action" } }],
       }),
-    } });
+    }, initialErrors });
 
     const runId = "local-request-limit";
     const result = await withHarnessMakerEvents(store, runId, () =>
       runHarness({ manifest, store, run_id: runId, ...execution }));
 
-    expect(result.stop_reason).toBe("maker_failed");
+    expect(result.stop_reason).toBe(expected);
+    expect(result.rounds).toBe(1);
+    expect(store.getRun(runId)?.rounds).toHaveLength(1);
     const stopped = stoppedPayload(store, runId);
-    expect(stopped).toMatchObject({ stop_reason: "maker_failed", errorCode: "request_limit" });
-    expect(stopped?.failureDetail).toContain("12 requests");
+    expect(stopped?.stop_reason).toBe(expected);
+    expect(stopped?.errorCode).toBeUndefined();
+    expect(store.getRun(runId)?.events.find((event) => event.event_type === "maker_round")?.payload)
+      .toMatchObject({ outcome: "request_limit" });
+    expect(state.spawns.some((command) => command.startsWith("bun "))).toBe(true);
   });
 
   test("a timeout reaches the run record with its own code, never maker_failed alone", async () => {
@@ -1736,9 +1756,78 @@ describe("harness execution", () => {
       await expect(execution.runChecker({
         manifest, signal: new AbortController().signal, budget_left: budget(0),
       })).rejects.toThrow(
-        /^cloud budget exhausted: the run has \$0\.00 of its max_cloud_usd left, so the checker cloud call was not launched$/,
+        /checks passed.*cloud budget is \$0\.00.*turn the checker off for this recipe/i,
       );
       expect(state.checkerPrompts).toHaveLength(0);
+    });
+
+    test.each([0, 0.5])("a local backend with cloud helpers disabled never launches a cloud checker at budget $%s", async (maxCloudUsd) => {
+      const manifest = fixtureManifest({
+        maker_agent_id: "local-maker",
+        checker: { enabled: true, agent_id: "cloud-reviewer", rubric: "Review independently" },
+      });
+      const localMaker: OrchestratorAgent = {
+        ...AGENTS[0]!, id: "local-maker", provider: "ollama", model_id: "qwen-local",
+        default_for: ["executor"], enabled: true,
+      };
+      const cloudReviewer: OrchestratorAgent = {
+        ...AGENTS[1]!, id: "cloud-reviewer", provider: "opencode_go", model_id: "reviewer-model",
+        default_for: ["reviewer"], enabled: true,
+      };
+      const config = defaultConfig();
+      config.active_backend = "llama_cpp";
+      config.orchestrator.allow_cloud_helpers = false;
+      let modelCalls = 0;
+      const { execution } = setupHarness({ manifest, initialErrors: 0, deps: {
+        agents: [localMaker, cloudReviewer],
+        getConfig: () => config,
+        callModel: async () => { modelCalls++; return { text: "ACCEPT" }; },
+      } });
+
+      await expect(execution.runChecker({
+        manifest, signal: new AbortController().signal, budget_left: budget(maxCloudUsd),
+      })).rejects.toThrow(/checks passed.*cloud helpers are disabled.*turn the checker off for this recipe/i);
+      expect(modelCalls).toBe(0);
+    });
+
+    test("a refused checker leaves its reason in the run record after sensor success", async () => {
+      const manifest = fixtureManifest({
+        maker_agent_id: "local-maker",
+        checker: { enabled: true, agent_id: "cloud-reviewer", rubric: "Review independently" },
+      });
+      const localMaker: OrchestratorAgent = {
+        ...AGENTS[0]!, id: "local-maker", provider: "ollama", model_id: "qwen-local",
+        default_for: ["executor"], enabled: true,
+      };
+      const cloudReviewer: OrchestratorAgent = {
+        ...AGENTS[1]!, id: "cloud-reviewer", provider: "opencode_go", model_id: "reviewer-model",
+        default_for: ["reviewer"], enabled: true,
+      };
+      const config = defaultConfig();
+      config.active_backend = "llama_cpp";
+      config.orchestrator.allow_cloud_helpers = false;
+      let modelCalls = 0;
+      const { store, execution } = setupHarness({ manifest, initialErrors: 0, deps: {
+        agents: [localMaker, cloudReviewer],
+        getConfig: () => config,
+        callModel: async () => { modelCalls++; return { text: "ACCEPT" }; },
+      } });
+      const runId = "checker-cloud-helper-disabled";
+
+      const result = await runHarness({ manifest, store, run_id: runId, ...execution });
+      expect(result.stop_reason).toBe("run_failed");
+      expect(modelCalls).toBe(0);
+      const stopped = store.getRun(runId)?.events.find((event) => event.event_type === "stopped")?.payload as
+        { error?: string } | undefined;
+      expect(stopped?.error).toMatch(/checks passed.*cloud helpers are disabled.*turn the checker off for this recipe/i);
+    });
+
+    test("execution supplies the local cloud-helper policy to the consultation gate", () => {
+      const config = defaultConfig();
+      config.active_backend = "llama_cpp";
+      config.orchestrator.allow_cloud_helpers = false;
+      const { execution } = setupHarness({ manifest: fixtureManifest(), deps: { getConfig: () => config } });
+      expect(execution.consultationAllowed?.()).toBe(false);
     });
 
     test("a positive cloud remainder still launches the checker", async () => {

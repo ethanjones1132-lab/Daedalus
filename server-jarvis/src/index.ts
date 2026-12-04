@@ -86,6 +86,7 @@ import { handleAgentRequest, isAgentRoute, reportAgentsRoot } from "./agent-rout
 import { handleTuningProposalsRequest } from "./tuning-routes";
 import { createCheckerModelCall, createDelegateMakerTurn, createHarnessExecution } from "./harness/execution";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
+import { createKnownProjectRootResolver } from "./harness/project-roots";
 import { HarnessStore } from "./harness/store";
 import { handleChatStreamRequest, type ChatStreamOptions } from "./chat-routes";
 import { logReadResponse, readLogTail } from "./log-read";
@@ -7454,16 +7455,7 @@ async function routeBaseRequest(req: Request, path: string): Promise<Response> {
       resolveKnownProjectRoot: (root) => {
         // App-known roots: the workspace plus every persistent configured root.
         const cfg = normalizeConfig(loadConfig());
-        const knownRoots = [cfg.jarvis_path, ...cfg.tools.allowed_roots];
-        try {
-          const canonicalRequestedRoot = realpathSync(root);
-          for (const knownRoot of knownRoots) {
-            try {
-              if (realpathSync(knownRoot) === canonicalRequestedRoot) return canonicalRequestedRoot;
-            } catch { /* a configured root that is not on disk cannot authorize anything */ }
-          }
-          return null;
-        } catch { return null; }
+        return createKnownProjectRootResolver([cfg.jarvis_path, ...cfg.tools.allowed_roots])(root);
       },
     });
     if (harnessResponse) return harnessResponse;

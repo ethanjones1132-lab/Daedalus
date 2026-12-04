@@ -172,6 +172,9 @@ describe("runHarness", () => {
     const setup = deps({
       now: () => 100,
       deadline_ms: 3_000_000_000,
+      // The default run budget is 30 minutes, so lift it to exercise the timer
+      // clamp itself rather than the stricter wall-budget cap.
+      budget: { max_rounds: 1, max_ms: 3_000_000_000, max_cloud_usd: 0.5 },
       admission: {
         acquire: async ({ signal, deadlineAt }) => { admissionSignal = signal; seenDeadlineAt = deadlineAt; return { release() {} }; },
       },
@@ -264,6 +267,16 @@ describe("runHarness", () => {
     const stopped = setup.store.getRun(result.run_id)?.events.filter((event) => event.event_type === "stopped") ?? [];
     expect(stopped).toHaveLength(1);
     expect(stopped[0]?.payload).toEqual({ stop_reason: "run_failed", rounds: 1, error: "checker crashed" });
+  });
+
+  test("stores the checks-passed explanation when the checker cannot launch", async () => {
+    const message = "The checks passed, but the checker could not run because cloud helpers are disabled for the local backend. " +
+      "Turn the checker off for this recipe to rely on the sensor checks.";
+    const { result, store } = await resultWithReason("run_failed", {
+      runChecker: async () => { throw new Error(message); },
+    });
+    expect(store.getRun(result.run_id)?.events.find((event) => event.event_type === "stopped")?.payload)
+      .toMatchObject({ error: message });
   });
 
   test("an aborted sensor still settles cancelled, not run_failed", async () => {

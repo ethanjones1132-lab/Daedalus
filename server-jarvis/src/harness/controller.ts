@@ -174,6 +174,8 @@ export interface HarnessControllerInput {
    * reasons exactly as before.
    */
   escalation?: boolean;
+  /** Whether an optional consultant call is allowed by the current local/cloud policy. */
+  consultationAllowed?: () => boolean;
   signal?: AbortSignal;
   now?: () => number;
   /** Maximum total elapsed time, including admission wait. Defaults to 30 minutes; clamped to MAX_DEADLINE_MS. */
