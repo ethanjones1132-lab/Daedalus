@@ -3,7 +3,7 @@ import { useEffect, useRef, useReducer, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useToast } from '../design';
-import { alertIsActive, parseActionRegistryAlerts, type ActionRegistryAlert } from '../domain/action-registry-state';
+import { alertShouldNotify, parseActionRegistryAlerts, type ActionRegistryAlert } from '../domain/action-registry-state';
 import { useWorkflow } from '../features/workflows/WorkflowContext';
 import type { GoalNotificationSelector } from '../domain/types';
 import { useNavigation } from './navigation';
@@ -19,6 +19,25 @@ export const SIGNAL_POLL_INTERVAL_MS = 60_000;
  * the event path is also proven dead.
  */
 export const PROVEN_READ_FAILURE_THRESHOLD = 3;
+const DISMISSED_MISSED_CRON_STORAGE_KEY = 'jarvis-dismissed-missed-cron-v1';
+
+function readDismissedMissedCronKeys(): Set<string> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(DISMISSED_MISSED_CRON_STORAGE_KEY) ?? '[]');
+    return Array.isArray(parsed) ? new Set(parsed.filter((key): key is string => typeof key === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function writeDismissedMissedCronKeys(keys: Set<string>): void {
+  try {
+    localStorage.setItem(DISMISSED_MISSED_CRON_STORAGE_KEY, JSON.stringify([...keys]));
+  } catch {
+    // Storage may be unavailable in a restricted browser context; in-memory
+    // de-duplication still keeps the current app session quiet.
+  }
+}
 
 /**
  * App-level Tauri signals that must surface no matter which page is open:
@@ -53,6 +72,7 @@ export function useAppSignals() {
   // or job per session, so a later record with the same id can be announced.
   const notifiedAlertKeys = useRef(new Set<string>());
   const notifiedMissedIds = useRef(new Set<string>());
+  const dismissedMissedIds = useRef(readDismissedMissedCronKeys());
   const attemptRef = useRef(attempt);
   attemptRef.current = attempt;
 
@@ -108,8 +128,8 @@ export function useAppSignals() {
       // Superseded alerts are history, not something to act on: the native read
       // proved their approval no longer pends, so they are never toasted. An
       // unknown verdict (no flag) stays active — absence is not clearance.
-      const fresh = alerts.filter(
-        (alert) => alertIsActive(alert) && !notifiedAlertKeys.current.has(alertKey(alert)),
+      const fresh = alerts.filter((alert) =>
+        alertShouldNotify(alert) && !notifiedAlertKeys.current.has(alertKey(alert)),
       );
       for (const alert of fresh) notifiedAlertKeys.current.add(alertKey(alert));
       if (fresh.length > 0) showRegistryAlert(fresh);
@@ -118,17 +138,39 @@ export function useAppSignals() {
     /** Announce only pending missed-cron jobs never announced this session. */
     const deliverMissedJobs = (jobs: unknown) => {
       if (!Array.isArray(jobs)) return;
-      const fresh = jobs.filter((job) =>
-        job && typeof job === 'object' && typeof (job as Record<string, unknown>).id === 'string'
-        && !notifiedMissedIds.current.has((job as Record<string, string>).id),
-      );
-      for (const job of fresh) notifiedMissedIds.current.add((job as Record<string, string>).id);
+      const identity = (job: unknown): string | null => {
+        if (!job || typeof job !== 'object') return null;
+        const row = job as Record<string, unknown>;
+        if (typeof row.id !== 'string') return null;
+        // Cron snapshots carry these fields. A changed run/update is a new
+        // failure even when the recurring job keeps the same id; old snapshots
+        // that provide only an id remain de-duplicated by that id.
+        return JSON.stringify([row.id, row.last_run ?? null, row.updated_at ?? null, row.run_count ?? null]);
+      };
+      const fresh = jobs.filter((job) => {
+        const key = identity(job);
+        return key !== null
+          && !notifiedMissedIds.current.has(key)
+          && !dismissedMissedIds.current.has(key);
+      });
+      for (const job of fresh) {
+        const key = identity(job);
+        if (key !== null) notifiedMissedIds.current.add(key);
+      }
       const count = fresh.length;
       if (count === 0) return;
       toastRef.current.warn(
         `You have ${count} missed cron job${count > 1 ? 's' : ''} pending review in the Cron tab.`,
         'Missed Cron Jobs Detected',
-        undefined,
+        {
+          onDismiss: () => {
+            for (const job of fresh) {
+              const key = identity(job);
+              if (key !== null) dismissedMissedIds.current.add(key);
+            }
+            writeDismissedMissedCronKeys(dismissedMissedIds.current);
+          },
+        },
         { label: 'Go to Cron View', onClick: () => navigateRef.current('cron') },
       );
     };

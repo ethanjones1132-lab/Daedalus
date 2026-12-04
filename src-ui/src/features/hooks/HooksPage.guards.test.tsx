@@ -58,6 +58,25 @@ describe('register_hook refresh boundary', () => {
   });
 });
 
+describe('HooksPage initial list timeout', () => {
+  it('leaves the loading state and offers a retry when get_hooks never settles', async () => {
+    vi.useFakeTimers();
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'get_hooks') return new Promise(() => {});
+      throw new Error(`Unexpected command: ${command}`);
+    });
+
+    render(<ToastProvider><HooksPage /></ToastProvider>);
+    expect(screen.getByText('Loading hooks…')).toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+
+    expect(screen.queryByText('Loading hooks…')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not read hooks. Retry the read.');
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+  });
+});
+
 describe('HooksPage creation guard', () => {
   it('invokes register_hook exactly once across click and Enter repetition while pending', async () => {
     const store: unknown[] = [];
@@ -179,7 +198,10 @@ function openRemoval(config: RemovalCase, name = config.rows[0].name) {
 beforeEach(() => {
   invokeMock.mockReset().mockRejectedValue(new Error('Unexpected native call'));
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe.each(cases)('$title removal coordination', (config) => {
   it('holds confirmation, blocks repeated confirmation, and keeps other ids usable', async () => {

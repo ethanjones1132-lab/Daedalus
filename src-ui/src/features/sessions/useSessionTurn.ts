@@ -2285,6 +2285,34 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
         // native diagnostic, never from an unsigned SSE frame.
         return;
       }
+      if (frame.type === 'orchestrator_queue') {
+        const details: string[] = [];
+        const waitMs = frame.queue_wait_ms;
+        if (typeof waitMs === 'number' && Number.isFinite(waitMs) && waitMs >= 0) details.push(`waited ${Math.round(waitMs)} ms`);
+        if (typeof frame.work_class === 'string' && frame.work_class.trim()) {
+          details.push(`work class ${frame.work_class.trim()}`);
+        }
+        dispatchActivity({ kind: 'diagnostic', text: `Orchestrator queue${details.length ? ` · ${details.join(' · ')}` : ''}` });
+        return;
+      }
+      if (frame.type === 'conductor_info') {
+        const details: string[] = [];
+        if (typeof frame.source === 'string' && frame.source.trim()) details.push(`source ${frame.source.trim()}`);
+        if (typeof frame.model === 'string' && frame.model.trim()) details.push(`model ${frame.model.trim()}`);
+        const latencyMs = frame.latency_ms;
+        if (typeof latencyMs === 'number' && Number.isFinite(latencyMs) && latencyMs >= 0) details.push(`${Math.round(latencyMs)} ms`);
+        dispatchActivity({ kind: 'diagnostic', text: `Conductor${details.length ? ` · ${details.join(' · ')}` : ' info received'}` });
+        return;
+      }
+      if (frame.type === 'conductor_health') {
+        const details: string[] = [];
+        if (typeof frame.available === 'boolean') details.push(frame.available ? 'available' : 'unavailable');
+        if (typeof frame.enabled === 'boolean') details.push(frame.enabled ? 'enabled' : 'disabled');
+        if (typeof frame.model === 'string' && frame.model.trim()) details.push(`model ${frame.model.trim()}`);
+        if (typeof frame.reason === 'string' && frame.reason.trim()) details.push(frame.reason.trim());
+        dispatchActivity({ kind: 'diagnostic', text: `Conductor health${details.length ? ` · ${details.join(' · ')}` : ' update received'}` });
+        return;
+      }
       if (frame.type === 'stream_event' && frame.delta?.text) {
         const text = String(frame.delta.text);
         streamedRawText += text;

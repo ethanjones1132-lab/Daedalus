@@ -79,4 +79,35 @@ describe('a configured artifact that is not a file', () => {
     fireEvent.keyDown(composer, { key: 'Enter' });
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
   });
+
+  it('clearly blocks chat when the configured local model file is missing', async () => {
+    invokeMock.mockImplementation(async (command: string, args: Record<string, any> = {}) => {
+      const nativeValue = nativeMemoryFixture(command, args);
+      if (nativeValue !== undefined) return nativeValue;
+      if (command === 'get_backend_readiness') {
+        return {
+          state: 'missing_file',
+          backend: 'llama_cpp',
+          missing: [{
+            key: 'llama_cpp.model_path',
+            label: 'llama.cpp model_path',
+            env_var: 'JARVIS_LLAMA_MODEL_PATH',
+            path: 'D:/models/local-instruct.gguf',
+          }],
+        };
+      }
+      if (['jarvis_list_sessions', 'get_session_history', 'get_all_session_runs', 'get_session_runs'].includes(command)) return [];
+      if (command === 'jarvis_get_session_grants') return { session_id: 'session-1', grants: [] };
+      return true;
+    });
+
+    render(<SessionsPage />);
+
+    const note = await screen.findByRole('note', { name: 'Chat setup required' });
+    expect(note).toHaveTextContent('llama.cpp model_path');
+    expect(note).toHaveTextContent('D:/models/local-instruct.gguf');
+    expect(note).toHaveTextContent('which is not a file');
+    expect(note).not.toHaveTextContent('still starting');
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+  });
 });

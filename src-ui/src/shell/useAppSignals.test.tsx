@@ -12,7 +12,7 @@ type Handler = (event: { payload: unknown }) => void;
 
 const alert = (over: Record<string, unknown> = {}) => ({
   id: 'a1', kind: 'drift', severity: 'high', title: 'Registry drift', message: 'Two actions drifted.',
-  created_at: '2026-10-11T00:00:00Z', ...over,
+  created_at: new Date(Date.now() - 60_000).toISOString(), ...over,
 });
 
 let handlers: Map<string, Handler>;
@@ -37,6 +37,7 @@ function mount() {
 const emit = (name: string, payload: unknown) => act(async () => { handlers.get(name)?.({ payload }); });
 
 beforeEach(() => {
+  localStorage.removeItem('jarvis-dismissed-missed-cron-v1');
   handlers = new Map();
   unlisten = vi.fn();
   listenMock.mockReset().mockImplementation((name: string, handler: Handler) => {
@@ -103,6 +104,39 @@ describe('useAppSignals', () => {
     ]);
     expect(await screen.findByText('Still pending.')).toBeInTheDocument();
     expect(screen.queryByText('Already approved.')).not.toBeInTheDocument();
+  });
+
+  it('keeps historical alerts in their ledger but out of launch notifications', async () => {
+    mount();
+    await waitFor(() => expect(handlers.has('action-registry://alerts')).toBe(true));
+    await emit('action-registry://alerts', [
+      alert({ id: 'old', title: 'Old approval', message: 'Approval is 165 days old.', created_at: '2026-06-22T00:00:00Z' }),
+      alert({ id: 'current', title: 'Current approval', message: 'Still needs a decision.' }),
+    ]);
+    expect(await screen.findByText('Still needs a decision.')).toBeInTheDocument();
+    expect(screen.queryByText('Approval is 165 days old.')).not.toBeInTheDocument();
+  });
+
+  it('keeps a dismissed missed-cron alert quiet until the same job has a newer failed run', async () => {
+    const view = mount();
+    await waitFor(() => expect(handlers.has('cron://missed-jobs')).toBe(true));
+    const first = { id: 'cron-a', last_run: '2026-12-03T08:00:00Z', updated_at: '2026-12-03T08:00:00Z', run_count: 5 };
+    await emit('cron://missed-jobs', [first]);
+    expect(await screen.findByText('Missed Cron Jobs Detected')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss notification' }));
+    expect(screen.queryByText('Missed Cron Jobs Detected')).not.toBeInTheDocument();
+
+    await emit('cron://missed-jobs', [first]);
+    expect(screen.queryByText('Missed Cron Jobs Detected')).not.toBeInTheDocument();
+
+    view.unmount();
+    mount();
+    await waitFor(() => expect(handlers.has('cron://missed-jobs')).toBe(true));
+    await emit('cron://missed-jobs', [first]);
+    expect(screen.queryByText('Missed Cron Jobs Detected')).not.toBeInTheDocument();
+
+    await emit('cron://missed-jobs', [{ ...first, last_run: '2026-12-04T08:00:00Z', updated_at: '2026-12-04T08:00:00Z', run_count: 6 }]);
+    expect(await screen.findByText('Missed Cron Jobs Detected')).toBeInTheDocument();
   });
 
   it('releases all listeners on unmount, including one that resolved after teardown', async () => {
