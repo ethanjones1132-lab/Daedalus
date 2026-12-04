@@ -1100,7 +1100,7 @@ export class PersistentConductor {
             }
             if (lastLlamaCppNoticeKey !== resolutionKey) {
               console.warn(
-                `[PersistentConductor] configured llama.cpp conductor model '${conductor.model}' is unavailable and no selected local model is served; waiting for configuration or model-list changes`,
+                `[PersistentConductor] no usable local model: the configured conductor model '${conductor.model}' and the selected local model are not served; waiting for configuration or model-list changes`,
               );
               lastLlamaCppNoticeKey = resolutionKey;
             }
