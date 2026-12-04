@@ -232,9 +232,19 @@ function Restore-JarvisReleaseProbeRegistryNode {
 
     $key = $Parent.CreateSubKey([string]$Node.Name, $true)
     try {
+        # Write before removing: a failure part-way must not leave the user
+        # with less than they had.
         foreach ($value in $Node.Values) {
             $kind = [Enum]::Parse([Microsoft.Win32.RegistryValueKind], $value.Kind)
             $key.SetValue([string]$value.Name, $value.Data, $kind)
+        }
+        $savedValueNames = @($Node.Values | ForEach-Object { $_.Name })
+        foreach ($valueName in $key.GetValueNames()) {
+            if ($savedValueNames -notcontains $valueName) { $key.DeleteValue($valueName, $false) }
+        }
+        $savedChildNames = @($Node.Children | ForEach-Object { $_.Name })
+        foreach ($childName in $key.GetSubKeyNames()) {
+            if ($savedChildNames -notcontains $childName) { $key.DeleteSubKeyTree($childName, $false) }
         }
         foreach ($child in $Node.Children) {
             Restore-JarvisReleaseProbeRegistryNode -Parent $key -Node $child
@@ -276,9 +286,6 @@ function Restore-JarvisReleaseProbeRegistrySnapshot {
                     }
                     foreach ($saved in $Snapshot.Entries) {
                         if ($saved.HiveName -ne $rootSnapshot.HiveName -or $saved.RegistryViewName -ne $rootSnapshot.RegistryViewName -or $saved.RootPath -ne $rootSnapshot.RootPath) { continue }
-                        if ($parent.GetSubKeyNames() -contains $saved.EntryName) {
-                            $parent.DeleteSubKeyTree($saved.EntryName, $false)
-                        }
                         Restore-JarvisReleaseProbeRegistryNode -Parent $parent -Node $saved.Tree
                     }
                     $rootIsEmpty = $parent.ValueCount -eq 0 -and $parent.SubKeyCount -eq 0

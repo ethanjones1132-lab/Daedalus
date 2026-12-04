@@ -599,6 +599,9 @@ mod tests {
             "can you remember my access_token is abcdef0123456789",
             "could you remember password: hunter2",
             "please remember my password is hunter2",
+            "please remember my passphrase is hunter2",
+            "please remember my pin is 4821",
+            "please remember the wifi secret is hunter2",
         ];
 
         for (index, message) in messages.into_iter().enumerate() {

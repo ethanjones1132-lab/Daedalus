@@ -80,7 +80,10 @@ describe("tokenizer production bundle", () => {
           throw new Error("canonical entry build failed:\n" + outputOf(canonicalBuild));
         }
         const canonicalEntry = await readFile(join(canonicalDir, "index.js"));
-        expect(canonicalEntry.byteLength).toBeLessThan(2_000_000);
+        // The ceiling catches the encoder being inlined (its tables add ~3 MB).
+        // Server code alone passed 2.0 MB on 2026-12-04.
+        expect(canonicalEntry.toString("utf8")).not.toContain("gpt-tokenizer/esm/bpeRanks");
+        expect(canonicalEntry.byteLength).toBeLessThan(2_200_000);
 
         const artifactBuild = runBun(
           [

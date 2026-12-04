@@ -5429,6 +5429,8 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       }
 
       // ── Ollama / OpenRouter path ─────────────────────────────────
+      // The direct loop needs the same local-model window as the orchestrator.
+      extendForLocalInference(turnBudget, cfg.active_backend);
       const originalHistory = [...turnHistory];
       let activeHistory = [...turnHistory];
       // DD-042 / DD-T2: this turn's ask and tool results are appended only to

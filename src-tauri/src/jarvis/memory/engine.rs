@@ -1600,6 +1600,10 @@ pub(crate) fn validate_memory_payload(
         "passcode is",
         "api key is",
         "token is",
+        "passphrase is",
+        "secret is",
+        // Leading space so "spin is ..." is not read as a PIN.
+        " pin is",
         "private key",
         "-----begin",
         "ghp_",

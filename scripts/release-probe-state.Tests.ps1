@@ -71,6 +71,8 @@ Describe 'release probe host-state snapshot' {
             try {
                 $entry.SetValue('DisplayName', 'Jarvis', [Microsoft.Win32.RegistryValueKind]::String)
                 $entry.SetValue('InstallLocation', 'C:\scratch\probe', [Microsoft.Win32.RegistryValueKind]::String)
+                $entry.SetValue('ProbeOnly', 'remove me', [Microsoft.Win32.RegistryValueKind]::String)
+                $entry.CreateSubKey('ProbeOnlyKey', $true).Dispose()
             } finally {
                 $entry.Dispose()
             }
@@ -89,6 +91,8 @@ Describe 'release probe host-state snapshot' {
                 $entry.GetValue('InstallLocation') | Should Be 'C:\Jarvis'
                 $entry.GetValueKind('NoModify') | Should Be ([Microsoft.Win32.RegistryValueKind]::DWord)
                 $entry.GetValue('NoModify') | Should Be 1
+                $entry.GetValue('ProbeOnly') | Should Be $null
+                $entry.OpenSubKey('ProbeOnlyKey', $false) | Should Be $null
                 $nested = $entry.OpenSubKey('Settings', $false)
                 try { $nested.GetValue('Original') | Should Be 'preserve me' } finally { $nested.Dispose() }
             } finally {
