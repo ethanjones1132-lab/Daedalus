@@ -415,9 +415,7 @@ export class ConductorLearningLoop {
       }
     }
 
-    for (const proposal of proposals) {
-      this.store.insertTuningProposal(proposal);
-    }
+    this.store.insertAppliedTuningProposals(proposals);
 
     return { proposals, agentsAdjusted, fallbackBoostsApplied };
   }

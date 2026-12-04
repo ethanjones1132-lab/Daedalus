@@ -1,6 +1,7 @@
 import { describe, expect, test, beforeEach } from "bun:test";
 import { ConductorLearningLoop } from "./conductor-learning";
 import { SelfTuningStore } from "./store";
+import { evaluatePendingTuningOutcomes } from "./outcome-loop";
 import { resetLearnedPoolStateForTests } from "./learned-pool-state";
 import {
   getPolicyVersionStore,
@@ -249,6 +250,68 @@ describe("Conductor learning (Phase 4)", () => {
 
     const adjusted = loop.applyLearnedAgents([sampleAgent]);
     expect(adjusted[0].capabilities.code).toBeGreaterThan(sampleAgent.capabilities.code);
+  });
+
+  test("optimizeAndApply snapshots at creation and records a later outcome", async () => {
+    const store = new SelfTuningStore(TEST_DB);
+    const loop = new ConductorLearningLoop(store, {
+      enabled: true,
+      min_samples_for_heuristics: 3,
+      capability_adjustment_step: 0.05,
+      trajectory_export: false,
+      instruction_ab_epsilon: 0,
+      max_trajectory_snapshots: 100,
+    });
+    const seedRun = (id: string, outcome: "success" | "failed") => {
+      store.insertAgentRun({
+        id, session_id: "sess_learning_measurement", user_request: "fixture",
+        task_type: "refactor", pipeline: "[]", completed: 1,
+      });
+      store.updateAgentRun(id, { outcome });
+    };
+    seedRun("a_prior_1", "success");
+    seedRun("a_prior_2", "success");
+    for (let i = 0; i < 5; i++) {
+      store.upsertAgentPerformance(sampleAgent.id, "executor", "refactor", true, 800);
+    }
+
+    const result = await loop.optimizeAndApply("run_learning", "refactor", [sampleAgent]);
+    expect(result.proposals.length).toBeGreaterThan(0);
+    const created = store.getTuningProposal(result.proposals[0].id)!;
+    expect(created.applied).toBe(1);
+    expect(created.applied_at).toBeTruthy();
+    expect(created.baseline_success_rate).toBe(1);
+    expect(created.pre_apply_run_count).toBe(2);
+    expect(created.pre_apply_run_ids).toBeNull();
+
+    seedRun("z_post_1", "success");
+    seedRun("z_post_2", "success");
+    seedRun("z_post_3", "failed");
+    const outcomes = evaluatePendingTuningOutcomes(store);
+    expect(outcomes.length).toBe(result.proposals.length);
+    expect(outcomes[0].proposal_id).toBe(result.proposals[0].id);
+    expect(outcomes[0].measured).toBeCloseTo(2 / 3, 5);
+    expect(outcomes[0].baseline).toBe(1);
+  });
+
+  test("immediately applied proposal without a rated baseline is closed", async () => {
+    const store = new SelfTuningStore(TEST_DB);
+    const loop = new ConductorLearningLoop(store, {
+      enabled: true,
+      min_samples_for_heuristics: 3,
+      capability_adjustment_step: 0.05,
+      trajectory_export: false,
+      instruction_ab_epsilon: 0,
+      max_trajectory_snapshots: 100,
+    });
+    for (let i = 0; i < 5; i++) {
+      store.upsertAgentPerformance(sampleAgent.id, "executor", "refactor", true, 800);
+    }
+    const result = await loop.optimizeAndApply("run_no_baseline", "refactor", [sampleAgent]);
+    expect(result.proposals.length).toBeGreaterThan(0);
+    expect(store.getTuningProposal(result.proposals[0].id)?.baseline_success_rate).toBeNull();
+    evaluatePendingTuningOutcomes(store);
+    expect(store.getTuningProposal(result.proposals[0].id)?.measurement_close_reason).toBe("baseline_unavailable");
   });
 
   test("recordStageModel joins attributions to stage_runs via stageRunId", () => {

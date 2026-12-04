@@ -101,9 +101,9 @@ export interface TuningProposal {
   applied_at?: string | null;
   /** Success rate of completed task_type runs at apply time (0..1). */
   baseline_success_rate?: number | null;
-  /** Count of completed task_type runs at apply time (informational / legacy slice). */
+  /** Count of completed task_type runs at apply time; compact snapshot boundary for the ordered run list. */
   pre_apply_run_count?: number | null;
-  /** JSON array of completed run ids at apply time; post-apply = runs not in this set. */
+  /** Optional legacy JSON run-id snapshot; new applied proposals use pre_apply_run_count to keep rows small. */
   pre_apply_run_ids?: string | null;
   /** Closed when measurement can never be completed (proposal row is retained). */
   measurement_closed_at?: string | null;
@@ -1265,6 +1265,60 @@ export class SelfTuningStore {
       );
     } catch (e) {
       console.error("[SelfTuningStore] insertTuningProposal failed:", e);
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Insert proposals that are applied immediately, sharing one apply-time snapshot per task type. */
+  insertAppliedTuningProposals(proposals: TuningProposal[]): void {
+    if (proposals.length === 0) return;
+    const snapshots = new Map<string, {
+      appliedAt: string;
+      baseline: number | null;
+      runCount: number;
+    }>();
+    for (const proposal of proposals) {
+      if (!snapshots.has(proposal.task_type)) {
+        const priorRuns = this.getCompletedAgentRunsForTaskType(proposal.task_type);
+        const dial = successRateOfRuns(priorRuns);
+        snapshots.set(proposal.task_type, {
+          appliedAt: new Date().toISOString(),
+          baseline: dial.known ? dial.rate : null,
+          runCount: priorRuns.length,
+        });
+      }
+    }
+
+    const db = this.getDb();
+    if (!db) return;
+    try {
+      const insert = db.prepare(
+        `INSERT INTO tuning_proposals
+         (id, agent_run_id, proposal_type, task_type, current_value, proposed_value, rationale, applied,
+          applied_at, baseline_success_rate, pre_apply_run_count, pre_apply_run_ids)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL)`,
+      );
+      const writeBatch = db.transaction(() => {
+        for (const proposal of proposals) {
+          const snapshot = snapshots.get(proposal.task_type)!;
+          insert.run(
+            proposal.id,
+            proposal.agent_run_id,
+            proposal.proposal_type,
+            proposal.task_type,
+            proposal.current_value ?? null,
+            proposal.proposed_value ?? null,
+            proposal.rationale ?? null,
+            snapshot.appliedAt,
+            snapshot.baseline,
+            snapshot.runCount,
+          );
+        }
+      });
+      writeBatch();
+    } catch (e) {
+      console.error("[SelfTuningStore] insertAppliedTuningProposals failed:", e);
     } finally {
       db.close();
     }
