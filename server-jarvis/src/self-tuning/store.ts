@@ -105,6 +105,10 @@ export interface TuningProposal {
   pre_apply_run_count?: number | null;
   /** JSON array of completed run ids at apply time; post-apply = runs not in this set. */
   pre_apply_run_ids?: string | null;
+  /** Closed when measurement can never be completed (proposal row is retained). */
+  measurement_closed_at?: string | null;
+  /** Stable reason for permanently closing an unmeasurable proposal. */
+  measurement_close_reason?: "baseline_unavailable" | "apply_snapshot_unavailable" | null;
 }
 
 export interface TuningOutcome {
@@ -477,6 +481,8 @@ const SELF_TUNING_SCHEMA = `
     baseline_success_rate REAL,
     pre_apply_run_count INTEGER,
     pre_apply_run_ids TEXT,
+    measurement_closed_at TEXT,
+    measurement_close_reason TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
   );
   CREATE INDEX IF NOT EXISTS idx_tuning_proposals_agent_run_id ON tuning_proposals(agent_run_id);
@@ -634,12 +640,12 @@ const SELF_TUNING_SCHEMA = `
  * writer — and is never overwritten.
  *
  * Bump this constant (and extend `ADDITIVE_COLUMN_MIGRATIONS`) whenever a
- * column is added to `SELF_TUNING_SCHEMA`; existing v1+ files are skipped, so
- * an unbumped add would never reach them.
+ * column is added to `SELF_TUNING_SCHEMA`; current-version files are skipped,
+ * so an unbumped add would never reach them.
  */
-export const SELF_TUNING_SCHEMA_VERSION = 1;
+export const SELF_TUNING_SCHEMA_VERSION = 2;
 
-/** One additive column the v0 → v1 telemetry migration must guarantee. */
+/** One additive column an older telemetry database must guarantee. */
 interface AdditiveColumnMigration {
   table: string;
   column: string;
@@ -648,9 +654,8 @@ interface AdditiveColumnMigration {
 }
 
 /**
- * The 25 additive columns, in the exact order the old unconditional ALTERs
- * used. Order is preserved because it is the order SQLite would report in
- * `PRAGMA table_info` for upgraded DBs; the set is what matters, not the order.
+ * Additive columns preserve the original migration order and append newer
+ * additions so SQLite column ordering remains stable for upgraded DBs.
  */
 const ADDITIVE_COLUMN_MIGRATIONS: readonly AdditiveColumnMigration[] = [
   // Run truthfulness: outcome, how it was verified, and the verification tier.
@@ -684,6 +689,8 @@ const ADDITIVE_COLUMN_MIGRATIONS: readonly AdditiveColumnMigration[] = [
   { table: "tuning_proposals", column: "baseline_success_rate", type: "REAL" },
   { table: "tuning_proposals", column: "pre_apply_run_count", type: "INTEGER" },
   { table: "tuning_proposals", column: "pre_apply_run_ids", type: "TEXT" },
+  { table: "tuning_proposals", column: "measurement_closed_at", type: "TEXT" },
+  { table: "tuning_proposals", column: "measurement_close_reason", type: "TEXT" },
   // M7: rich measured outcomes.
   { table: "tuning_outcomes", column: "measured", type: "REAL" },
   { table: "tuning_outcomes", column: "baseline", type: "REAL" },
@@ -927,7 +934,7 @@ export class SelfTuningStore {
           // no schema work at all; a legacy file is introspected and upgraded
           // in one transaction. Genuine failures propagate to the outer catch.
           const schema = ensureSelfTuningSchema(db);
-          // `applied=0` is the cold-start evidence DS-29 asked for: the 25
+          // `applied=0` is the cold-start evidence DS-29 asked for: the legacy
           // failing ALTERs no longer run on every boot.
           console.log(
             `[SelfTuningStore] schema ready: version=${schema.version} applied=${schema.applied}`,
@@ -1359,12 +1366,92 @@ export class SelfTuningStore {
         .query(
           `SELECT p.* FROM tuning_proposals p
            WHERE p.applied = 1
+             AND p.measurement_closed_at IS NULL
              AND NOT EXISTS (SELECT 1 FROM tuning_outcomes o WHERE o.proposal_id = p.id)
            ORDER BY COALESCE(p.applied_at, p.created_at) ASC`,
         )
         .all() as TuningProposal[];
     } catch (e) {
       console.error("[SelfTuningStore] getProposalsPendingMeasurement failed:", e);
+      return [];
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Permanently close proposals whose comparison can never be formed. */
+  closeUnmeasurableTuningProposals(
+    proposals: Array<{ id: string; reason: "baseline_unavailable" | "apply_snapshot_unavailable" }>,
+  ): void {
+    if (proposals.length === 0) return;
+    const db = this.getDb();
+    if (!db) return;
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      const update = db.prepare(
+        `UPDATE tuning_proposals
+         SET measurement_closed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), measurement_close_reason = ?
+         WHERE id = ? AND applied = 1 AND measurement_closed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM tuning_outcomes WHERE proposal_id = tuning_proposals.id)`,
+      );
+      for (const proposal of proposals) update.run(proposal.reason, proposal.id);
+      db.exec("COMMIT");
+    } catch (e) {
+      try { db.exec("ROLLBACK"); } catch { /* already rolled back */ }
+      console.error("[SelfTuningStore] closeUnmeasurableTuningProposals failed:", e);
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Insert a batch of measured outcomes in one transaction. */
+  recordTuningOutcomes(outcomes: Array<{ proposalId: string; measurement: TuningOutcomeMeasurement }>): TuningOutcome[] {
+    if (outcomes.length === 0) return [];
+    const db = this.getDb();
+    if (!db) return [];
+    const written: TuningOutcome[] = [];
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      const existing = db.prepare("SELECT * FROM tuning_outcomes WHERE proposal_id = ? ORDER BY measured_at DESC LIMIT 1");
+      const insert = db.prepare(
+        `INSERT INTO tuning_outcomes (id, proposal_id, success_rate_delta, measured, baseline, improved, sample_n, notes)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE NOT EXISTS (SELECT 1 FROM tuning_outcomes WHERE proposal_id = ?)`,
+      );
+      for (const { proposalId, measurement } of outcomes) {
+        const prior = existing.get(proposalId) as TuningOutcome | null;
+        if (prior) {
+          written.push(prior);
+          continue;
+        }
+        const outcome: TuningOutcome = {
+          id: `tout_${crypto.randomUUID()}`,
+          proposal_id: proposalId,
+          success_rate_delta: measurement.measured - measurement.baseline,
+          measured: measurement.measured,
+          baseline: measurement.baseline,
+          improved: measurement.improved ? 1 : 0,
+          sample_n: measurement.sample_n,
+          notes: measurement.notes ?? null,
+        };
+        insert.run(
+          outcome.id,
+          proposalId,
+          measurement.measured - measurement.baseline,
+          measurement.measured,
+          measurement.baseline,
+          measurement.improved ? 1 : 0,
+          measurement.sample_n,
+          measurement.notes ?? null,
+          proposalId,
+        );
+        written.push((existing.get(proposalId) as TuningOutcome | null) ?? outcome);
+      }
+      db.exec("COMMIT");
+      return written;
+    } catch (e) {
+      try { db.exec("ROLLBACK"); } catch { /* already rolled back */ }
+      console.error("[SelfTuningStore] recordTuningOutcomes failed:", e);
       return [];
     } finally {
       db.close();

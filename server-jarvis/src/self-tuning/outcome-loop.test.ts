@@ -6,6 +6,10 @@
  * 3993 tuning_proposals / 0 tuning_outcomes into a closed loop.
  */
 import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { SessionOutcomeCollector } from "./collector";
 import {
   DEFAULT_MIN_POST_APPLY_SAMPLES,
@@ -254,8 +258,11 @@ describe("missing baseline blocks a fabricated improved verdict", () => {
 
     expect(evaluatePendingTuningOutcomes(store, { minSamples: 3 })).toHaveLength(0);
     expect(store.getTuningOutcomes("prop_nb")).toHaveLength(0);
-    // Still pending, and the reason is recoverable from the read path.
-    expect(store.getProposalsPendingMeasurement().map((p) => p.id)).toEqual(["prop_nb"]);
+    // It cannot ever gain a baseline, so retain and mark it instead of rescanning.
+    const closed = store.getTuningProposal("prop_nb");
+    expect(closed?.measurement_close_reason).toBe("baseline_unavailable");
+    expect(closed?.measurement_closed_at).toBeTruthy();
+    expect(store.getProposalsPendingMeasurement()).toEqual([]);
   });
 
   test("an unrated post-apply window records no outcome", () => {
@@ -270,20 +277,92 @@ describe("missing baseline blocks a fabricated improved verdict", () => {
   });
 
   test("an applied legacy row with no snapshot columns yields no post-apply window", () => {
-    // A pre-M7 row: applied=1 with no applied_at / baseline_success_rate /
-    // pre_apply_* snapshot. getProposalsPendingMeasurement still selects it, so
-    // the evaluator must refuse rather than compare against an implied zero.
-    const store = new SelfTuningStore(":memory:");
-    insertProposal(store, { id: "prop_legacy", agentRunId: "nonexistent", taskType: "legacy" });
-    for (let i = 0; i < 3; i++) {
-      seedCompletedRun(store, { id: `lg_post_${i}`, taskType: "legacy", outcome: "success" });
-    }
+    const dir = mkdtempSync(join(tmpdir(), "jarvis-legacy-proposal-"));
+    const path = join(dir, "self-tuning.db");
+    try {
+      const store = new SelfTuningStore(path);
+      seedCompletedRun(store, { id: "legacy_parent", taskType: "legacy", outcome: "success" });
+      insertProposal(store, { id: "prop_legacy", agentRunId: "legacy_parent", taskType: "legacy" });
+      const db = new Database(path);
+      try {
+        // Pre-M7 applied row: no apply timestamp or snapshot, but a baseline
+        // value that older code could not have reliably reconstructed.
+        db.prepare(
+          `UPDATE tuning_proposals SET applied = 1, baseline_success_rate = 0.5
+           WHERE id = 'prop_legacy'`,
+        ).run();
+      } finally {
+        db.close();
+      }
+      for (let i = 0; i < 3; i++) {
+        seedCompletedRun(store, { id: `lg_post_${i}`, taskType: "legacy", outcome: "success" });
+      }
 
-    // Nothing snapshots this row, so the post-apply window is empty and the
-    // decision refuses to conclude. (Verified in tuning-measurement.test.ts.)
-    expect(evaluatePendingTuningOutcomes(store, { minSamples: 3 })).toHaveLength(0);
-    expect(store.getTuningOutcomes("prop_legacy")).toHaveLength(0);
-    expect(store.getPendingProposals().map((p) => p.id)).toEqual(["prop_legacy"]);
+      expect(evaluatePendingTuningOutcomes(store, { minSamples: 3 })).toHaveLength(0);
+      expect(store.getTuningOutcomes("prop_legacy")).toHaveLength(0);
+      expect(store.getTuningProposal("prop_legacy")?.measurement_close_reason)
+        .toBe("apply_snapshot_unavailable");
+      expect(store.getProposalsPendingMeasurement()).toEqual([]);
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); }
+      catch { /* temp directory is reaped by the OS */ }
+    }
+  });
+
+  test("5,001 proposals share one completed-run read and finalize under one second", () => {
+    const dir = mkdtempSync(join(tmpdir(), "jarvis-outcome-scale-"));
+    const path = join(dir, "self-tuning.db");
+    try {
+      const store = new SelfTuningStore(path);
+      // Initialize/migrate the temporary file before bulk seeding it.
+      expect(store.getProposalsPendingMeasurement()).toEqual([]);
+      const db = new Database(path);
+      try {
+        db.exec("BEGIN");
+        db.prepare(
+          `INSERT INTO agent_runs (id, session_id, user_request, task_type, pipeline, completed, outcome)
+           VALUES (?, 'scale', 'fixture', 'scale-task', '[]', 1, ?)`
+        ).run("scale-parent", "success");
+        for (let i = 0; i < 1000; i++) {
+          db.prepare(
+            `INSERT INTO agent_runs (id, session_id, user_request, task_type, pipeline, completed, outcome)
+             VALUES (?, 'scale', 'completed fixture', 'scale-task', '[]', 1, ?)`
+          ).run(`scale-run-${i}`, i % 2 === 0 ? "success" : "failed");
+        }
+        const addProposal = db.prepare(
+          `INSERT INTO tuning_proposals
+           (id, agent_run_id, proposal_type, task_type, current_value, proposed_value, rationale,
+            applied, applied_at, baseline_success_rate, pre_apply_run_count, pre_apply_run_ids)
+           VALUES (?, 'scale-parent', 'temperature', 'scale-task', '0.5', '0.4', 'fixture',
+                   1, '2026-01-01T00:00:00.000Z', 0.5, 0, '[]')`,
+        );
+        for (let i = 0; i < 5001; i++) addProposal.run(`scale-proposal-${i}`);
+        db.exec("COMMIT");
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* transaction already rolled back */ }
+        throw error;
+      } finally {
+        db.close();
+      }
+
+      let completedRunReads = 0;
+      const readCompletedRuns = store.getCompletedAgentRunsForTaskType.bind(store);
+      store.getCompletedAgentRunsForTaskType = (taskType: string) => {
+        completedRunReads += 1;
+        return readCompletedRuns(taskType);
+      };
+      const started = performance.now();
+      const outcomes = evaluatePendingTuningOutcomes(store);
+      const elapsedMs = performance.now() - started;
+
+      expect(outcomes).toHaveLength(5001);
+      expect(completedRunReads).toBe(1);
+      expect(elapsedMs).toBeLessThan(1000);
+      expect(store.getTuningOutcomes("scale-proposal-0")).toHaveLength(1);
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); }
+      catch { /* temp directory is reaped by the OS */ }
+    }
   });
 });
 

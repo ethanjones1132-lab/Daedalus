@@ -47,11 +47,13 @@ const REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
     "baseline_success_rate",
     "pre_apply_run_count",
     "pre_apply_run_ids",
+    "measurement_closed_at",
+    "measurement_close_reason",
   ],
   tuning_outcomes: ["measured", "baseline", "improved", "sample_n", "notes"],
 };
 
-/** The 25 additive columns the old unconditional ALTER block guaranteed. */
+/** All additive telemetry columns guaranteed by the versioned migration. */
 const REQUIRED_COLUMN_COUNT = Object.values(REQUIRED_COLUMNS).reduce(
   (total, columns) => total + columns.length,
   0,
@@ -336,8 +338,8 @@ describe("versioned telemetry schema migration", () => {
       const upgrade = captureOutput(() => insertRun(store, "run-after-upgrade"));
       expect(upgrade.result).toBe(true);
       expect(upgrade.errors).toEqual([]);
-      // Every one of the 25 required columns was genuinely absent.
-      expect(REQUIRED_COLUMN_COUNT).toBe(25);
+      // Every required additive column was genuinely absent.
+      expect(REQUIRED_COLUMN_COUNT).toBe(27);
       expect(reportedApplied(upgrade.logs)).toBe(REQUIRED_COLUMN_COUNT);
       expect(upgrade.alters).toHaveLength(REQUIRED_COLUMN_COUNT);
       expect(schemaVersion(path)).toBe(SELF_TUNING_SCHEMA_VERSION);
@@ -396,6 +398,32 @@ describe("versioned telemetry schema migration", () => {
           .get() as { stage_run_id: string | null } | null,
       );
       expect(attribution?.stage_run_id).toBe("stage-upgraded");
+    });
+  });
+
+  test("a v1 database gains the outcome closure columns without losing proposals", () => {
+    withTempDb((path) => {
+      const initial = new SelfTuningStore(path);
+      insertRun(initial, "run-v1-migration");
+      const db = new Database(path);
+      try {
+        db.exec("ALTER TABLE tuning_proposals DROP COLUMN measurement_close_reason");
+        db.exec("ALTER TABLE tuning_proposals DROP COLUMN measurement_closed_at");
+        db.exec("PRAGMA user_version = 1");
+        db.prepare(
+          `INSERT INTO tuning_proposals (id, agent_run_id, proposal_type, task_type, applied)
+           VALUES ('legacy_prop', 'run-v1-migration', 'temperature', 'coding', 1)`,
+        ).run();
+      } finally {
+        db.close();
+      }
+
+      const migrated = new SelfTuningStore(freshProcessPath(path));
+      expect(migrated.getTuningProposal("legacy_prop")?.id).toBe("legacy_prop");
+      expect(schemaVersion(path)).toBe(SELF_TUNING_SCHEMA_VERSION);
+      expect(columnNames(path, "tuning_proposals")).toEqual(
+        expect.arrayContaining(["measurement_closed_at", "measurement_close_reason"]),
+      );
     });
   });
 
