@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { countTokens } from "../tokens";
 import {
+  buildEvidenceCheckpoint,
   buildBoundedHistoryBlock,
   compactCompletedExecutorCycles,
   enforceTranscriptBudget,
@@ -174,9 +175,10 @@ describe("compactCompletedExecutorCycles", () => {
     expect(result.compactedCycles).toBeGreaterThanOrEqual(1);
     expect(messages[0].content).toBe("You are the executor.");
     expect(messages[1].content).toBe("Implement the filter change in src/a.cpp");
-    expect(messages.some((message) => message.content ===
-      "[Evidence checkpoint]\nreads: src/a.cpp, src/b.cpp\nwrites: src/a.cpp\nfailed: none"
-    )).toBe(true);
+    const checkpoint = messages.find((message) => message.content.startsWith("[Evidence checkpoint]"));
+    expect(checkpoint?.content).toContain("reads: src/a.cpp, src/b.cpp");
+    expect(checkpoint?.content).toContain("writes: src/a.cpp");
+    expect(checkpoint?.content).toContain("failed: none");
 
     // Superseded early assistant prose is gone
     expect(messages.some((m) => m.role === "assistant" && m.content === "Reading a.cpp first.")).toBe(false);
@@ -198,6 +200,29 @@ describe("compactCompletedExecutorCycles", () => {
 
     expect(result.inputTokens).toBeLessThanOrEqual(2_000);
     expect(result.inputTokens).toBe(countTokens(JSON.stringify(messages)));
+  });
+
+  test("checkpoint carries the latest write body and latest command result across compacted turns", () => {
+    const checkpoint = buildEvidenceCheckpoint([
+      {
+        name: "write_file",
+        arguments: { path: "stats.py", content: "def fixed(): return 7" },
+        output: "Wrote stats.py",
+        is_error: false,
+        duration_ms: 1,
+      },
+      {
+        name: "bash",
+        arguments: { command: "python test_stats.py" },
+        output: "Ran 4 tests: OK",
+        is_error: false,
+        duration_ms: 1,
+      },
+    ]);
+
+    expect(checkpoint).toContain("wrote: def fixed(): return 7");
+    expect(checkpoint).toContain("command: python test_stats.py");
+    expect(checkpoint).toContain("result: Ran 4 tests: OK");
   });
 
   test("does not split a retained assistant tool_calls from its tool results", () => {

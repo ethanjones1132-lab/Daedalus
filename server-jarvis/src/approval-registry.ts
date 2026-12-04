@@ -9,6 +9,92 @@
 // and replayed across Bun restarts.
 
 import { ApprovalStore, type ApprovalRecord } from "./approval-store";
+import type { ToolCall, ToolResult } from "./tool-types";
+
+export interface TurnApprovalRequest {
+  call_id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  policy_source: string;
+}
+
+/**
+ * Remember only affirmative approvals for byte-identical tool/argument pairs
+ * during one chat turn. Any tool that is not known to be read-only can change
+ * what a command would do, so running one forgets every other approval.
+ */
+const NON_MUTATING_TOOLS = new Set([
+  "read_file", "list_directory", "glob", "grep", "workspace_read",
+  "git_metadata", "git_log", "git_diff", "web_fetch",
+]);
+
+export function createTurnApprovalMemo(
+  request: (details: TurnApprovalRequest) => Promise<boolean>,
+): {
+  request: (details: TurnApprovalRequest) => Promise<boolean>;
+  forgetAfter: (call: { name: string; arguments?: Record<string, unknown> }) => void;
+} {
+  const approved = new Set<string>();
+  const pending = new Map<string, Promise<boolean>>();
+  const keyFor = (details: { name: string; arguments?: Record<string, unknown> }) => {
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(details.arguments);
+    } catch {
+      return undefined;
+    }
+    if (serialized === undefined) return undefined;
+    return `${details.name.length}:${details.name}${serialized}`;
+  };
+  return {
+    async request(details) {
+      const key = keyFor(details);
+      if (key !== undefined && approved.has(key)) return true;
+      if (key !== undefined) {
+        const inFlight = pending.get(key);
+        if (inFlight) return inFlight;
+      }
+      const decision = request(details).then((result) => {
+        if (key !== undefined) {
+          pending.delete(key);
+          if (result) approved.add(key);
+        }
+        return result;
+      }, (error) => {
+        if (key !== undefined) pending.delete(key);
+        throw error;
+      });
+      if (key !== undefined) pending.set(key, decision);
+      return decision;
+    },
+    forgetAfter(call) {
+      if (NON_MUTATING_TOOLS.has(call.name)) return;
+      // Re-running the approved command keeps its own approval; a write, a
+      // different command or an unknown tool (failed or not) drops the rest.
+      const own = call.name === "bash" ? keyFor(call) : undefined;
+      for (const key of approved) {
+        if (key !== own) approved.delete(key);
+      }
+    },
+  };
+}
+
+export function installTurnApprovalMemo(
+  context: {
+    requestApproval?: (details: TurnApprovalRequest) => Promise<boolean>;
+    onToolResult?: (call: ToolCall, result: ToolResult) => void;
+  },
+  request: (details: TurnApprovalRequest) => Promise<boolean>,
+): ReturnType<typeof createTurnApprovalMemo> {
+  const memo = createTurnApprovalMemo(request);
+  context.requestApproval = memo.request;
+  const observedToolResult = context.onToolResult;
+  context.onToolResult = (call, result) => {
+    memo.forgetAfter(call);
+    observedToolResult?.(call, result);
+  };
+  return memo;
+}
 import { registerAbortHandler } from "./stream-control";
 
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes

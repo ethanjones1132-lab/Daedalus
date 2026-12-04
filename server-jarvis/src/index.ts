@@ -138,7 +138,7 @@ import {
   type Backend,
   type FirstTokenProgress,
 } from "./inference-metrics";
-import { createApprovalRegistry } from "./approval-registry";
+import { createApprovalRegistry, installTurnApprovalMemo } from "./approval-registry";
 import { createDiscordSendHandler, SqliteDeliveryReceiptStore } from "./channels/discord";
 import { summarizeTurnMetrics } from "./orchestration/turn-metrics";
 import {
@@ -2431,31 +2431,33 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       }
       // Sessions handles these SSE frames directly (the Native fallback relays
       // them). Register first so a fast decision cannot outrun the registry.
-      if (ctx.interactive && options.canRequestApproval) ctx.requestApproval = async (req) => {
-        const decision = approvalRegistry.request({
-          call_id: req.call_id,
-          tool_name: req.name,
-          arguments: req.arguments,
-          policy_source: req.policy_source,
-          session_id: sessionId,
-          surface: "chat",
-          signal: streamAbort.signal,
+      if (ctx.interactive && options.canRequestApproval) {
+        installTurnApprovalMemo(ctx, async (req) => {
+          const decision = approvalRegistry.request({
+            call_id: req.call_id,
+            tool_name: req.name,
+            arguments: req.arguments,
+            policy_source: req.policy_source,
+            session_id: sessionId,
+            surface: "chat",
+            signal: streamAbort.signal,
+          });
+          const sent = writer.write(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                type: "tool_approval_request",
+                call_id: req.call_id,
+                name: req.name,
+                arguments: req.arguments,
+                policy_source: req.policy_source,
+                session_id: sessionId,
+              })}\n\n`,
+            ),
+          );
+          const [approved] = await Promise.all([decision, sent]);
+          return approved;
         });
-        const sent = writer.write(
-          encoder.encode(
-            `data: ${JSON.stringify({
-              type: "tool_approval_request",
-              call_id: req.call_id,
-              name: req.name,
-              arguments: req.arguments,
-              policy_source: req.policy_source,
-              session_id: sessionId,
-            })}\n\n`,
-          ),
-        );
-        const [approved] = await Promise.all([decision, sent]);
-        return approved;
-      };
+      }
 
       // ── Orchestrator path (PAMO-SET Phase 2) ─────────────────────
       if (cfg.orchestrator?.enabled) {

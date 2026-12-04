@@ -415,6 +415,44 @@ export interface PipelineExecuteOptions {
 // allowlist). Naming both explicitly is the point of the taxonomy.
 const READ_CACHE_TOOLS = defaultCapabilityIndex().cacheable;
 const READ_ONLY_TOOLS = defaultCapabilityIndex().parallelSafe;
+const VERIFIED_STAGE_INSPECTION_TOOLS = new Set([
+  "read_file", "list_directory", "glob", "grep", "workspace_read",
+  "git_metadata", "git_log", "git_diff",
+]);
+
+function isTestCommandRecord(call: ToolCallRecord): boolean {
+  if (call.name !== "bash") return false;
+  const command = (call.arguments as Record<string, unknown> | undefined)?.command;
+  if (typeof command !== "string") return false;
+  return /(?:^|[;&|\s])(?:bun(?:x)?\s+test|pytest(?:\s|$)|npm\s+test|pnpm\s+test|yarn\s+test|cargo\s+test|go\s+test|python(?:3)?\s+(?:-[^\s]+\s+)*[^;&|\s]*test[^;&|\s]*)\b/i.test(command);
+}
+
+export function verifiedInspectionOnlySincePassingTest(
+  calls: readonly ToolCallRecord[],
+  stageStart: number,
+  currentTurnStart: number,
+): boolean {
+  let testIndex = -1;
+  for (let index = stageStart; index < calls.length; index++) {
+    if (isTestCommandRecord(calls[index])) testIndex = index;
+  }
+  if (testIndex < 0 || calls[testIndex].is_error) return false;
+  const writeIndex = calls.findLastIndex((call, index) =>
+    index >= stageStart && index < testIndex && !call.is_error && WRITE_EFFECT_TOOLS.has(call.name),
+  );
+  if (writeIndex < 0) return false;
+
+  const earlierAfterTest = calls.slice(testIndex + 1, currentTurnStart);
+  const currentTurn = calls.slice(currentTurnStart);
+  const afterTest = [...earlierAfterTest, ...currentTurn];
+  if (currentTurn.length === 0 || afterTest.some((call) =>
+    call.is_error || !VERIFIED_STAGE_INSPECTION_TOOLS.has(call.name),
+  )) return false;
+
+  const identity = (call: ToolCallRecord) => `${call.name}\n${JSON.stringify(call.arguments)}`;
+  const seen = new Set(earlierAfterTest.map(identity));
+  return currentTurn.every((call) => seen.has(identity(call)));
+}
 const PIPELINE_TOOL_RESULT_NOTE =
   "Result recorded in full for verification. Re-run the tool with a narrower target if you need the elided middle.";
 
@@ -4076,6 +4114,21 @@ export class PipelineExecutor {
                 }
               }
             }
+          }
+
+          if (
+            !executorDone &&
+            verifiedInspectionOnlySincePassingTest(toolCalls, priorToolCalls.length, turnStartIdx)
+          ) {
+            executorDone = true;
+            narratives.push(
+              "Executor stopped after a successful write and passing test when a later turn only repeated already gathered inspection results.",
+            );
+            onStateChange({
+              stage: "executor",
+              status: "running",
+              detail: "executor_verified_inspection_repeat_stop",
+            });
           }
 
           if (progressDecision === "stop_partial") {

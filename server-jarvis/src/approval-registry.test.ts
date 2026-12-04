@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeEach } from "bun:test";
-import { createApprovalRegistry } from "./approval-registry";
+import { createApprovalRegistry, installTurnApprovalMemo } from "./approval-registry";
 
 function details(callId: string, overrides: Record<string, unknown> = {}) {
   return {
@@ -12,6 +12,71 @@ function details(callId: string, overrides: Record<string, unknown> = {}) {
 }
 
 describe("approval-registry", () => {
+  test("reuses only an affirmative exact tool-and-arguments approval within the installed turn", async () => {
+    let prompts = 0;
+    const context: any = {};
+    installTurnApprovalMemo(context, async () => {
+      prompts++;
+      return true;
+    });
+    const request = { call_id: "1", name: "bash", arguments: { command: "python test_stats.py" }, policy_source: "tool_requires_approval" };
+
+    expect(await context.requestApproval(request)).toBe(true);
+    expect(await context.requestApproval({ ...request, call_id: "2" })).toBe(true);
+    expect(await context.requestApproval({ ...request, name: "run_background_command" })).toBe(true);
+    expect(await context.requestApproval({ ...request, arguments: { command: "python other.py" } })).toBe(true);
+    expect(prompts).toBe(3);
+
+    context.onToolResult({ name: "write_file" }, { is_error: false });
+    expect(await context.requestApproval({ ...request, call_id: "3" })).toBe(true);
+    expect(prompts).toBe(4);
+  });
+
+  test("reads and the same command keep an approval; any other mutating call drops it", async () => {
+    let prompts = 0;
+    const context: any = {};
+    installTurnApprovalMemo(context, async () => {
+      prompts++;
+      return true;
+    });
+    const request = { call_id: "1", name: "bash", arguments: { command: "python test_stats.py" }, policy_source: "tool_requires_approval" };
+    const ran = (name: string, args: Record<string, unknown> = {}, is_error = false) =>
+      context.onToolResult({ name, arguments: args }, { is_error });
+
+    await context.requestApproval(request);
+    ran("bash", request.arguments);
+    ran("read_file", { path: "stats.py" });
+    ran("git_log");
+    await context.requestApproval(request);
+    expect(prompts).toBe(1);
+
+    ran("bash", { command: "git checkout -- ." });
+    await context.requestApproval(request);
+    expect(prompts).toBe(2);
+
+    ran("edit_file", { path: "stats.py" }, true);
+    await context.requestApproval(request);
+    expect(prompts).toBe(3);
+
+    ran("some_mcp_tool");
+    await context.requestApproval(request);
+    expect(prompts).toBe(4);
+  });
+
+  test("does not memoize denied approvals", async () => {
+    let prompts = 0;
+    const context: any = {};
+    installTurnApprovalMemo(context, async () => {
+      prompts++;
+      return false;
+    });
+    const request = { call_id: "1", name: "bash", arguments: { command: "python test_stats.py" }, policy_source: "tool_requires_approval" };
+
+    expect(await context.requestApproval(request)).toBe(false);
+    expect(await context.requestApproval({ ...request, call_id: "2" })).toBe(false);
+    expect(prompts).toBe(2);
+  });
+
   test("resolves to true when approved", async () => {
     const reg = createApprovalRegistry({ dbPath: ":memory:" });
     const p = reg.request(details("call-1"));

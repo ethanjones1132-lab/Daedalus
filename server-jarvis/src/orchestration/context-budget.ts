@@ -167,6 +167,8 @@ function toolTargetPath(call: ToolCallRecord): string {
 export function buildEvidenceCheckpoint(toolCalls: readonly ToolCallRecord[]): string {
   const reads: string[] = [];
   const writes: string[] = [];
+  const writeDetails = new Map<string, string>();
+  let latestCommand: string | undefined;
   const failed: string[] = [];
   const seenRead = new Set<string>();
   const seenWrite = new Set<string>();
@@ -174,6 +176,12 @@ export function buildEvidenceCheckpoint(toolCalls: readonly ToolCallRecord[]): s
 
   for (const call of toolCalls) {
     const path = toolTargetPath(call);
+    if (call.name === "bash" && typeof (call.arguments as Record<string, unknown> | undefined)?.command === "string") {
+      latestCommand = [
+        `command: ${(call.arguments as Record<string, unknown>).command}`,
+        `result${call.is_error ? " (failed)" : ""}: ${call.output.slice(0, 600)}`,
+      ].join("\n");
+    }
     if (call.is_error) {
       const label = path || call.name;
       if (!seenFailed.has(label)) {
@@ -190,6 +198,15 @@ export function buildEvidenceCheckpoint(toolCalls: readonly ToolCallRecord[]): s
       seenWrite.add(path);
       writes.push(path);
     }
+    if (CHECKPOINT_WRITE_TOOLS.has(call.name) && path) {
+      const args = call.arguments as Record<string, unknown> | undefined;
+      const content = [args?.content, args?.new_string, args?.patch]
+        .find((value): value is string => typeof value === "string");
+      const detail = content
+        ? `\n  wrote: ${content.slice(0, 420)}`
+        : "";
+      writeDetails.set(path, `- ${call.name} ${path}${detail}`);
+    }
   }
 
   let text = [
@@ -197,6 +214,9 @@ export function buildEvidenceCheckpoint(toolCalls: readonly ToolCallRecord[]): s
     `reads: ${reads.length > 0 ? reads.join(", ") : "none"}`,
     `writes: ${writes.length > 0 ? writes.join(", ") : "none"}`,
     `failed: ${failed.length > 0 ? failed.join(", ") : "none"}`,
+    // Ahead of the write bodies: the length cap cuts from the end.
+    ...(latestCommand ? [`latest command:\n${latestCommand}`] : []),
+    ...(writeDetails.size > 0 ? [`write details:\n${[...writeDetails.values()].join("\n")}`] : []),
   ].join("\n");
 
   if (text.length > EVIDENCE_CHECKPOINT_MAX_CHARS) {
