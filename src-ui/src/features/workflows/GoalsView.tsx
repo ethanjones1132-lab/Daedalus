@@ -39,6 +39,7 @@ import {
 import type { GoalNotificationSelector, WorkflowDestination, WorkflowNavigationSelector } from '../../domain/types';
 import { decodeCronRunOutcome } from '../cron/cron-model';
 import WorkflowReadinessPanel, { type WorkflowReadinessItem } from './WorkflowReadinessPanel';
+import { ConfirmModal } from '../../design';
 
 interface Goal {
   id: string;
@@ -1164,6 +1165,7 @@ export default function GoalsView({
   const [error, setError] = useState<string | null>(null);
   const [transitionError, setTransitionError] = useState<string | null>(null);
   const [transitioning, setTransitioning] = useState(false);
+  const [pendingCancelGoalId, setPendingCancelGoalId] = useState<string | null>(null);
 
   const [commitments, setCommitments] = useState<CommitmentRecord[]>([]);
   const [commitmentsUnavailable, setCommitmentsUnavailable] = useState(false);
@@ -2556,14 +2558,26 @@ export default function GoalsView({
       if (selectedIdRef.current !== goalId) return;
       setDetail(next);
       await fetchGoals();
-    } catch (err) {
+    } catch {
       if (selectedIdRef.current !== goalId) return;
-      setTransitionError(typeof err === 'string' ? err : `Could not move goal to ${to}.`);
+      setTransitionError('Could not move goal to ' + to + '.');
     } finally {
       transitionPending.current = false;
       setTransitioning(false);
     }
   }, [detail, fetchGoals]);
+
+  const requestGoalCancellation = useCallback(() => {
+    if (!detail || TERMINAL_STATUSES.includes(detail.goal.status) || transitionPending.current) return;
+    setPendingCancelGoalId(detail.goal.id);
+  }, [detail]);
+
+  const confirmGoalCancellation = useCallback(() => {
+    const goalId = pendingCancelGoalId;
+    setPendingCancelGoalId(null);
+    if (!goalId || detail?.goal.id !== goalId) return;
+    void transition('cancelled');
+  }, [detail, pendingCancelGoalId, transition]);
 
   const inputCls =
     'px-3 py-2 text-sm rounded-lg bg-white/5 border border-white/10 text-ink placeholder:text-ink/30 focus:outline-none focus:border-accent/50';
@@ -2881,6 +2895,15 @@ export default function GoalsView({
 
   return (
     <div className="flex flex-col gap-4 h-full overflow-hidden">
+      <ConfirmModal
+        open={pendingCancelGoalId !== null && pendingCancelGoalId === detail?.goal.id}
+        message={`Cancel goal "${detail?.goal.objective ?? ''}"?`}
+        detail="This records the goal as cancelled and stops its in-flight scheduled execution."
+        confirmLabel={transitioning ? 'Cancelling…' : 'Cancel goal'}
+        danger
+        onConfirm={confirmGoalCancellation}
+        onCancel={() => setPendingCancelGoalId(null)}
+      />
       <SectionHeader
         title="Goals"
         subtitle="User-owned objectives and the acceptance criteria they must meet"
@@ -3084,7 +3107,7 @@ export default function GoalsView({
                     </div>
                   ) : (
                     <div className="mt-2 flex flex-wrap gap-1.5">
-                      {allowedTransitions(detail.goal.status).map((to) => (
+                      {allowedTransitions(detail.goal.status).filter((to) => to !== 'cancelled').map((to) => (
                         <button
                           key={to}
                           type="button"
@@ -3095,6 +3118,16 @@ export default function GoalsView({
                           {to}
                         </button>
                       ))}
+                      {!TERMINAL_STATUSES.includes(detail.goal.status) && (
+                        <button
+                          type="button"
+                          disabled={transitioning}
+                          onClick={requestGoalCancellation}
+                          className="px-2 py-0.5 rounded-md border border-red-300/30 text-xs text-red-200 hover:bg-red-300/10 disabled:opacity-40 transition-colors"
+                        >
+                          Cancel goal
+                        </button>
+                      )}
                     </div>
                   )}
                   <div className="mt-1 text-[11px] text-ink/40">

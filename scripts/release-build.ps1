@@ -87,6 +87,7 @@ if ($SkipTauriBuild) {
 }
 
 . (Join-Path $PSScriptRoot 'lib\release-common.ps1')
+. (Join-Path $PSScriptRoot 'lib\release-probe-state.ps1')
 
 function Get-JarvisInstallLocationRegistryPath {
     # Tauri's NSIS template writes Software\<manufacturer>\<productName>. The
@@ -334,6 +335,9 @@ $mainBinaryName = Get-JarvisMainBinaryName -RepoRoot $RepoRoot
 $probeOwned = $false
 $installLocationKey = Get-JarvisInstallLocationRegistryPath -ConfigPath (Join-Path $RepoRoot 'src-tauri\tauri.conf.json')
 $probeInstallLocationSnapshot = @(Get-JarvisReleaseProbeInstallLocationSnapshot -RegistryPath $installLocationKey)
+$probeHostStateSnapshot = Get-JarvisReleaseProbeHostStateSnapshot `
+    -RegistryRoots @(Get-JarvisReleaseProbeRegistryRoots) `
+    -ShortcutRoots @(Get-JarvisReleaseProbeShortcutRoots)
 try {
     try {
         $probeRoot = Install-JarvisRelease -InstallerPath $stagedInstaller -InstallRoot $probeRoot -TimeoutSeconds $TimeoutSeconds
@@ -351,7 +355,11 @@ try {
         }
     }
 } finally {
-    Restore-JarvisReleaseProbeInstallLocation -Snapshot $probeInstallLocationSnapshot
+    try {
+        Restore-JarvisReleaseProbeHostState -Snapshot $probeHostStateSnapshot
+    } finally {
+        Restore-JarvisReleaseProbeInstallLocation -Snapshot $probeInstallLocationSnapshot
+    }
 }
 
 # ── Sign ─────────────────────────────────────────────────────────────────────
