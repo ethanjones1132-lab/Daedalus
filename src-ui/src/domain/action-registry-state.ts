@@ -83,6 +83,19 @@ export function alertIsActive(alert: ActionRegistryAlert): boolean {
   return alert.superseded !== true;
 }
 
+/** An old pending alert remains in the ledger as history, but should not page the operator. */
+export const HISTORICAL_ALERT_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function isHistoricalAlert(alert: ActionRegistryAlert, now = Date.now()): boolean {
+  const createdAt = Date.parse(alert.created_at);
+  return !Number.isNaN(createdAt) && now - createdAt > HISTORICAL_ALERT_AGE_MS;
+}
+
+/** Only actionable, recent alerts belong in launch notifications. */
+export function alertShouldNotify(alert: ActionRegistryAlert, now = Date.now()): boolean {
+  return alertIsActive(alert) && !isHistoricalAlert(alert, now);
+}
+
 export interface ApprovalUpdateOutcome {
   approved: boolean;
   /** The automatic ledger refresh after the approval failed; the approval did not. */

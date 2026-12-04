@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  alertShouldNotify,
   alertIsActive,
   initialRegistryState,
   parseActionRegistryAlerts,
@@ -122,6 +123,13 @@ describe('superseded-at-read verdict', () => {
     expect(alertIsActive({ ...alert, superseded: true })).toBe(false);
     expect(alertIsActive({ ...alert })).toBe(true);
     expect(alertIsActive({ ...alert, superseded: null })).toBe(true);
+  });
+
+  it('keeps historical and superseded alerts in history without notifying on launch', () => {
+    const now = Date.parse('2026-12-04T12:00:00Z');
+    expect(alertShouldNotify({ ...alert, created_at: '2026-06-22T12:00:00Z' }, now)).toBe(false);
+    expect(alertShouldNotify({ ...alert, created_at: '2026-12-04T11:00:00Z', superseded: true }, now)).toBe(false);
+    expect(alertShouldNotify({ ...alert, created_at: '2026-12-04T11:00:00Z' }, now)).toBe(true);
   });
 });
 

@@ -35,7 +35,11 @@ interface ToastItem {
   action?: ToastAction;
 }
 
-type Notify = (message: string, title?: string, options?: unknown, action?: ToastAction) => void;
+export interface ToastOptions {
+  onDismiss?: () => void;
+}
+
+type Notify = (message: string, title?: string, options?: ToastOptions, action?: ToastAction) => void;
 
 export interface ToastContextValue {
   info: Notify;
@@ -64,10 +68,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const dismissed = useRef(new Set<number>());
   const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  const dismissCallbacks = useRef(new Map<number, () => void>());
 
   const dismiss = useCallback((id: number) => {
     if (dismissed.current.has(id)) return;
     dismissed.current.add(id);
+    dismissCallbacks.current.get(id)?.();
+    dismissCallbacks.current.delete(id);
     const timer = timers.current.get(id);
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -85,9 +92,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const notify = useCallback(
-    (variant: ToastVariant, message: string, title?: string, action?: ToastAction) => {
+    (variant: ToastVariant, message: string, title?: string, action?: ToastAction, options?: ToastOptions) => {
       const id = Date.now() + Math.random();
       const toast: ToastItem = { id, message, title, variant, action };
+      if (options?.onDismiss) dismissCallbacks.current.set(id, options.onDismiss);
       setToasts((prev) => [...prev, toast]);
       if (!isPersistent(toast)) timers.current.set(id, setTimeout(() => dismiss(id), 4000));
     },
@@ -96,10 +104,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const api = useMemo<ToastContextValue>(
     () => ({
-      info: (m, t, _o, a) => notify('info', m, t, a),
-      success: (m, t, _o, a) => notify('success', m, t, a),
-      warn: (m, t, _o, a) => notify('warn', m, t, a),
-      error: (m, t, _o, a) => notify('error', m, t, a),
+      info: (m, t, options, a) => notify('info', m, t, a, options),
+      success: (m, t, options, a) => notify('success', m, t, a, options),
+      warn: (m, t, options, a) => notify('warn', m, t, a, options),
+      error: (m, t, options, a) => notify('error', m, t, a, options),
     }),
     [notify],
   );

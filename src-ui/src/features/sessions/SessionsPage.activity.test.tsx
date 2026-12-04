@@ -41,6 +41,42 @@ beforeEach(() => {
 });
 
 describe('Session activity ledger', () => {
+  it('shows queue and Conductor stream diagnostics without treating them as unknown frames', async () => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, {
+      headers: { 'Content-Type': 'text/event-stream' },
+    })));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    render(<ChatPanel {...props} />);
+    const composer = await screen.findByLabelText('Chat input');
+    fireEvent.change(composer, { target: { value: 'start an orchestrated turn' } });
+    fireEvent.keyDown(composer, { key: 'Enter' });
+    await screen.findByRole('status', { name: 'Session turn progress' });
+
+    await act(async () => {
+      controller.enqueue(new TextEncoder().encode([
+        { type: 'orchestrator_queue', queue_wait_ms: 27, work_class: 'interactive', session_id: 'session-1' },
+        { type: 'conductor_info', source: 'local', model: 'conductor-model', latency_ms: 321, session_id: 'session-1' },
+        { type: 'conductor_health', available: false, enabled: true, reason: 'model unavailable', model: 'conductor-model', session_id: 'session-1' },
+      ].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')));
+    });
+
+    const activity = screen.getByLabelText('Turn activity');
+    fireEvent.click(screen.getByRole('button', { name: /Activity/ }));
+    expect(within(activity).getByText('Orchestrator queue · waited 27 ms · work class interactive')).toBeInTheDocument();
+    expect(within(activity).getByText('Conductor · source local · model conductor-model · 321 ms')).toBeInTheDocument();
+    expect(within(activity).getByText('Conductor health · unavailable · enabled · model conductor-model · model unavailable')).toBeInTheDocument();
+    expect(warn.mock.calls.some(([message]) => String(message).includes('unknown SSE frame type'))).toBe(false);
+
+    await act(async () => {
+      controller.enqueue(new TextEncoder().encode('data: {"type":"cancelled","reason":"operator_stop"}\n\n'));
+      controller.close();
+    });
+    await waitFor(() => expect(screen.queryByRole('status', { name: 'Session turn progress' })).not.toBeInTheDocument());
+    warn.mockRestore();
+  });
+
   it('renders directives in stream arrival order with actionable labels', async () => {
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });

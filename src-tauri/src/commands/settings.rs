@@ -5,6 +5,7 @@ use crate::jarvis::readiness::{
 };
 use crate::jarvis::types::JarvisConfig;
 use std::collections::HashMap;
+use std::path::Path;
 use tauri::State;
 
 /// Get all settings as a key-value map from the SQLite settings table.
@@ -356,8 +357,112 @@ pub fn load_jarvis_config_conn(conn: &rusqlite::Connection) -> Result<JarvisConf
         config.jarvis_path = crate::default_jarvis_workspace_path();
     }
 
+    // Older native Windows installs could retain Linux paths from another OS.
+    // A WSL-backed Bun deliberately uses Linux paths, so leave those choices
+    // alone. In native mode, migrate only clearly Unix-rooted paths absent on
+    // this host; existing paths and ordinary user-selected Windows paths stay.
+    let old_jarvis_path = config.jarvis_path.clone();
+    let old_agents_root = config.agents_root.clone();
+    let native_windows_migration = cfg!(target_os = "windows")
+        && [&config.agents_root, &config.jarvis_path]
+            .into_iter()
+            .any(|path| is_missing_unix_root(path) && !Path::new(path).exists())
+        && !crate::bun_uses_wsl();
+    migrate_foreign_paths(
+        &mut config,
+        native_windows_migration,
+        |path| Path::new(path).exists(),
+    );
+    if config.jarvis_path != old_jarvis_path {
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('jarvis_path', ?, datetime('now'))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            [&config.jarvis_path],
+        )
+        .map_err(|e| format!("Failed to migrate jarvis_path setting: {e}"))?;
+    }
+    if config.agents_root != old_agents_root {
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('agents_root', ?, datetime('now'))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            [&config.agents_root],
+        )
+        .map_err(|e| format!("Failed to migrate agents_root setting: {e}"))?;
+    }
+
     normalize_jarvis_config(&mut config);
     Ok(config)
+}
+
+fn migrate_foreign_paths(
+    config: &mut JarvisConfig,
+    is_windows: bool,
+    mut exists: impl FnMut(&str) -> bool,
+) {
+    if !is_windows {
+        return;
+    }
+    let agents_default = Path::new(&crate::get_home_dir())
+        .join(".openclaw")
+        .join("agents")
+        .to_string_lossy()
+        .into_owned();
+    let workspace_default = crate::default_jarvis_workspace_path();
+
+    if is_missing_unix_root(&config.agents_root) && !exists(&config.agents_root) {
+        config.agents_root = agents_default;
+    }
+    if is_missing_unix_root(&config.jarvis_path) && !exists(&config.jarvis_path) {
+        config.jarvis_path = workspace_default;
+    }
+}
+
+fn is_missing_unix_root(value: &str) -> bool {
+    value.starts_with('/') && !value.starts_with("//")
+}
+
+#[cfg(test)]
+mod foreign_path_migration_tests {
+    use super::*;
+
+    #[test]
+    fn replaces_missing_unix_paths_on_windows_but_keeps_existing_and_native_choices() {
+        let mut config = JarvisConfig::default();
+        config.agents_root = "/home/legacy/.openclaw/agents".to_string();
+        config.jarvis_path = "/home/legacy/workspace/Jarvis".to_string();
+        let mut checked = Vec::new();
+
+        migrate_foreign_paths(&mut config, true, |path| {
+            checked.push(path.to_string());
+            path == "/home/legacy/.openclaw/agents"
+        });
+
+        assert_eq!(config.agents_root, "/home/legacy/.openclaw/agents");
+        assert_ne!(config.jarvis_path, "/home/legacy/workspace/Jarvis");
+        assert_eq!(checked.len(), 2);
+
+        let mut existing_workspace = JarvisConfig::default();
+        existing_workspace.jarvis_path = "/home/legacy/workspace/Jarvis".to_string();
+        migrate_foreign_paths(&mut existing_workspace, true, |_| true);
+        assert_eq!(existing_workspace.jarvis_path, "/home/legacy/workspace/Jarvis");
+
+        let mut native_choice = JarvisConfig::default();
+        native_choice.agents_root = r"D:\Agents".to_string();
+        native_choice.jarvis_path = r"D:\Projects\Jarvis".to_string();
+        migrate_foreign_paths(&mut native_choice, true, |_| false);
+        assert_eq!(native_choice.agents_root, r"D:\Agents");
+        assert_eq!(native_choice.jarvis_path, r"D:\Projects\Jarvis");
+    }
+
+    #[test]
+    fn leaves_unix_paths_untouched_off_windows() {
+        let mut config = JarvisConfig::default();
+        config.agents_root = "/home/legacy/.openclaw/agents".to_string();
+        config.jarvis_path = "/home/legacy/workspace/Jarvis".to_string();
+        migrate_foreign_paths(&mut config, false, |_| false);
+        assert_eq!(config.agents_root, "/home/legacy/.openclaw/agents");
+        assert_eq!(config.jarvis_path, "/home/legacy/workspace/Jarvis");
+    }
 }
 
 /// Persist the full JarvisConfig. **SQLite `settings` is the single source of
@@ -678,6 +783,43 @@ mod tests {
              second WSL-home lookup"
         );
         assert!(cfg.jarvis_path.ends_with("Jarvis"));
+    }
+
+    #[test]
+    fn windows_load_migrates_missing_unix_settings_in_sqlite() {
+        if !cfg!(target_os = "windows") || crate::bun_uses_wsl() {
+            return;
+        }
+        let db = mem_db();
+        put(&db, "agents_root", "/home/legacy/.openclaw/agents");
+        put(&db, "jarvis_path", "/home/legacy/workspace/Jarvis");
+
+        let cfg = load_jarvis_config(&db).expect("load and migrate config");
+        let expected_agents_root = Path::new(&crate::get_home_dir())
+            .join(".openclaw")
+            .join("agents")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(cfg.agents_root, expected_agents_root);
+        assert_eq!(cfg.jarvis_path, crate::default_jarvis_workspace_path());
+
+        let conn = db.conn.lock().unwrap();
+        let agents_root: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'agents_root'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("migrated agents root is canonical in SQLite");
+        let jarvis_path: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'jarvis_path'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("migrated workspace is canonical in SQLite");
+        assert_eq!(agents_root, cfg.agents_root);
+        assert_eq!(jarvis_path, cfg.jarvis_path);
     }
 
     #[test]

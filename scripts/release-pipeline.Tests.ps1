@@ -993,6 +993,51 @@ Describe 'the app binary is read from a real install' {
     }
 }
 
+Describe 'release build probe install location isolation' {
+    It 'restores the Tauri remembered install directory even when the probe fails' {
+        $releaseBuild = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'scripts\release-build.ps1')
+        $releaseBuild | Should Match 'Get-JarvisReleaseProbeInstallLocationSnapshot'
+        $releaseBuild | Should Match 'Restore-JarvisReleaseProbeInstallLocation'
+        $releaseBuild | Should Match "'CurrentUser', 'LocalMachine'"
+        $restoreIndex = $releaseBuild.LastIndexOf('Restore-JarvisReleaseProbeInstallLocation -Snapshot $probeInstallLocationSnapshot')
+        $probeStart = $releaseBuild.IndexOf('$probeInstallLocationSnapshot = @(Get-JarvisReleaseProbeInstallLocationSnapshot')
+        $probeStart | Should BeGreaterThan 0
+        $restoreIndex | Should BeGreaterThan $probeStart
+
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $repoRoot 'scripts\release-build.ps1'),
+            [ref]$tokens,
+            [ref]$parseErrors
+        )
+        $parseErrors | Should BeNullOrEmpty
+        $probeTryBlocks = @($ast.FindAll({
+            param($node)
+            ($node -is [System.Management.Automation.Language.TryStatementAst]) -and
+                $node.Body.Extent.Text.Contains('Install-JarvisRelease') -and
+                $null -ne $node.Finally -and
+                $node.Finally.Extent.Text.Contains('Restore-JarvisReleaseProbeInstallLocation')
+        }, $true))
+        $probeTryBlocks.Count | Should BeGreaterThan 0
+    }
+
+    It 'targets the registry key the Tauri installer really writes' {
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $repoRoot 'scripts\release-build.ps1'), [ref]$tokens, [ref]$parseErrors)
+        $definition = $ast.Find({
+            param($node)
+            ($node -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and
+                $node.Name -eq 'Get-JarvisInstallLocationRegistryPath'
+        }, $true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+        Get-JarvisInstallLocationRegistryPath -ConfigPath (Join-Path $repoRoot 'src-tauri\tauri.conf.json') |
+            Should Be 'Software\jarvis\Jarvis'
+    }
+}
+
 Describe 'the release pipeline is wired' {
     It 'builds the frontend through the shared build script' {
         # The old beforeBuildCommand rebuilt the server bundle WITHOUT the

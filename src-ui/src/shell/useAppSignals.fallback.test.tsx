@@ -8,9 +8,12 @@ const { invokeMock, listenMock } = vi.hoisted(() => ({ invokeMock: vi.fn(), list
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }));
 
+// One stamp for the file: a fresh one per read would look like a new alert each poll.
+const RECENT = new Date(Date.now() - 60_000).toISOString();
+
 const alert = (over: Record<string, unknown> = {}) => ({
   id: 'a1', kind: 'drift', severity: 'high', title: 'Registry drift', message: 'Two actions drifted.',
-  created_at: '2026-10-11T00:00:00Z', ...over,
+  created_at: RECENT, ...over,
 });
 
 function mount() {
@@ -126,14 +129,16 @@ describe('alert delivery with poll fallback', () => {
 
   it('re-announces an approval alert after it clears and later re-opens', async () => {
     vi.useFakeTimers();
+    const firstCreatedAt = new Date(Date.now() - 60_000).toISOString();
+    const reopenedCreatedAt = new Date(Date.now() - 30_000).toISOString();
     let phase: 'first' | 'cleared' | 'reopened' = 'first';
     invokeMock.mockImplementation((command: string) => {
       if (command === 'get_action_registry_alerts') {
-        if (phase === 'first') return Promise.resolve([alert({ created_at: '2026-10-11T00:00:00Z' })]);
+        if (phase === 'first') return Promise.resolve([alert({ created_at: firstCreatedAt })]);
         if (phase === 'cleared') {
-          return Promise.resolve([alert({ created_at: '2026-10-11T00:00:00Z', superseded: true })]);
+          return Promise.resolve([alert({ created_at: firstCreatedAt, superseded: true })]);
         }
-        return Promise.resolve([alert({ created_at: '2026-10-12T00:00:00Z' })]);
+        return Promise.resolve([alert({ created_at: reopenedCreatedAt })]);
       }
       if (command === 'list_pending_missed_jobs') return Promise.resolve([]);
       return Promise.reject(new Error('unexpected command'));

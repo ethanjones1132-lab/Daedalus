@@ -51,6 +51,8 @@ const HOOK_EVENTS = [
   'agent.activated',
 ];
 
+const HOOK_LIST_TIMEOUT_MS = 15_000;
+
 export default function HooksPage() {
   const [hooks, setHooks] = useState<Hook[]>([]);
   const [loading, setLoading] = useState(true);
@@ -79,8 +81,12 @@ export default function HooksPage() {
     reading.current = true;
     setLoading(true);
     setError(null);
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
-      const snapshot = await invoke<Hook[]>('get_hooks');
+      const timeout = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error('Hook list read timed out')), HOOK_LIST_TIMEOUT_MS);
+      });
+      const snapshot = await Promise.race([invoke<Hook[]>('get_hooks'), timeout]);
       if (request !== requestId.current) return null;
       const result = reconcileRemovals(snapshot, operationsRef.current, request);
       publishOperations(result.operations);
@@ -101,6 +107,7 @@ export default function HooksPage() {
       if (!opts?.removalRead || !removalFailure) setError('Could not read hooks. Retry the read.');
       return null;
     } finally {
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
       if (request === requestId.current) {
         reading.current = false;
         setLoading(false);

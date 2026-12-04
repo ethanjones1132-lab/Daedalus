@@ -88,6 +88,78 @@ if ($SkipTauriBuild) {
 
 . (Join-Path $PSScriptRoot 'lib\release-common.ps1')
 
+function Get-JarvisInstallLocationRegistryPath {
+    # Tauri's NSIS template writes Software\<manufacturer>\<productName>. The
+    # manufacturer is bundle.publisher, else the second part of the identifier.
+    param([Parameter(Mandatory = $true)][string]$ConfigPath)
+    $conf = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
+    $manufacturer = $conf.bundle.publisher
+    if ([string]::IsNullOrWhiteSpace($manufacturer)) { $manufacturer = $conf.identifier.Split('.')[1] }
+    "Software\$manufacturer\$($conf.productName)"
+}
+
+function Get-JarvisReleaseProbeInstallLocationSnapshot {
+    # Tauri's NSIS installer remembers $INSTDIR in this key's default value. A
+    # probe install uses SHCTX, so preserve it in both possible hives.
+    param([Parameter(Mandatory = $true)][string]$RegistryPath)
+    $registryPath = $RegistryPath
+    foreach ($hiveName in @('CurrentUser', 'LocalMachine')) {
+        $hive = [Enum]::Parse([Microsoft.Win32.RegistryHive], $hiveName)
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            $hive,
+            [Microsoft.Win32.RegistryView]::Default
+        )
+        try {
+            $key = $base.OpenSubKey($registryPath, $false)
+            try {
+                [pscustomobject]@{
+                    HiveName = $hiveName
+                    RegistryPath = $registryPath
+                    KeyExisted = ($null -ne $key)
+                    ValueExisted = ($null -ne $key -and $null -ne $key.GetValue('', $null))
+                    Value = if ($key) { $key.GetValue('', $null) } else { $null }
+                    ValueKind = if ($key -and $null -ne $key.GetValue('', $null)) { $key.GetValueKind('') } else { $null }
+                }
+            } finally {
+                if ($key) { $key.Dispose() }
+            }
+        } finally {
+            $base.Dispose()
+        }
+    }
+}
+
+function Restore-JarvisReleaseProbeInstallLocation {
+    param([Parameter(Mandatory = $true)][object[]]$Snapshot)
+    foreach ($entry in $Snapshot) {
+        $hive = [Enum]::Parse([Microsoft.Win32.RegistryHive], $entry.HiveName)
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            $hive,
+            [Microsoft.Win32.RegistryView]::Default
+        )
+        try {
+            if ($entry.ValueExisted) {
+                $key = $base.CreateSubKey($entry.RegistryPath, $true)
+                try { $key.SetValue('', $entry.Value, $entry.ValueKind) }
+                finally { $key.Dispose() }
+            } else {
+                $key = $base.OpenSubKey($entry.RegistryPath, $true)
+                if ($key) {
+                    try {
+                        $key.DeleteValue('', $false)
+                        $isEmpty = $key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0
+                    } finally { $key.Dispose() }
+                    if (-not $entry.KeyExisted -and $isEmpty) {
+                        $base.DeleteSubKey($entry.RegistryPath, $false)
+                    }
+                }
+            }
+        } finally {
+            $base.Dispose()
+        }
+    }
+}
+
 function Write-Step($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 function Write-Ok($msg)   { Write-Host "  [OK] $msg" -ForegroundColor Green }
 function Write-Warn($msg) { Write-Host "  [WARN] $msg" -ForegroundColor Yellow }
@@ -260,20 +332,26 @@ Write-Step 'Reading the app binary from a real install'
 $probeRoot = Join-Path $env:TEMP ('jarvis-release-probe-' + [guid]::NewGuid().ToString('N'))
 $mainBinaryName = Get-JarvisMainBinaryName -RepoRoot $RepoRoot
 $probeOwned = $false
+$installLocationKey = Get-JarvisInstallLocationRegistryPath -ConfigPath (Join-Path $RepoRoot 'src-tauri\tauri.conf.json')
+$probeInstallLocationSnapshot = @(Get-JarvisReleaseProbeInstallLocationSnapshot -RegistryPath $installLocationKey)
 try {
-    $probeRoot = Install-JarvisRelease -InstallerPath $stagedInstaller -InstallRoot $probeRoot -TimeoutSeconds $TimeoutSeconds
-    $probeOwned = $true
-    $probeBinary = Join-Path $probeRoot "$mainBinaryName.exe"
-    if (-not (Test-Path -LiteralPath $probeBinary -PathType Leaf)) {
-        throw "installed_binary_missing:$probeBinary"
+    try {
+        $probeRoot = Install-JarvisRelease -InstallerPath $stagedInstaller -InstallRoot $probeRoot -TimeoutSeconds $TimeoutSeconds
+        $probeOwned = $true
+        $probeBinary = Join-Path $probeRoot "$mainBinaryName.exe"
+        if (-not (Test-Path -LiteralPath $probeBinary -PathType Leaf)) {
+            throw "installed_binary_missing:$probeBinary"
+        }
+        $stagedExe = Join-Path $versionDir 'Jarvis.exe'
+        Copy-Item -LiteralPath $probeBinary -Destination $stagedExe -Force
+        Write-Ok "app binary read from the install ($mainBinaryName.exe)"
+    } finally {
+        if ($probeOwned) {
+            Remove-JarvisReleaseScratchInstall -InstallRoot $probeRoot
+        }
     }
-    $stagedExe = Join-Path $versionDir 'Jarvis.exe'
-    Copy-Item -LiteralPath $probeBinary -Destination $stagedExe -Force
-    Write-Ok "app binary read from the install ($mainBinaryName.exe)"
 } finally {
-    if ($probeOwned) {
-        Remove-JarvisReleaseScratchInstall -InstallRoot $probeRoot
-    }
+    Restore-JarvisReleaseProbeInstallLocation -Snapshot $probeInstallLocationSnapshot
 }
 
 # ── Sign ─────────────────────────────────────────────────────────────────────

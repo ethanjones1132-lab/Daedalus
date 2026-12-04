@@ -2,9 +2,12 @@ import { RefreshCw } from 'lucide-react';
 import { Badge, Button, Panel, StatusLine, AlertLine, formatIsoAge, type Tone } from '../../design';
 import {
   alertIsActive,
+  isHistoricalAlert,
   type ActionRegistryAlert,
   type RegistrySnapshotState,
 } from '../../domain/action-registry-state';
+
+export { HISTORICAL_ALERT_AGE_MS, isHistoricalAlert } from '../../domain/action-registry-state';
 
 function severityTone(severity: string): Tone {
   if (severity === 'high' || severity === 'critical') return 'error';
@@ -15,14 +18,6 @@ function severityTone(severity: string): Tone {
 
 function alertValue(value: string | number | null | undefined): string {
   return value === undefined || value === null || value === '' ? 'Not supplied' : String(value);
-}
-
-/** The age past which an alert is history even while it is still pending. */
-export const HISTORICAL_ALERT_AGE_MS = 24 * 60 * 60 * 1000;
-
-export function isHistoricalAlert(alert: ActionRegistryAlert, now = Date.now()): boolean {
-  const t = Date.parse(alert.created_at);
-  return !Number.isNaN(t) && now - t > HISTORICAL_ALERT_AGE_MS;
 }
 
 /**
