@@ -1595,6 +1595,11 @@ pub(crate) fn validate_memory_payload(
         "authorization: bearer",
         "password=",
         "password:",
+        // Chat phrasing of the same thing ("my password is ...").
+        "password is",
+        "passcode is",
+        "api key is",
+        "token is",
         "private key",
         "-----begin",
         "ghp_",

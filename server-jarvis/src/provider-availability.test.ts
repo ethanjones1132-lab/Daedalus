@@ -6,6 +6,7 @@ import {
   isCloudProvider,
   isProviderAvailable,
   routableOrchestratorAgents,
+  runtimeFactsSystemMessage,
 } from "./provider-availability";
 
 describe("provider availability", () => {
@@ -28,6 +29,15 @@ describe("provider availability", () => {
       backend: "openrouter",
       selectedModel: "openrouter/free",
     });
+  });
+
+  test("explains that explicit remember requests are handled after inference without claiming their outcome", () => {
+    const context = runtimeFactsSystemMessage(defaultConfig());
+
+    expect(context).toContain("the app handles requests to remember facts after inference");
+    expect(context).toContain("reports its own capture result");
+    expect(context).toContain("Do not claim that a fact was saved or refused");
+    expect(context).toContain("Do not say you cannot remember facts");
   });
 
   // 2026-07-31: a pool-selected "ollama" agent (e.g. a local reviewer lane)

@@ -5,6 +5,7 @@ import { ArrowDown, Bug, Code2, Lightbulb, type LucideIcon } from 'lucide-react'
 import { AlertLine, Mark } from '../../design';
 import type { JarvisConfig } from '../../domain/types';
 import { TurnMessage } from './TurnMessage';
+import { MemoryCaptureReceiptNotice } from './MemoryCaptureReceiptNotice';
 import { CURATED_SUGGESTIONS, type SessionTurn } from './useSessionTurn';
 
 const EXAMPLE_PROMPTS: Array<{ prompt: string; detail: string; Icon: LucideIcon }> = [
@@ -162,6 +163,16 @@ export function Transcript({ turn, config }: { turn: SessionTurn; config: Jarvis
                   streamStatus={msg.isStreaming && !msg.content.trim() && !showSkeleton ? streamStatusText : undefined}
                 />
               ))}
+              {turn.memoryCaptureState &&
+                turn.memoryReceiptForSession?.turn_id === turn.memoryTurnId &&
+                turn.memoryReceiptForSession.operations.length > 0 && (
+                  <div className="pl-10">
+                    <MemoryCaptureReceiptNotice
+                      receipt={turn.memoryReceiptForSession}
+                      state={turn.memoryCaptureState}
+                    />
+                  </div>
+                )}
             </div>
           )}
 
