@@ -20,6 +20,20 @@ async function renderIdle(ui: React.ReactNode) {
   await screen.findByRole('button', { name: /Register/ });
 }
 
+describe('hook execution disclosure', () => {
+  it('says plainly that this version saves hooks but does not run them', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'get_hooks') return Promise.resolve([]);
+      throw new Error(`Unexpected command: ${command}`);
+    });
+
+    await renderIdle(<ToastProvider><HooksPage /></ToastProvider>);
+
+    expect(screen.getByText('Hooks can be registered and saved here, but this version does not run them.')).toBeInTheDocument();
+    expect(screen.getByText('Save a handler for an event. This version stores hooks but does not run them.')).toBeInTheDocument();
+  });
+});
+
 describe('register_hook refresh boundary', () => {
   const list = 'get_hooks';
   const create = 'register_hook';

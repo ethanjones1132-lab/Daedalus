@@ -201,7 +201,7 @@ export default function HooksPage() {
       <PageHeader
         eyebrow="Automate"
         title="Hooks"
-        description="Event hooks run a handler whenever something happens in the Tool runtime: a Session starts, a tool is about to run, a cron job fires."
+        description="Hooks can be registered and saved here, but this version does not run them."
         actions={
           <Button variant="ghost" icon={<RotateCw />} onClick={retryRead} disabled={loading} aria-label="Refresh hooks">
             Refresh
@@ -212,7 +212,7 @@ export default function HooksPage() {
       <Panel className="mb-6" aria-label="Register a hook">
         <PanelHeader
           title="Register a hook"
-          description="Bind a handler to one event. The handler is optional — a hook without one only records that the event fired."
+          description="Save a handler for an event. This version stores hooks but does not run them."
         />
         {createFailure && (
           <AlertLine
@@ -304,7 +304,7 @@ export default function HooksPage() {
                 <EmptyState
                   icon={<Anchor />}
                   title="No hooks registered yet."
-                  description="Register one above to run a handler on Session, tool, or cron events."
+                  description="Register one above to save it. This version does not run hooks."
                 />
               )
             ) : (
