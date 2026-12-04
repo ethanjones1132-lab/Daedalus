@@ -35,6 +35,19 @@ import { emptyMcpServerEntry, type McpServerEntry, type McpServerMap } from '../
  */
 
 const LOAD_ERROR = 'Could not load MCP servers.';
+const SAVE_ERROR = 'Could not save .mcp.json. Your draft is kept; changes are not yet saved.';
+
+function isMissingDirectoryError(error: unknown): boolean {
+  const detail = typeof error === 'string'
+    ? error
+    : error instanceof Error
+      ? error.message
+      : '';
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? (error as { code?: unknown }).code
+    : undefined;
+  return code === 'ENOENT' || /no such file or directory|cannot find the path|os error (?:2|3)/i.test(detail);
+}
 
 function transportOf(entry: McpServerEntry): 'stdio' | 'http' | 'unset' {
   if (entry.url && entry.url.trim()) return 'http';
@@ -47,7 +60,7 @@ export default function McpPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [argumentDrafts, setArgumentDrafts] = useState<Record<string, string>>({});
   const [argumentErrors, setArgumentErrors] = useState<Record<string, boolean>>({});
   const [newName, setNewName] = useState('');
@@ -88,10 +101,25 @@ export default function McpPage() {
     setServers(next);
     try {
       await invoke('save_mcp_servers', { servers: next });
-      setSaveError(false);
+      setSaveError(null);
       success('MCP servers saved');
-    } catch {
-      setSaveError(true); // Native errors may embed configuration values.
+    } catch (error) {
+      if (isMissingDirectoryError(error)) {
+        try {
+          const config = await invoke<{ jarvis_path?: unknown }>('jarvis_get_config');
+          const folder = typeof config?.jarvis_path === 'string' && config.jarvis_path.trim()
+            ? config.jarvis_path
+            : null;
+          setSaveError(folder
+            ? `The configured project folder "${folder}" does not exist, so .mcp.json could not be saved. Create the folder or change jarvis_path in Settings, then retry.`
+            : SAVE_ERROR);
+        } catch {
+          setSaveError(SAVE_ERROR);
+        }
+      } else {
+        // Native errors may embed configuration values; keep non-path failures private.
+        setSaveError(SAVE_ERROR);
+      }
     } finally {
       savePendingRef.current = false;
       setSaving(false);
@@ -207,7 +235,7 @@ export default function McpPage() {
         {saving && <StatusLine>Saving MCP draft… Changes are not yet saved.</StatusLine>}
         {saveError && (
           <AlertLine onRetry={saveAll} retryDisabled={saving || hasArgumentErrors}>
-            Could not save .mcp.json. Your draft is kept; changes are not yet saved.
+            {saveError}
           </AlertLine>
         )}
       </div>

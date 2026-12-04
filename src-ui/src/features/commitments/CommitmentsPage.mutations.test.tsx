@@ -16,6 +16,13 @@ const beta = { ...alpha, id: 'b', text: 'Beta task' };
 const done = { ...alpha, status: 'completed', completed_at: '2026-09-16T00:00:00Z' };
 const row = (text = alpha.text) => within(screen.getByText(text).closest('li')!);
 const writes = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'complete_commitment' || cmd === 'delete_commitment');
+async function confirmDelete(text = alpha.text) {
+  fireEvent.click(row(text).getByRole('button', { name: 'Delete' }));
+  // The dialog only exists once the click above has rendered, so confirm in its own act.
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete commitment' }));
+  });
+}
 async function open() {
   render(<ToastProvider><CommitmentsPage /></ToastProvider>);
   await screen.findByText(alpha.text);
@@ -46,11 +53,29 @@ it('serializes Complete and Delete on one row through readback, retaining confir
   expect(row().queryByRole('button', { name: 'Complete' })).not.toBeInTheDocument();
 });
 
+it('requires confirmation before deleting and leaves the row unchanged when cancelled', async () => {
+  await open();
+
+  fireEvent.click(row().getByRole('button', { name: 'Delete' }));
+  const dialog = screen.getByRole('dialog');
+  expect(dialog).toHaveTextContent('Delete commitment "Alpha task"?');
+  expect(writes()).toHaveLength(0);
+
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  expect(row().getByText('open')).toBeInTheDocument();
+  expect(writes()).toHaveLength(0);
+
+  await confirmDelete();
+  expect(writes()).toEqual([['delete_commitment', { id: 'a' }]]);
+});
+
 it.each(['complete_commitment', 'delete_commitment'])('keeps rejected %s inline and retries the same write once', async (command) => {
   await open();
   const write = deferred<boolean>();
   invokeMock.mockReturnValueOnce(write.promise);
-  fireEvent.click(row().getByRole('button', { name: command === 'complete_commitment' ? 'Complete' : 'Delete' }));
+  if (command === 'delete_commitment') await confirmDelete();
+  else fireEvent.click(row().getByRole('button', { name: 'Complete' }));
   await act(async () => write.reject(new Error('synthetic private detail')));
   expect(row().getByText('open')).toBeInTheDocument();
   const alert = row().getByRole('alert');
@@ -67,7 +92,8 @@ it.each(['complete_commitment', 'delete_commitment'])('keeps rejected %s inline 
 it.each(['complete_commitment', 'delete_commitment'])('recovers confirmed %s with guarded reads only', async (command) => {
   await open();
   invokeMock.mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('private readback detail'));
-  await act(async () => fireEvent.click(row().getByRole('button', { name: command === 'complete_commitment' ? 'Complete' : 'Delete' })));
+  if (command === 'delete_commitment') await confirmDelete();
+  else await act(async () => fireEvent.click(row().getByRole('button', { name: 'Complete' })));
   const alert = row().getByRole('alert');
   expect(alert).toHaveTextContent('saved');
   expect(alert).toHaveTextContent('Retry reloads the list only');
@@ -92,7 +118,7 @@ it('does not let older independent-row or creation reads resurrect settled rows'
   invokeMock.mockResolvedValueOnce(true).mockReturnValueOnce(oldRead.promise);
   await act(async () => fireEvent.click(row().getByRole('button', { name: 'Complete' })));
   invokeMock.mockResolvedValueOnce(true).mockReturnValueOnce(newRead.promise);
-  await act(async () => fireEvent.click(row(beta.text).getByRole('button', { name: 'Delete' })));
+  await confirmDelete(beta.text);
   await act(async () => newRead.resolve([done]));
   await act(async () => oldRead.resolve([alpha, beta]));
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'all' } });
@@ -105,7 +131,7 @@ it('does not let older independent-row or creation reads resurrect settled rows'
   fireEvent.change(screen.getByPlaceholderText('What needs to be done?'), { target: { value: created.text } });
   await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Add' })));
   invokeMock.mockResolvedValueOnce(true).mockResolvedValueOnce([created]);
-  await act(async () => fireEvent.click(row().getByRole('button', { name: 'Delete' })));
+  await confirmDelete();
   await act(async () => creationRead.resolve([done, created]));
   expect(screen.queryByText(alpha.text)).not.toBeInTheDocument();
   expect(screen.getByText(created.text)).toBeInTheDocument();
