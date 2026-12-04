@@ -3833,8 +3833,8 @@ async fn start_backend_dependency(cfg: &crate::jarvis::types::JarvisConfig) {
         }
         crate::jarvis::types::JarvisBackend::LlamaCpp => {
             if let Err(error) = crate::start_llama_cpp_server(cfg.llama_cpp.clone()).await {
-                log::warn!(target: "jarvis::startup", "llama.cpp server startup failed: {error}");
-                eprintln!("[Daedalus] llama.cpp server startup failed: {error}");
+                let reason = llama_cpp_startup_failure_reason(&error);
+                report_boot_failure(&reason);
             }
         }
         crate::jarvis::types::JarvisBackend::OpenRouter => {
@@ -3855,6 +3855,10 @@ async fn start_backend_dependency(cfg: &crate::jarvis::types::JarvisConfig) {
             println!("[Jarvis] Claude CLI backend — skipping local Ollama startup.");
         }
     }
+}
+
+fn llama_cpp_startup_failure_reason(error: &str) -> String {
+    format!("llama.cpp server startup failed: {error}")
 }
 
 /// Boot the Bun server and the backend dependency in the order the desktop
@@ -7578,6 +7582,27 @@ mod llama_cpp_fit_wiring_tests {
 #[cfg(test)]
 mod boot_failure_diagnostic_tests {
     use super::*;
+    const SOURCE: &str = include_str!("lib.rs");
+
+    #[test]
+    fn missing_local_model_path_is_reported_through_boot_status() {
+        let missing = r"llama.cpp model GGUF not found: C:\models\old-model.gguf";
+        let reason = llama_cpp_startup_failure_reason(missing);
+        assert!(reason.contains(missing), "diagnostic must name the file: {reason}");
+
+        let start = SOURCE
+            .find("async fn start_backend_dependency(")
+            .expect("backend dependency startup must exist");
+        let end = SOURCE[start..]
+            .find("\nfn llama_cpp_startup_failure_reason(")
+            .map(|offset| start + offset)
+            .expect("failure reason formatter must follow startup");
+        let body = &SOURCE[start..end];
+        assert!(
+            body.contains("report_boot_failure(&reason)"),
+            "the missing model diagnostic must reach the existing status surface:\n{body}"
+        );
+    }
 
     /// DD-080: a failed config load must still boot, but the reason the run is
     /// on defaults must be reported instead of swallowed by `unwrap_or_default`.
