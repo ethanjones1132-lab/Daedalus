@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { Button, Page, PageHeader } from '../../design';
+import { Button, Page, PageHeader, Switch } from '../../design';
 import { harnessReducer, initialHarnessState } from '../../domain/harness-state';
-import type { HarnessPurpose, HarnessRun, HarnessSensor, SavedHarnessManifest } from './harness-api';
+import type { HarnessApprovalCommand, HarnessPurpose, HarnessRun, HarnessSensor, HarnessTemplateSummary, SavedHarnessManifest } from './harness-api';
 import { HarnessApiError, harnessApi } from './harness-api';
 
 const PURPOSES: Array<{ id: HarnessPurpose; label: string }> = [
@@ -18,6 +18,8 @@ const PURPOSES: Array<{ id: HarnessPurpose; label: string }> = [
 const MANIFEST_READ_FAILED =
   'Could not read saved harness manifests. The read failed or was malformed; this is not an empty list. Retry the lookup when the project is readable.';
 
+const UNKNOWN_PROJECT_ROOT = 'This folder is not allowed yet. Add it in Settings → Allowed folders, then try again.';
+
 // How often an in-flight run is re-read while this page is open. The timer is
 // owned by the page and cleared with it, so nothing polls after the operator
 // leaves, and nothing starts a run except the click.
@@ -32,35 +34,61 @@ const START_FAILED =
 export default function HarnessPage() {
   const [state, dispatch] = useReducer(harnessReducer, initialHarnessState);
   const [projectRoot, setProjectRoot] = useState('');
+  const [resolvedRoot, setResolvedRoot] = useState<string | null>(null);
   const [purpose, setPurpose] = useState<HarnessPurpose>('bug_fix');
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [templates, setTemplates] = useState<HarnessTemplateSummary[]>([]);
+  const [templatesLoading, setTemplatesLoading] = useState(false);
+  const [templateError, setTemplateError] = useState<string | null>(null);
+  const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
+  const [briefValues, setBriefValues] = useState<Record<string, string>>({});
+  const [approvalCommands, setApprovalCommands] = useState<HarnessApprovalCommand[]>([]);
+  const [approvalHash, setApprovalHash] = useState<string | null>(null);
+  const [approvalLoading, setApprovalLoading] = useState(false);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [approvalManifestChanged, setApprovalManifestChanged] = useState(false);
+  const [approvalBusy, setApprovalBusy] = useState<string | null>(null);
+  const [checkerSaving, setCheckerSaving] = useState(false);
+  const [historyCanceling, setHistoryCanceling] = useState(false);
+  const [historyCancelError, setHistoryCancelError] = useState<string | null>(null);
   // A second tap before React re-renders would otherwise post a second start or
   // cancel for the same click target.
   const startInFlight = useRef(false);
   const cancelInFlight = useRef(false);
+  const lastInputRoot = useRef('');
 
   useEffect(() => {
     const root = projectRoot.trim();
+    const inputRootChanged = lastInputRoot.current !== root;
+    lastInputRoot.current = root;
+    if (inputRootChanged) setResolvedRoot(null);
     if (!root) {
       setLoading(false);
       setLoadError(null);
       dispatch({ type: 'manifests-loaded', manifests: [] });
       dispatch({ type: 'manifest-selected', saved: null });
+      setTemplates([]);
       return;
     }
 
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
-    dispatch({ type: 'manifests-loaded', manifests: [] });
-    dispatch({ type: 'manifest-selected', saved: null });
-    void harnessApi.listManifests(root)
-      .then((manifests) => {
+    if (inputRootChanged) {
+      dispatch({ type: 'manifests-loaded', manifests: [] });
+      dispatch({ type: 'manifest-selected', saved: null });
+      setTemplates([]);
+    }
+    void harnessApi.resolveProjectRoot(root)
+      .then(async (canonicalRoot) => {
         if (cancelled) return;
+        const manifests = await harnessApi.listManifests(canonicalRoot);
+        if (cancelled) return;
+        setResolvedRoot(canonicalRoot);
         if (!Array.isArray(manifests)) {
           // A malformed body is a failed read, not an empty list, and the
           // operator's next step is the same as after a rejection.
@@ -69,11 +97,22 @@ export default function HarnessPage() {
           return;
         }
         dispatch({ type: 'manifests-loaded', manifests });
+        if (!inputRootChanged && state.selected) {
+          const refreshedSelection = manifests.find((saved) => saved.manifest.id === state.selected?.manifest.id) ?? null;
+          dispatch({ type: 'manifest-selected', saved: refreshedSelection });
+        }
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
         dispatch({ type: 'manifests-loaded', manifests: [] });
-        setLoadError(MANIFEST_READ_FAILED);
+        if (error instanceof HarnessApiError && error.isUnknownProjectRoot()) {
+          setResolvedRoot(null);
+          setTemplates([]);
+          dispatch({ type: 'history-reset' });
+          setLoadError(UNKNOWN_PROJECT_ROOT);
+        } else {
+          setLoadError(MANIFEST_READ_FAILED);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -82,7 +121,24 @@ export default function HarnessPage() {
   }, [projectRoot, reloadKey]);
 
   useEffect(() => {
-    const root = projectRoot.trim();
+    if (!resolvedRoot) return;
+    let cancelled = false;
+    setTemplatesLoading(true);
+    setTemplateError(null);
+    void harnessApi.listTemplates()
+      .then((available) => {
+        if (!Array.isArray(available)) throw new Error('malformed template response');
+        if (!cancelled) setTemplates(available);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setTemplateError(error instanceof HarnessApiError ? `Could not read harness templates. ${error.refusalCopy()}` : 'Could not read harness templates.');
+      })
+      .finally(() => { if (!cancelled) setTemplatesLoading(false); });
+    return () => { cancelled = true; };
+  }, [resolvedRoot, reloadKey]);
+
+  useEffect(() => {
+    const root = resolvedRoot;
     if (!root) {
       dispatch({ type: 'history-reset' });
       return;
@@ -102,7 +158,7 @@ export default function HarnessPage() {
         if (!cancelled) dispatch({ type: 'history-error', message: 'Could not read harness run history. Retry when the project is readable.' });
       });
     return () => { cancelled = true; };
-  }, [projectRoot]);
+  }, [resolvedRoot, reloadKey]);
 
   // A run shown in the panel belongs to the project that started it. Typing a
   // different root clears the panel rather than letting it read as this root's.
@@ -115,7 +171,7 @@ export default function HarnessPage() {
   useEffect(() => {
     const runId = state.live.runId;
     if (!runId || state.live.phase !== 'running') return;
-    const root = projectRoot.trim();
+    const root = resolvedRoot;
     if (!root) return;
     let cancelled = false;
     const timer = setInterval(() => {
@@ -123,24 +179,165 @@ export default function HarnessPage() {
       void readLiveRun(root, runId);
     }, LIVE_POLL_MS);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [state.live.runId, state.live.phase, projectRoot]);
+  }, [state.live.runId, state.live.phase, resolvedRoot]);
+
+  const selected = state.selected && state.selected.manifest.purpose === purpose
+    && state.manifests.some((saved) => saved.manifest.id === state.selected?.manifest.id)
+    ? state.selected
+    : null;
+  const briefPlaceholders = useMemo(
+    () => selected ? extractPlaceholders(selected.manifest.guides.brief_template) : [],
+    [selected?.manifest.id, selected?.manifest.guides.brief_template],
+  );
+  const manifestCommandIds = useMemo(() => selected
+    ? [...new Set(selected.manifest.sensors.flatMap((sensor) => sensor.kind === 'command' && sensor.command_id ? [sensor.command_id] : []))]
+    : [], [selected?.manifest.id, selected?.manifest.sensors]);
+
+  useEffect(() => {
+    setBriefValues(Object.fromEntries(briefPlaceholders.map((placeholder) => [placeholder, ''])));
+  }, [selected?.manifest.id, selected?.manifest.guides.brief_template]);
+
+  useEffect(() => {
+    if (!resolvedRoot || !selected || manifestCommandIds.length === 0) {
+      setApprovalCommands([]);
+      setApprovalHash(selected?.manifest_hash ?? null);
+      setApprovalError(null);
+      setApprovalLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setApprovalLoading(true);
+    setApprovalError(null);
+    void harnessApi.listApprovals(resolvedRoot, selected.manifest.id)
+      .then((result) => {
+        if (cancelled) return;
+        if (!isValidApprovals(result)) {
+          setApprovalError('Could not read command approvals. The response was malformed; no commands are treated as approved.');
+          setApprovalCommands(manifestCommandIds.map((command_id) => ({ command_id, decision: null })));
+          return;
+        }
+        setApprovalHash(result.manifest_hash);
+        const decisions = new Map(result.commands.map((command) => [command.command_id, command.decision]));
+        setApprovalCommands(manifestCommandIds.map((command_id) => ({
+          command_id,
+          decision: result.manifest_hash === selected.manifest_hash ? decisions.get(command_id) ?? null : null,
+        })));
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setApprovalError(error instanceof HarnessApiError ? `Could not read command approvals. ${error.refusalCopy()}` : 'Could not read command approvals.');
+        setApprovalCommands(manifestCommandIds.map((command_id) => ({ command_id, decision: null })));
+      })
+      .finally(() => { if (!cancelled) setApprovalLoading(false); });
+    return () => { cancelled = true; };
+  }, [resolvedRoot, selected?.manifest.id, selected?.manifest_hash, manifestCommandIds]);
+
+  // Poll a run selected from history only while the server reports it as running.
+  useEffect(() => {
+    const run = state.selectedHistoryRun;
+    const id = state.selectedHistoryRunId;
+    const root = resolvedRoot;
+    if (!root || !id || state.selectedHistoryRunStatus !== 'loaded' || !run || !isRunActive(run)) return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      void harnessApi.getRun(root, id).then((latest) => {
+        if (!cancelled && isReadableRun(latest, id, root)) dispatch({ type: 'history-run-loaded', run: latest });
+      }).catch(() => undefined);
+    }, LIVE_POLL_MS);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [resolvedRoot, state.selectedHistoryRunId, state.selectedHistoryRunStatus, state.selectedHistoryRun?.status,
+    state.selectedHistoryRun?.events.some((event) => event.event_type === 'stopped'), reloadKey]);
 
   const manifests = useMemo(
     () => state.manifests.filter((saved) => saved.manifest.purpose === purpose),
     [state.manifests, purpose],
   );
-  const selected = state.selected && manifests.some((saved) => saved.manifest.id === state.selected?.manifest.id)
-    ? state.selected
-    : null;
+  const matchingTemplates = templates.filter((template) => template.purpose === purpose);
+  const missingBriefValues = briefPlaceholders.filter((placeholder) => !briefValues[placeholder]?.trim());
+  const commandsNeedingApproval = approvalCommands.filter((command) => command.decision === 'denied'
+    || (selected?.manifest.approval.required_for_new_commands === true && command.decision !== 'approved'));
+  const approvalsRequired = selected?.manifest.approval.required_for_new_commands === true;
+  const startBlocked = !selected || !resolvedRoot || missingBriefValues.length > 0 || approvalLoading
+    || Boolean(approvalError) || approvalBusy !== null || checkerSaving || commandsNeedingApproval.length > 0
+    || Boolean(approvalsRequired && manifestCommandIds.length > 0 && approvalHash !== selected?.manifest_hash)
+    || Boolean(state.dirty.guides)
+    || state.live.phase === 'starting' || state.live.phase === 'running';
 
   function selectManifest(saved: SavedHarnessManifest) {
     setSaveError(null);
+    setApprovalManifestChanged(false);
     dispatch({ type: 'manifest-selected', saved });
   }
 
+  async function createFromTemplate(templateId: string) {
+    if (!resolvedRoot || creatingTemplateId) return;
+    setCreatingTemplateId(templateId);
+    setTemplateError(null);
+    try {
+      const saved = await harnessApi.createFromTemplate(templateId, resolvedRoot);
+      setApprovalManifestChanged(false);
+      dispatch({ type: 'manifest-saved', saved });
+    } catch (error) {
+      setTemplateError(error instanceof HarnessApiError
+        ? `Could not create this manifest. ${error.refusalCopy()}`
+        : 'Could not create the manifest from this template.');
+    } finally {
+      setCreatingTemplateId(null);
+    }
+  }
+
+  async function decideCommand(commandId: string, decision: 'approved' | 'denied') {
+    if (!resolvedRoot || !selected || approvalBusy) return;
+    setApprovalBusy(commandId);
+    setApprovalError(null);
+    try {
+      const result = await harnessApi.setApproval({ projectRoot: resolvedRoot, manifestId: selected.manifest.id,
+        manifestHash: selected.manifest_hash, commandId, decision });
+      if (result.approval.command_id !== commandId || result.approval.manifest_hash !== selected.manifest_hash
+        || result.approval.decision !== decision) {
+        setApprovalError('The approval response did not confirm this command and manifest. No approval is claimed.');
+        return;
+      }
+      setApprovalHash(result.approval.manifest_hash);
+      const decisions = new Map(approvalCommands.map((command) => [command.command_id, command.decision]));
+      decisions.set(commandId, result.approval.decision);
+      setApprovalCommands(manifestCommandIds.map((id) => ({ command_id: id, decision: decisions.get(id) ?? null })));
+      if (approvalManifestChanged && manifestCommandIds.every((id) => decisions.get(id) === 'approved')) {
+        setApprovalManifestChanged(false);
+      }
+    } catch (error) {
+      setApprovalError(error instanceof HarnessApiError
+        ? `Could not save this approval. ${error.refusalCopy()}`
+        : 'Could not save this command approval.');
+    } finally {
+      setApprovalBusy(null);
+    }
+  }
+
+  async function toggleChecker(enabled: boolean) {
+    if (!selected || checkerSaving) return;
+    setCheckerSaving(true);
+    setSaveError(null);
+    try {
+      const saved = await harnessApi.updateManifest({
+        ...selected.manifest,
+        checker: { ...selected.manifest.checker, enabled },
+      }, selected.revision);
+      if (saved.manifest_hash !== selected.manifest_hash) setApprovalManifestChanged(true);
+      dispatch({ type: 'manifest-saved', saved });
+    } catch (error) {
+      setSaveError(error instanceof HarnessApiError
+        ? `Could not save the checker setting. ${error.refusalCopy()}`
+        : 'Could not save the checker setting.');
+    } finally {
+      setCheckerSaving(false);
+    }
+  }
+
   async function selectHistoryRun(id: string) {
-    const root = projectRoot.trim();
+    const root = resolvedRoot;
     if (!root) return;
+    setHistoryCancelError(null);
     dispatch({ type: 'history-run-selected', id });
     try {
       const run = await harnessApi.getRun(root, id);
@@ -176,13 +373,19 @@ export default function HarnessPage() {
   }
 
   async function startLiveRun() {
-    const root = projectRoot.trim();
+    const root = resolvedRoot;
     const manifestId = selected?.manifest.id;
-    if (!root || !manifestId || startInFlight.current || state.live.phase === 'starting' || state.live.phase === 'running') return;
+    const allBriefValuesFilled = briefPlaceholders.every((placeholder) => briefValues[placeholder]?.trim());
+    const commandsAllowStart = approvalCommands.every((command) => command.decision === 'approved'
+      || (selected?.manifest.approval.required_for_new_commands === false && command.decision === null));
+    if (!root || !manifestId || !allBriefValuesFilled || approvalLoading || approvalError || approvalBusy !== null || checkerSaving || !commandsAllowStart
+      || (selected?.manifest.approval.required_for_new_commands === true
+        && manifestCommandIds.length > 0 && approvalHash !== selected.manifest_hash)
+      || startInFlight.current || state.live.phase === 'starting' || state.live.phase === 'running') return;
     startInFlight.current = true;
     dispatch({ type: 'live-starting' });
     try {
-      const started = await harnessApi.startRun({ projectRoot: root, manifestId });
+      const started = await harnessApi.startRun({ projectRoot: root, manifestId, briefValues });
       if (!started || typeof started.run_id !== 'string' || started.run_id.length === 0) {
         dispatch({ type: 'live-start-failed', message: 'The start response did not name a run. No run is shown; retry the start.' });
         return;
@@ -196,14 +399,16 @@ export default function HarnessPage() {
         dispatch({ type: 'live-start-refused' });
         return;
       }
-      dispatch({ type: 'live-start-failed', message: START_FAILED });
+      dispatch({ type: 'live-start-failed', message: error instanceof HarnessApiError
+        ? `Could not start the run. ${error.refusalCopy()}`
+        : START_FAILED });
     } finally {
       startInFlight.current = false;
     }
   }
 
   async function cancelLiveRun() {
-    const root = projectRoot.trim();
+    const root = resolvedRoot;
     const runId = state.live.runId;
     if (!root || !runId || cancelInFlight.current || state.live.cancelStatus === 'cancelling') return;
     cancelInFlight.current = true;
@@ -224,9 +429,31 @@ export default function HarnessPage() {
         void readLiveRun(root, runId);
         return;
       }
-      dispatch({ type: 'live-cancel-failed', message: 'Could not cancel this harness run. It may still be running; retry the cancel. No stopped state is claimed.' });
+      dispatch({ type: 'live-cancel-failed', message: error instanceof HarnessApiError
+        ? `Could not cancel this run. ${error.refusalCopy()}`
+        : 'Could not cancel this harness run. It may still be running; retry the cancel. No stopped state is claimed.' });
     } finally {
       cancelInFlight.current = false;
+    }
+  }
+
+  async function cancelHistoryRun() {
+    const root = resolvedRoot;
+    const run = state.selectedHistoryRun;
+    if (!root || !run || run.status !== 'running' || historyCanceling) return;
+    setHistoryCanceling(true);
+    setHistoryCancelError(null);
+    try {
+      await harnessApi.cancelRun(root, run.id);
+      await selectHistoryRun(run.id);
+      const latestRuns = await harnessApi.listRuns(root);
+      if (Array.isArray(latestRuns)) dispatch({ type: 'history-loaded', runs: latestRuns });
+    } catch (error) {
+      setHistoryCancelError(error instanceof HarnessApiError
+        ? `Could not cancel this run. ${error.refusalCopy()}`
+        : 'Could not cancel this harness run.');
+    } finally {
+      setHistoryCanceling(false);
     }
   }
 
@@ -247,7 +474,7 @@ export default function HarnessPage() {
   }
 
   async function reloadToCompare() {
-    const root = projectRoot.trim();
+    const root = resolvedRoot;
     const id = selected?.manifest.id;
     if (!root || !id || loading) return;
     setLoading(true);
@@ -273,6 +500,11 @@ export default function HarnessPage() {
     }
   }
 
+  function refreshPage() {
+    setReloadKey((key) => key + 1);
+    if (state.selectedHistoryRunId) void selectHistoryRun(state.selectedHistoryRunId);
+  }
+
   async function saveGuides() {
     if (!selected || !state.dirty.guides || saving) return;
     const loadedRevision = selected.revision;
@@ -288,12 +520,15 @@ export default function HarnessPage() {
     setSaveError(null);
     try {
       const saved = await harnessApi.updateManifest(manifest, loadedRevision);
+      if (saved.manifest_hash !== selected.manifest_hash) setApprovalManifestChanged(true);
       dispatch({ type: 'manifest-saved', saved });
     } catch (error) {
       if (error instanceof HarnessApiError && error.code === 'stale_revision') {
         dispatch({ type: 'revision-conflict', expectedRevision: loadedRevision });
       } else {
-        setSaveError('Could not save guide edits. Your edits are still unsaved; retry when the manifest can be saved. No harness run or result is claimed.');
+        setSaveError(error instanceof HarnessApiError
+          ? `Could not save guide edits; they are still unsaved. ${error.refusalCopy()}`
+          : 'Could not save guide edits. Your edits are still unsaved. No harness run or result is claimed.');
       }
     } finally {
       setSaving(false);
@@ -348,7 +583,7 @@ export default function HarnessPage() {
               <p className="mt-1 text-[12px] text-ink-3">{purposeLabel}{projectRoot.trim() ? ` · ${projectRoot.trim()}` : ''}</p>
             </div>
             {projectRoot.trim() && (
-              <Button size="xs" onClick={() => setReloadKey((key) => key + 1)} disabled={loading}>
+              <Button size="xs" onClick={refreshPage} disabled={loading}>
                 {loading ? 'Loading…' : 'Refresh'}
               </Button>
             )}
@@ -369,8 +604,29 @@ export default function HarnessPage() {
           {!loading && !loadError && projectRoot.trim() && manifests.length === 0 && (
             <div className="space-y-3 rounded-lg border border-line bg-raised p-4">
               <p className="text-[13px] font-medium text-ink">No saved manifest for this project and purpose.</p>
-              <p className="text-[12px] leading-relaxed text-ink-3">A manifest is required before harness controls are available. No check or harness run has been started from this page.</p>
-              <Button size="xs" disabled>Select a manifest</Button>
+              <p className="text-[12px] leading-relaxed text-ink-3">Create a manifest from a template for {purposeLabel.toLowerCase()}. No check or harness run has been started from this page.</p>
+              {templatesLoading && <p role="status" className="text-[12px] text-ink-3">Loading harness templates…</p>}
+              {!templatesLoading && matchingTemplates.length > 0 && (
+                <ul className="space-y-2" aria-label="Matching harness templates">
+                  {matchingTemplates.map((template) => (
+                    <li key={template.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-panel p-3">
+                      <span className="text-[12px] text-ink-2">{template.project_kind} · {template.template_family}</span>
+                      <Button
+                        size="xs"
+                        aria-label={`Create manifest from ${template.purpose} template`}
+                        onClick={() => void createFromTemplate(template.id)}
+                        disabled={creatingTemplateId !== null}
+                      >
+                        {creatingTemplateId === template.id ? 'Creating…' : 'Create manifest'}
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {!templatesLoading && matchingTemplates.length === 0 && !templateError && (
+                <p className="text-[12px] text-ink-3">No template is available for this purpose.</p>
+              )}
+              {templateError && <p role="alert" className="text-[12px] text-err">{templateError}</p>}
             </div>
           )}
           {!loading && !loadError && manifests.length > 0 && (
@@ -399,13 +655,83 @@ export default function HarnessPage() {
           {selected && (
             <div className="mt-4 space-y-4 rounded-lg border border-line bg-raised p-4">
               <p role="status" className="text-[12px] text-ink-2">
-                Manifest selected. Start a harness run from the live run panel below; run history stays read-only.
+                Manifest selected. Fill the run inputs and approve its commands first. Start a harness run from the live run panel below.
               </p>
               {state.dirty.guides && (
                 <p className="text-[12px] text-ink-2">
-                  Unsaved guide edits. Selecting another manifest or purpose discards them.
+                  Unsaved guide edits. Save them before starting a run; selecting another manifest or purpose discards them.
                 </p>
               )}
+              <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-line bg-panel p-3">
+                <div>
+                  <p className="text-[12.5px] font-medium text-ink">Independent checker</p>
+                  <p className="mt-1 max-w-xl text-[11.5px] leading-snug text-ink-3">
+                    The checker needs a second model and uses a cloud model when only one local model is available.
+                  </p>
+                </div>
+                <Switch
+                  pressed={selected.manifest.checker.enabled}
+                  checked={selected.manifest.checker.enabled}
+                  aria-label="Independent checker"
+                  onChange={(enabled) => void toggleChecker(enabled)}
+                  disabled={checkerSaving}
+                />
+              </div>
+              <section className="space-y-2" aria-labelledby="harness-commands-heading">
+                <h3 id="harness-commands-heading" className="text-[12.5px] font-medium text-ink">Check commands and approvals</h3>
+                {manifestCommandIds.length === 0 && <p className="text-[12px] text-ink-3">This manifest has no command checks requiring approval.</p>}
+                {approvalLoading && <p role="status" className="text-[12px] text-ink-3">Reading command approvals…</p>}
+                {!approvalLoading && manifestCommandIds.length > 0 && (
+                  <ul className="space-y-2">
+                    {manifestCommandIds.map((commandId) => {
+                      const approval = approvalCommands.find((command) => command.command_id === commandId);
+                      const decision = approvalHash === selected.manifest_hash ? approval?.decision ?? null : null;
+                      return (
+                        <li key={commandId} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-panel p-3">
+                          <div>
+                            <p className="font-mono text-[11.5px] text-ink">{commandId}</p>
+                            <p className="mt-1 text-[11px] text-ink-3">
+                              {decision === 'approved' ? 'Approved'
+                                : decision === 'denied' ? 'Denied'
+                                  : selected.manifest.approval.required_for_new_commands ? 'Needs approval' : 'Not required'}
+                            </p>
+                          </div>
+                          <div className="flex gap-2">
+                            <Button size="xs" onClick={() => void decideCommand(commandId, 'approved')} disabled={approvalBusy !== null}>
+                              Approve {commandId}
+                            </Button>
+                            <Button size="xs" onClick={() => void decideCommand(commandId, 'denied')} disabled={approvalBusy !== null}>
+                              Deny {commandId}
+                            </Button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {approvalHash !== null && approvalHash !== selected.manifest_hash && (
+                  <p role="status" className="text-[12px] text-ink-2">
+                    {approvalsRequired
+                      ? 'This manifest changed. Its commands need approving again.'
+                      : 'The approvals shown were recorded for a different manifest version.'}
+                  </p>
+                )}
+                {approvalManifestChanged && manifestCommandIds.length > 0 && (
+                  <p role="status" className="text-[12px] text-ink-2">
+                    {approvalsRequired
+                      ? 'The manifest changed. Commands need approving again against this revision.'
+                      : 'The manifest changed. Saved approvals were for the previous version; new approval is optional for this manifest.'}
+                  </p>
+                )}
+                {approvalError && <p role="alert" className="text-[12px] text-err">{approvalError}</p>}
+                {commandsNeedingApproval.length > 0 && !approvalLoading && (
+                  <p className="text-[12px] text-ink-3">
+                    {commandsNeedingApproval.some((command) => command.decision === 'denied')
+                      ? 'Start is blocked while a command is denied. Approve it explicitly to allow this check.'
+                      : 'Start is blocked until every command is approved. Jarvis does not approve commands automatically.'}
+                  </p>
+                )}
+              </section>
               <div className="space-y-3">
                 {([
                   ['rules', 'Rules'],
@@ -453,6 +779,25 @@ export default function HarnessPage() {
                 </Button>
                 {selected && <span className="text-[12px] text-ink-3">Revision {selected.revision}</span>}
               </div>
+              <section className="space-y-3 border-t border-line pt-4" aria-labelledby="harness-brief-values-heading">
+                <h3 id="harness-brief-values-heading" className="text-[12.5px] font-medium text-ink">Run inputs</h3>
+                {briefPlaceholders.length === 0 && <p className="text-[12px] text-ink-3">This brief template has no placeholders to fill.</p>}
+                {briefPlaceholders.map((placeholder) => (
+                  <label key={placeholder} className="block space-y-1.5 text-[12.5px] text-ink-2">
+                    <span>{placeholderLabel(placeholder)}</span>
+                    <textarea
+                      aria-label={placeholderLabel(placeholder)}
+                      className="min-h-20 w-full rounded-md border border-line-strong bg-panel px-3 py-2 text-[13px] text-ink outline-none focus:border-accent"
+                      value={briefValues[placeholder] ?? ''}
+                      onChange={(event) => {
+                        const { value } = event.currentTarget;
+                        setBriefValues((values) => ({ ...values, [placeholder]: value }));
+                      }}
+                    />
+                  </label>
+                ))}
+                {missingBriefValues.length > 0 && <p className="text-[12px] text-ink-3">Fill every run input before starting.</p>}
+              </section>
             </div>
           )}
         </section>
@@ -472,7 +817,7 @@ export default function HarnessPage() {
                 {state.live.cancelStatus === 'cancelling' ? 'Cancelling…' : 'Cancel run'}
               </Button>
             ) : selected ? (
-              <Button size="xs" onClick={() => void startLiveRun()} disabled={state.live.phase === 'starting'}>
+              <Button size="xs" onClick={() => void startLiveRun()} disabled={startBlocked}>
                 {state.live.phase === 'starting' ? 'Starting…' : 'Start harness run'}
               </Button>
             ) : null}
@@ -520,7 +865,7 @@ export default function HarnessPage() {
                   </p>
                 )}
                 {state.live.stopReason && (
-                  <p role="status" className="rounded-lg border border-line bg-raised p-3 text-[13px] text-ink-2">Stop reason: {state.live.stopReason}</p>
+                  <p role="status" className="rounded-lg border border-line bg-raised p-3 text-[13px] text-ink-2">Stop reason: {describeStopReason(state.live.stopReason, state.live.detail?.status)}</p>
                 )}
                 {state.live.cancelStatus === 'cancelled' && (
                   <p className="text-[12px] text-ink-2">The server accepted the cancel and the run settled.</p>
@@ -539,7 +884,7 @@ export default function HarnessPage() {
                     <Button
                       size="xs"
                       onClick={() => {
-                        const root = projectRoot.trim();
+                        const root = resolvedRoot;
                         const runId = state.live.runId;
                         if (!root || !runId) return;
                         dispatch({ type: 'live-read-loading', runId });
@@ -552,10 +897,11 @@ export default function HarnessPage() {
                 )}
                 {run && (
                   <>
+                    <RunSummary run={run} />
                     <h3 className="text-[13px] font-medium text-ink">Live rounds</h3>
                     <RunRounds run={run} sensorsById={sensorsById} />
                     <h3 className="text-[13px] font-medium text-ink">Live events</h3>
-                    <RunEvents events={run.events} />
+                    <RunEvents events={run.events} runStatus={run.status} />
                   </>
                 )}
               </div>
@@ -594,12 +940,12 @@ export default function HarnessPage() {
                       className={`w-full rounded-lg border p-4 text-left transition-colors ${isSelected ? 'border-accent bg-accent-wash' : 'border-line bg-raised hover:border-line-strong'}`}
                     >
                       <span className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-medium text-ink">{run.status}</span>
+                        <span className="font-medium text-ink">{runStatusLabel(run)}</span>
                         <span className="text-[11px] text-ink-3">{run.rounds.length} {run.rounds.length === 1 ? 'round' : 'rounds'}</span>
                       </span>
                       <span className="mt-1 block font-mono text-[11px] text-ink-3">{run.id}</span>
                       <span className="mt-2 grid gap-1 text-[12px] text-ink-3 sm:grid-cols-2">
-                        <span>Stop reason: {typeof stopped?.stop_reason === 'string' ? stopped.stop_reason : 'Not recorded'}</span>
+                        <span>Stop reason: {typeof stopped?.stop_reason === 'string' ? describeStopReason(stopped.stop_reason, run.status) : 'Not recorded'}</span>
                         <span>Manifest revision: {matchingManifest ? matchingManifest.revision : 'Unavailable for this manifest hash'}</span>
                         <span>Started: {run.created_at}</span>
                         <span>Finished: {run.events.find((event) => event.event_type === 'stopped')?.created_at ?? 'Not recorded'}</span>
@@ -621,8 +967,22 @@ export default function HarnessPage() {
             const sensorsById = new Map(matchingManifest?.manifest.sensors.map((sensor) => [sensor.id, sensor] as const) ?? []);
             return (
               <div className="mt-4 space-y-3" aria-label="Selected run details">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-[13px] font-medium text-ink">Run summary</h3>
+                    <RunSummary run={run} />
+                  </div>
+                  {isRunActive(run) && (
+                    <Button size="xs" onClick={() => void cancelHistoryRun()} disabled={historyCanceling}>
+                      {historyCanceling ? 'Cancelling…' : 'Cancel selected run'}
+                    </Button>
+                  )}
+                </div>
+                {historyCancelError && <p role="alert" className="text-[12px] text-err">{historyCancelError}</p>}
                 <h3 className="text-[13px] font-medium text-ink">Run rounds</h3>
                 <RunRounds run={run} sensorsById={sensorsById} />
+                <h3 className="text-[13px] font-medium text-ink">Run events and report</h3>
+                <RunEvents events={run.events} runStatus={run.status} />
               </div>
             );
           })()}
@@ -638,6 +998,79 @@ function isReadableRun(run: HarnessRun | null | undefined, id: string, root: str
     && Array.isArray(run!.rounds) && Array.isArray(run!.events);
 }
 
+function isRunActive(run: HarnessRun): boolean {
+  return run.status === 'running' && !run.events.some((event) => event.event_type === 'stopped');
+}
+
+function runStatusLabel(run: HarnessRun): string {
+  return run.status === 'running' && run.events.some((event) => event.event_type === 'stopped')
+    ? 'Finished'
+    : placeholderLabel(run.status);
+}
+
+function extractPlaceholders(template: string): string[] {
+  return [...new Set(Array.from(template.matchAll(/\{\{([^{}]*)\}\}/g), (match) => match[1].trim()))];
+}
+
+function placeholderLabel(placeholder: string): string {
+  const parts = placeholder.split(/[_.-]+/).filter(Boolean);
+  return parts.length > 0 ? parts.map((part) => `${part[0]?.toUpperCase() ?? ''}${part.slice(1)}`).join(' ') : 'Value';
+}
+
+function isValidApprovals(value: unknown): value is { manifest_hash: string; commands: HarnessApprovalCommand[] } {
+  if (typeof value !== 'object' || value === null || !('manifest_hash' in value) || !('commands' in value)) return false;
+  const candidate = value as { manifest_hash: unknown; commands: unknown };
+  return typeof candidate.manifest_hash === 'string' && Array.isArray(candidate.commands)
+    && candidate.commands.every((command) => typeof command === 'object' && command !== null
+      && 'command_id' in command && typeof command.command_id === 'string'
+      && 'decision' in command && (command.decision === null || command.decision === 'approved' || command.decision === 'denied'));
+}
+
+function describeStopReason(reason: string, runStatus?: string): string {
+  if (reason === 'passed' && runStatus !== undefined && runStatus !== 'passed') return 'Run status does not confirm success';
+  const known: Record<string, string> = {
+    passed: 'Required checks passed',
+    max_rounds: 'Maximum rounds reached',
+    run_budget: 'Run budget reached',
+    budget_exceeded: 'Cloud budget reached',
+    deadline: 'Time limit reached',
+    cancelled: 'Cancelled by the user',
+    run_failed: 'Run failed',
+    maker_failed: 'Maker failed',
+    checker_failed: 'Checker failed',
+    approval_denied: 'A command approval was denied',
+    no_progress: 'No progress was made',
+    checker_rejected: 'The checker rejected the result',
+    harness_stop: 'The harness stopped the run',
+    switch_limit: 'The model switch limit was reached',
+  };
+  return known[reason] ?? reason.replace(/_/g, ' ').replace(/^\w/, (first) => first.toUpperCase());
+}
+
+function RunSummary({ run }: { run: HarnessRun }) {
+  const stopped = run.events.find((event) => event.event_type === 'stopped');
+  const payload = typeof stopped?.payload === 'object' && stopped.payload !== null
+    ? stopped.payload as Record<string, unknown>
+    : null;
+  const reason = typeof payload?.stop_reason === 'string' ? payload.stop_reason : null;
+  const error = typeof payload?.error === 'string' ? payload.error : null;
+  const failureDetail = typeof payload?.failureDetail === 'string' ? payload.failureDetail : null;
+  // The server's `stop` event carries its sentence; without one it repeats the code.
+  const stop = run.events.find((event) => event.event_type === 'stop');
+  const why = (stop?.payload as { reason?: unknown } | null | undefined)?.reason;
+  const detail = typeof why === 'string' && why !== reason ? why : null;
+  return (
+    <div className="mt-2 space-y-1 text-[12px] text-ink-3">
+      <p>Run status: {runStatusLabel(run)}</p>
+      {reason && <p>Stop reason: {describeStopReason(reason, run.status)}</p>}
+      {!reason && run.status !== 'running' && <p>Stop reason: Not recorded</p>}
+      {detail && <p>Detail: {detail}</p>}
+      {error && <p>Server error: {error}</p>}
+      {failureDetail && <p>Failure detail: {failureDetail}</p>}
+    </div>
+  );
+}
+
 function RunRounds({ run, sensorsById }: { run: HarnessRun; sensorsById: Map<string, HarnessSensor> }) {
   if (run.rounds.length === 0) {
     return <p className="rounded-lg border border-line bg-raised p-4 text-[13px] text-ink-3">This run has no rounds recorded yet.</p>;
@@ -650,7 +1083,7 @@ function RunRounds({ run, sensorsById }: { run: HarnessRun; sensorsById: Map<str
         const outcome = statuses.length === 0 ? 'No sensor results recorded'
           : statuses.includes('failed') ? 'Failed'
             : hasNonZeroValue ? 'Non-zero sensor value'
-            : statuses.every((status) => status === 'passed') ? 'Passed'
+            : statuses.every((status) => status === 'passed') ? run.status === 'passed' ? 'Passed' : 'Checks passed; run not passed'
               : statuses.every((status) => status === 'not_applicable') ? 'Not applicable'
                 : 'Mixed sensor results';
         return (
@@ -684,7 +1117,7 @@ function RunRounds({ run, sensorsById }: { run: HarnessRun; sensorsById: Map<str
 }
 
 /** The run's own event log, in the order the server returns it. */
-function RunEvents({ events }: { events: HarnessRun['events'] }) {
+function RunEvents({ events, runStatus }: { events: HarnessRun['events']; runStatus: string }) {
   if (events.length === 0) {
     return <p className="rounded-lg border border-line bg-raised p-4 text-[13px] text-ink-3">This run has no events recorded yet.</p>;
   }
@@ -695,10 +1128,17 @@ function RunEvents({ events }: { events: HarnessRun['events'] }) {
           ? event.payload as Record<string, unknown>
           : null;
         const stopReason = typeof payload?.stop_reason === 'string' ? payload.stop_reason : null;
+        const report = event.event_type === 'maker_round' && typeof payload?.report === 'string' ? payload.report : null;
         return (
           <li key={event.id} className="rounded-lg border border-line bg-raised p-3 text-[12px]">
             <p className="font-medium text-ink">{event.event_type}</p>
-            <p className="mt-1 text-ink-3">{event.created_at}{stopReason ? ` · stop_reason: ${stopReason}` : ''}</p>
+            <p className="mt-1 text-ink-3">{event.created_at}{stopReason ? ` · Stop reason: ${describeStopReason(stopReason, runStatus)}` : ''}</p>
+            {report !== null && (
+              <div className="mt-3">
+                <p className="text-[11px] font-medium text-ink-3">Maker report</p>
+                <pre className="mt-1 whitespace-pre-wrap break-words rounded-md border border-line bg-panel p-2 text-[11px] text-ink-2">{report}</pre>
+              </div>
+            )}
           </li>
         );
       })}
