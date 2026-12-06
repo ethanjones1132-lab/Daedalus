@@ -6,7 +6,12 @@ import {
 } from "./selector-gate";
 import { renderMakerHandoff, renderSelectorSnapshot, renderSensorEvidence, type HandoffInput } from "./selector-handoff";
 import { browserDependencyReceipt, evaluateContract, receiptsFromSensors, type CheckReceipt, type TaskContract } from "./selector-contract";
-import { fingerprintTextFiles, runBrowserInteractionVerifier } from "./selector-verify";
+import {
+  fingerprintTextFiles,
+  runBrowserInteractionVerifier,
+  type BrowserRuntimeInput,
+  type BrowserRuntimeReceipts,
+} from "./selector-verify";
 
 export const MAX_ATTACHMENTS = 4;
 export const MIN_ATTACHMENT_MS = 60_000;
@@ -42,6 +47,8 @@ export interface SelectorLoopInput {
   onProgress?(line: string): Promise<void> | void;
   contract?: TaskContract;
   browserFiles?: () => ReadonlyArray<{ path: string; text: string }>;
+  /** Test seam shared with the immediate write feedback; production uses the same runtime verifier. */
+  browserVerifier?: (input: BrowserRuntimeInput) => Promise<BrowserRuntimeReceipts>;
   provenBasenames?: () => string[];
   /** Remaining time kept for checks. A new harness is not started inside this window. */
   finalizationReserveMs?: number;
@@ -279,7 +286,8 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       browserReceipts.push(dependencies);
       await emitCheck(`Browser dependencies · ${dependencies.outcome} · ${dependencies.evidenceRef}`);
       await emitCheck("Browser interaction · running in an isolated local Chromium session.");
-      const runtime = await runBrowserInteractionVerifier({
+      const verify = input.browserVerifier ?? runBrowserInteractionVerifier;
+      const runtime = await verify({
         files: browserFiles,
         fingerprint,
         signal: input.signal,

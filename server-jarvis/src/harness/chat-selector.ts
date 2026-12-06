@@ -97,6 +97,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     ...(artifact ? { artifact } : {}),
     ...(contract ? { contract } : {}),
     ...(browserFiles ? { browserFiles } : {}),
+    ...(input.browserVerifier ? { browserVerifier: input.browserVerifier } : {}),
     provenBasenames: () => [...proven],
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
