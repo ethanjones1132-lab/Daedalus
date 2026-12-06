@@ -339,13 +339,20 @@ function persistSelectorHandoff(
   journal: TurnJournal | undefined,
   selected: SelectorLoopResult,
   text: string,
+  verifiedEntry?: string,
 ): string {
   const handoff = input.handoff;
   if (!handoff) return text;
   const checkpoint = journal?.checkpoint();
-  const observed = (checkpoint?.effects ?? [])
-    .filter((effect) => effect.afterSha256)
-    .map((effect) => ({ path: effect.path, sha256: effect.afterSha256! }));
+  // Keep the last effect for each file in the handoff. The journal retains each edit.
+  const latestEffects = new Map((checkpoint?.effects ?? []).map(effect => [
+    path.resolve(input.workspace, effect.path), effect,
+  ]));
+  const observed = [...latestEffects.values()].flatMap(effect =>
+    effect.afterSha256 ? [{ path: effect.path, sha256: effect.afterSha256 }] : []);
+  const unverified = selected.subtype === "partial" ? observed.filter(file =>
+    !verifiedEntry || path.relative(path.resolve(input.workspace, verifiedEntry), path.resolve(input.workspace, file.path)) !== "",
+  ).map(file => file.path) : [];
   const explicitMissing = inputMissingFromText(selected.text);
   if (selected.subtype === "partial" && !input.files && deriveBrowserContract(input.message)) {
     const snapshot = diskBrowserFiles(input.workspace);
@@ -378,7 +385,7 @@ function persistSelectorHandoff(
       ? { prompt: metrics.promptTokens, completion: metrics.completionTokens }
       : "unavailable" as const,
     missing,
-    unverified: selected.subtype === "partial" ? observed.map(file => file.path) : [],
+    unverified,
   };
   try {
     recordWorkHandoff(record);
