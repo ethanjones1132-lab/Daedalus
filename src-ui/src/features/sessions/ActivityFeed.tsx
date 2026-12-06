@@ -35,33 +35,33 @@ export function ModelOutputPanel({
   item: Extract<ActivityItem, { kind: 'model_output' }>;
   isActive: boolean;
 }) {
-  const [open, setOpen] = useState(true);
+  const [expanded, setExpanded] = useState<boolean | null>(null);
+  const open = expanded ?? isActive;
   const contentRef = useRef<HTMLPreElement>(null);
   const modelLabel = /qwen/i.test(item.model ?? '') ? 'Qwen' : item.model?.trim() || 'Local model';
   const label = `${modelLabel} · ${item.channel === 'reasoning' ? 'thinking' : 'response'}`;
 
-  useEffect(() => {
-    if (isActive) setOpen(true);
-  }, [isActive]);
   useLayoutEffect(() => {
     const node = contentRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [item.text]);
+  }, [item.text, open]);
 
   return (
     <section aria-label={label} data-model-output-panel="true" className="overflow-hidden rounded-[10px] border border-accent-line bg-surface">
       <button
         type="button"
-        onClick={() => setOpen((value) => isActive || !value)}
-        aria-expanded={isActive || open}
+        onClick={() => setExpanded(!open)}
+        aria-expanded={open}
+        aria-label={label}
         className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-hover"
       >
-        <ChevronRight aria-hidden="true" className={cn('size-3.5 shrink-0 text-ink-4 transition-transform', (isActive || open) && 'rotate-90')} />
-        <span className="text-[12px] font-semibold text-ink">{label}</span>
+        <ChevronRight aria-hidden="true" className={cn('size-3.5 shrink-0 text-ink-4 transition-transform', open && 'rotate-90')} />
+        <span className="shrink-0 text-[12px] font-semibold text-ink">{label}</span>
         {isActive && <StatusDot tone="accent" live />}
-        <span className="ml-auto font-mono text-[10px] text-ink-4 tabular">{item.text.length.toLocaleString()} chars</span>
+        {!open && <span className="min-w-0 truncate font-mono text-[11px] text-ink-3">{item.text.trimEnd().slice(-120)}</span>}
+        <span className="ml-auto shrink-0 font-mono text-[10px] text-ink-4 tabular">{item.text.length.toLocaleString()} chars</span>
       </button>
-      {(isActive || open) && (
+      {open && (
         <pre
           ref={contentRef}
           data-model-output-text="true"

@@ -199,8 +199,8 @@ export function TurnMessage({
         )}
         {modelOutputItems.length > 0 && (
           <div className="mt-3 space-y-2" aria-label="Local model output">
-            {modelOutputItems.map((item) => (
-              <ModelOutputPanel key={item.id} item={item} isActive={modelOutputActive} />
+            {modelOutputItems.map((item, index) => (
+              <ModelOutputPanel key={item.id} item={item} isActive={modelOutputActive && index === modelOutputItems.length - 1} />
             ))}
           </div>
         )}
