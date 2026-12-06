@@ -141,6 +141,49 @@ describe("Inkling maker tool loop", () => {
       .toMatchObject({ target: "game.js", ok: true, changed: true, summary: "Changed game.js." });
   });
 
+  test("browser feedback follows a settled large HTML write without instructing a full reread", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const content = "x".repeat(9_967);
+    const write = { action: "tool_call", tool: "write_file", arguments: { path: "index.html", content } };
+    let feedbackCall: { path: string; budgetMs: number } | undefined;
+    const maker = await runInklingMaker({
+      prompt: "Create a playable browser game", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, now: () => 0, workDeadlineAt: 12_000,
+      browserWriteFeedback: async (path, budgetMs) => {
+        feedbackCall = { path, budgetMs };
+        return "Browser check after index.html: Interaction: fail (No visible page state changed after real input). Repair with a focused edit.";
+      },
+      tools: [{
+        definition: {
+          name: "write_file", description: "write",
+          parameters: { type: "object", properties: {
+            path: { type: "string" }, content: { type: "string" },
+          }, required: ["path", "content"] },
+        },
+        execute: async () => ({ ok: true, changed: true, path: "index.html", output: "Wrote 1 line to index.html" }),
+      }],
+      recordEvent: () => {},
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        const reply = requests.length === 1 ? write : finish;
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
+      },
+    });
+
+    expect(maker.ok).toBe(true);
+    expect(feedbackCall).toEqual({ path: "index.html", budgetMs: 11_250 });
+    const history = requests[1]!.messages as Array<{ role: string; content: string }>;
+    const assistant = history.find((message) => message.role === "assistant")!;
+    expect(assistant.content).toContain("9,967 bytes");
+    expect(assistant.content).toContain("browser feedback");
+    expect(assistant.content).not.toContain("call read_file");
+    const writeResult = history.map((message) => {
+      try { return JSON.parse(message.content) as { tool_result?: string; output?: string }; }
+      catch { return undefined; }
+    }).find((message) => message?.tool_result === "write_file");
+    expect(writeResult?.output).toContain("No visible page state changed");
+  });
+
   test("small and failed writes keep their original action payload in model history", async () => {
     for (const scenario of [
       { name: "small success", content: "short", ok: true, changed: true },

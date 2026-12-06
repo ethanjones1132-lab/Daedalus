@@ -9,7 +9,8 @@ import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import { runSelectorLoop, type SelectorLoopResult } from "./selector-loop";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { createTurnJournal, projectWorkHandoff, recordWorkHandoff, type TurnJournal } from "./selector-checkpoints";
-import { deriveBrowserContract, deriveContract, missingBrowserDependencies } from "./selector-contract";
+import { browserDependencyReceipt, deriveBrowserContract, deriveContract, missingBrowserDependencies, type CheckReceipt } from "./selector-contract";
+import { fingerprintTextFiles, runBrowserInteractionVerifier, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-verify";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
 import { HarnessStore, serverStateDbPath } from "./store";
 import type { HarnessMakerActivityEvent } from "./inkling-maker";
@@ -34,6 +35,8 @@ export interface ChatSelectorInput {
   onProgress?: (line: string) => Promise<void> | void;
   files?: WorkspaceFiles;
   fetch?: typeof fetch;
+  /** Test seam for the isolated verifier; production uses the shared browser runtime. */
+  browserVerifier?: (input: BrowserRuntimeInput) => Promise<BrowserRuntimeReceipts>;
   now?: () => number;
   flags?: Partial<SelectorTrialFlags>;
   sessionId?: string;
@@ -76,6 +79,12 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     ...(plan.artifactPath ? { artifactPath: plan.artifactPath } : {}),
     requiredVerifierIds: plan.requiredIds,
   }) : undefined;
+  const browserFiles = contract?.requirements.some((item) => item.verifierIds.includes("browser_interaction"))
+    ? () => input.files ? input.files.files().slice(0, 500).flatMap((file) => {
+        const text = input.files?.read(file);
+        return typeof text === "string" && text.length <= 200_000 ? [{ path: file, text }] : [];
+      }) : diskBrowserFiles(input.workspace)
+    : undefined;
   const reserve = input.finalizationReserveMs;
   try {
     const selected = await runSelectorLoop({
@@ -87,12 +96,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     requiredIds: plan.requiredIds,
     ...(artifact ? { artifact } : {}),
     ...(contract ? { contract } : {}),
-    ...(contract?.requirements.some((item) => item.verifierIds.includes("browser_interaction")) ? {
-      browserFiles: () => input.files ? input.files.files().slice(0, 500).flatMap((file) => {
-        const text = input.files?.read(file);
-        return typeof text === "string" && text.length <= 200_000 ? [{ path: file, text }] : [];
-      }) : diskBrowserFiles(input.workspace),
-    } : {}),
+    ...(browserFiles ? { browserFiles } : {}),
     provenBasenames: () => [...proven],
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
@@ -158,6 +162,20 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           ...(flags.stableCache ? { stableCache: true } : { stableCache: false }),
           ...(flags.readBundle ? { readBundle: true } : {}),
           ...(reserve !== undefined ? { workDeadlineAt: () => (input.liveDeadlineAt?.() ?? deadlineAt) - reserve } : {}),
+          ...(browserFiles ? {
+            browserWriteFeedback: async (entryPath: string, budgetMs: number) => {
+              const currentFiles = browserFiles();
+              const fingerprint = fingerprintTextFiles(currentFiles);
+              const dependencies = browserDependencyReceipt(currentFiles, fingerprint);
+              await recordCheck("Browser interaction · running after " + entryPath + " settled in an isolated local Chromium session.");
+              await recordCheck(`Browser dependencies · ${dependencies.outcome} · ${dependencies.evidenceRef}`);
+              const verify = input.browserVerifier ?? runBrowserInteractionVerifier;
+              const runtime = await verify({ files: currentFiles, fingerprint, signal: input.signal, budgetMs });
+              await recordCheck(`Browser entry · ${runtime.entry.outcome} · ${runtime.entry.evidenceRef}`);
+              await recordCheck(`Browser interaction · ${runtime.interaction.outcome} · ${runtime.interaction.evidenceRef}`);
+              return renderBrowserWriteFeedback(entryPath, dependencies, runtime);
+            },
+          } : {}),
           onActivity: async (event) => {
             await input.onActivity?.(event);
             recordMakerActivity(journal, event, attachment);
@@ -373,6 +391,24 @@ function inputMissingFromText(text: string): string[] {
     .map((match) => match[1]?.trim())
     .filter((item): item is string => Boolean(item));
   return [...new Set([...explicit, ...reported])].slice(0, 10);
+}
+
+function renderBrowserWriteFeedback(
+  entryPath: string,
+  dependencies: CheckReceipt,
+  runtime: BrowserRuntimeReceipts,
+): string {
+  const checks = [
+    ["Dependencies", dependencies],
+    ["Entry", runtime.entry],
+    ["Interaction", runtime.interaction],
+  ] as const;
+  const summary = checks.map(([label, receipt]) => `${label}: ${receipt.outcome} (${receipt.evidenceRef || "no evidence"})`).join("; ");
+  const passed = checks.every(([, receipt]) => receipt.outcome === "pass" && receipt.fresh);
+  const guidance = passed
+    ? "If every requested behavior is already present, finish with a concise report; otherwise continue only with remaining brief items. Final browser verification still runs before completion."
+    : "Repair the concrete issue in this evidence with a focused edit. Read only a relevant range if needed; do not reread the full HTML by default. Final browser verification still decides completion.";
+  return Array.from(`Browser check after ${entryPath}: ${summary}. ${guidance}`).slice(0, 1_400).join("");
 }
 
 function withLandedChanges(text: string, journal: TurnJournal | undefined): string {

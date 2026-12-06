@@ -128,6 +128,8 @@ interface InklingMakerInput {
   /** Best-effort user-facing progress; receives no raw reasoning or tool output. */
   onActivity?: HarnessMakerActivityCallback;
   onModelOutput?: (snapshot: LocalModelOutput) => Promise<void> | void;
+  /** Browser-build feedback for a changed index.html, before the maker's next request. */
+  browserWriteFeedback?: (path: string, budgetMs: number) => Promise<string | undefined>;
   request?: HarnessMakerRequest;
   appRunsChecks?: boolean;
   audit?: boolean;
@@ -446,13 +448,16 @@ function successfulLargeWriteReceipt(
   args: unknown,
   result: { ok: boolean; changed?: boolean },
   target: string | undefined,
+  readBackGuidance = true,
 ): string | undefined {
   if (name !== "write_file" || !result.ok || result.changed !== true || !target || !isObject(args) || typeof args.content !== "string") {
     return undefined;
   }
   const bytes = Buffer.byteLength(args.content, "utf8");
   if (bytes <= LARGE_WRITE_HISTORY_BYTES) return undefined;
-  return `write_file saved ${target} (${bytes.toLocaleString("en-US")} bytes). The file is available to inspect with read_file; call read_file with path "${target}" to read its current contents.`;
+  return readBackGuidance
+    ? `write_file saved ${target} (${bytes.toLocaleString("en-US")} bytes). The file is available to inspect with read_file; call read_file with path "${target}" to read its current contents.`
+    : `write_file saved ${target} (${bytes.toLocaleString("en-US")} bytes). Use the browser feedback in the tool result to guide any focused repair.`;
 }
 
 function addMetric(total: number | null, value: number | undefined): number | null {
@@ -815,7 +820,25 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         }
       }
       const resultTarget = safeActivityTarget(result.path) ?? requestedTarget;
-      const writeReceipt = successfulLargeWriteReceipt(name, args, result, resultTarget);
+      if (name === "write_file" && result.ok && result.changed === true &&
+        resultTarget && /(?:^|\/)index\.html$/i.test(resultTarget) && input.browserWriteFeedback) {
+        const clock = input.now ?? Date.now;
+        const workDeadline = typeof input.workDeadlineAt === "function" ? input.workDeadlineAt() : input.workDeadlineAt;
+        const remainingMs = workDeadline === undefined ? 12_000 : Math.max(0, workDeadline - clock());
+        const budgetMs = Math.min(12_000, remainingMs - 750);
+        if (budgetMs >= 10_000) {
+          try {
+            const feedback = await input.browserWriteFeedback(resultTarget, budgetMs);
+            if (feedback?.trim()) result.output += "\n\n" + boundedActivityText(feedback, 1_500);
+          } catch {
+            result.output += "\n\nBrowser feedback could not be completed. Continue from available evidence; final browser verification is still required.";
+          }
+        } else {
+          result.output += "\n\nBrowser feedback was skipped to preserve the remaining work and final-check time. Do not claim browser verification; final verification is still required.";
+        }
+      }
+      const browserFeedbackAvailable = Boolean(input.browserWriteFeedback) && /(?:^|\/)index\.html$/i.test(resultTarget ?? "");
+      const writeReceipt = successfulLargeWriteReceipt(name, args, result, resultTarget, !browserFeedbackAvailable);
       if (writeReceipt && actionMessageIndex !== undefined) {
         messages[actionMessageIndex] = { role: "assistant", content: writeReceipt };
       }

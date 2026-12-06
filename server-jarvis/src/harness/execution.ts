@@ -832,7 +832,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     return batch;
   };
 
-  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, onActivity, onModelOutput, stableCache, readBundle, workDeadlineAt }) => {
+  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle, workDeadlineAt }) => {
     const readOnly = read_only === true;
     const local = localMakerFor(manifest, signal);
     const batch = latestChecks.get(manifest);
@@ -855,6 +855,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
         backend: config.llama_cpp, prompt, round, signal,
         ...(onActivity ? { onActivity } : {}),
         ...(onModelOutput ? { onModelOutput } : {}),
+        ...(browserWriteFeedback ? { browserWriteFeedback } : {}),
         ...(chat_authority ? { appRunsChecks: true, stopOnWriteDenial: true } : {}),
         ...(readOnly && audit ? { audit: true } : {}),
         ...(profile ? { profile } : {}),

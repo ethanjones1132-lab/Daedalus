@@ -92,6 +92,8 @@ export interface HarnessMakerInput {
   chat_authority?: boolean;
   onModelOutput?: (snapshot: import("./inkling-maker").LocalModelOutput) => void | Promise<void>;
   onActivity?: (event: import("./inkling-maker").HarnessMakerActivityEvent) => void | Promise<void>;
+  /** Browser-build feedback after a changed index.html settles, before the next maker request. */
+  browserWriteFeedback?: (path: string, budgetMs: number) => Promise<string | undefined>;
   /** Scoped tool receipts used for artifact read-back in a chat turn. */
   onFileEvidence?: (kind: "read" | "write", file: ContentFingerprint) => void;
   onWriteIntent?: import("../tool-runtime").ExecutionContext["onWriteIntent"];
