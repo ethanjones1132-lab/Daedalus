@@ -431,6 +431,9 @@ function toolActivitySummary(
 ): string {
   if (refusalReason) return `Tool call refused (${refusalReason}).`;
   if (!result.ok) {
+    const invalidHunks = result.output.match(/Hunks ([0-9, ]+) need a unique exact match/i);
+    if (invalidHunks && name === "multi_edit") return `No changes. Hunks ${invalidHunks[1]} need a unique exact match in the current file.`;
+    if (/has not been read yet/i.test(result.output)) return "The current file must be read before editing.";
     const detail = /not found|no match|does not match/i.test(result.output) && MUTATING_TOOLS.has(name)
       ? "The edit could not match the current file." : /multiple matches|not unique|ambiguous/i.test(result.output)
       ? "The edit matched more than one location." : undefined;
@@ -589,6 +592,11 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         throw error;
       }
     };
+    // Keep code and exact-match edits from cycling through unlikely tokens.
+    // Other harnesses retain their existing decoding profile.
+    const sampling = input.browserWriteFeedback
+      ? { temperature: 0.4, top_p: 0.95, top_k: 40, min_p: 0 }
+      : { temperature: 1, top_p: 1, top_k: 0, min_p: 0 };
     const normalFormat = responseFormat(tools, input.audit);
     let inspectionsAfterBrowserFailure: number | undefined;
     const messages: Message[] = [
@@ -669,7 +677,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             model: backend.model, messages, response_format: format, stream: true, stream_options: { include_usage: true }, timings_per_token: true, cache_prompt: true,
             max_tokens: outputTokens, reasoning_budget_tokens: reasoningTokens, reasoning_effort: effort,
             chat_template_kwargs: { reasoning_effort: effort },
-            temperature: 1, top_p: 1, top_k: 0, min_p: 0,
+            ...sampling,
           }),
         });
         response = tracked.response;
@@ -716,7 +724,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             model: backend.model, messages, response_format: format, stream: true, stream_options: { include_usage: true }, timings_per_token: true, cache_prompt: true,
             max_tokens: outputTokens, reasoning_budget_tokens: reasoningTokens, reasoning_effort: "high",
             chat_template_kwargs: { reasoning_effort: "high" },
-            temperature: 1, top_p: 1, top_k: 0, min_p: 0,
+            ...sampling,
           }),
         }, fallbackAttempt);
         response = tracked.response;
@@ -738,7 +746,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
               model: backend.model, messages, response_format: format, stream: true, stream_options: { include_usage: true }, timings_per_token: true, cache_prompt: true,
               max_tokens: phase.output, reasoning_budget_tokens: phase.reasoning, reasoning_effort: legacyEffort,
               chat_template_kwargs: { reasoning_effort: legacyEffort },
-              temperature: 1, top_p: 1, top_k: 0, min_p: 0,
+              ...sampling,
             }),
           }, fallbackAttempt);
           response = tracked.response;

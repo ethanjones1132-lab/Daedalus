@@ -184,6 +184,7 @@ describe("Inkling maker tool loop", () => {
     expect(choices(2)).toContain("read_file");
     expect(choices(3)).not.toContain("read_file");
     expect(choices(3)).toContain("write_file");
+    expect(requests[0]).toMatchObject({ temperature: 0.4, top_k: 40 });
     expect(feedbackCall).toEqual({ path: "index.html", budgetMs: 11_250 });
     const history = requests[1]!.messages as Array<{ role: string; content: string }>;
     const assistant = history.find((message) => message.role === "assistant")!;

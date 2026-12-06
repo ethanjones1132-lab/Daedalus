@@ -200,7 +200,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
                       const offset = first + i === location.line ? Math.max(0, location.column - 120) : 0;
                       return (first + i) + " | " + line.slice(offset, offset + 260);
                     });
-                    return { repairNeeded: true, text: feedback + "\nCurrent source near the browser error: " + JSON.stringify(context) };
+                    return { repairNeeded: true, text: feedback + "\nCurrent source near the browser error: " + JSON.stringify(context) +
+                      `\nIf this file needs a tool read before editing, read_file at offset ${Math.max(1, location.line - 4)} with limit 9. Use one edit_file call for this specific failure, then recheck before any unrelated change.` };
                   }
                 }
                 const entry = currentFiles.find(file => file.path === entryPath);
