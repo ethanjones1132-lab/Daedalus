@@ -83,6 +83,7 @@ describe("isolated browser runtime verifier", () => {
     expect(receipts.interaction.outcome).toBe("fail");
     expect(receipts.interaction.evidenceRef).toContain("Browser captured a page error");
     expect(receipts.interaction.evidenceRef).toContain("intentional-page-error");
+    expect(receipts.errorSource).toMatchObject({ path: "index.html", line: expect.any(Number) });
   }, 20_000);
 
   test.skipIf(!hasInstalledBrowser())("external project dependencies are blocked and cannot certify interaction", async () => {

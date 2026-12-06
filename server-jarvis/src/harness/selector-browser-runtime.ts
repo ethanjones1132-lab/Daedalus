@@ -25,6 +25,7 @@ export interface BrowserProjectFile {
 export interface BrowserRuntimeReceipts {
   entry: CheckReceipt;
   interaction: CheckReceipt;
+  errorSource?: { path: string; line: number; column: number };
 }
 
 export interface BrowserRuntimeInput {
@@ -550,17 +551,30 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
     const target = await createPageTarget(port, Math.min(2_000, deadline - Date.now()));
     cdp = await openCdpSocket(target.webSocketDebuggerUrl, Math.min(2_000, deadline - Date.now()), deadline);
 
-    const pageErrors: string[] = [];
+    const pageErrors: { text: string; source?: BrowserRuntimeReceipts["errorSource"] }[] = [];
     let blockedRequests = 0;
     let failedResources = 0;
     const allowedOrigin = origin;
     cdp.on("Runtime.exceptionThrown", (params) => {
-      const details = params.exceptionDetails as { text?: unknown; exception?: { description?: unknown } } | undefined;
-      if (pageErrors.length < MAX_ERRORS) pageErrors.push(boundedError(details?.exception?.description ?? details?.text));
+      if (pageErrors.length >= MAX_ERRORS) return;
+      const details = params.exceptionDetails as { text?: string; url?: string; lineNumber?: number;
+        columnNumber?: number; exception?: { description?: string } } | undefined;
+      const message = boundedError(details?.exception?.description ?? details?.text);
+      let source: BrowserRuntimeReceipts["errorSource"];
+      if (details?.url && Number.isInteger(details.lineNumber)) {
+        try {
+          const url = new URL(details.url);
+          const file = decodeURIComponent(url.pathname.slice(1)) || snapshot.entry;
+          if (url.origin === origin && file && snapshot.files.has(file)) {
+            source = { path: file, line: details.lineNumber! + 1, column: (details.columnNumber ?? 0) + 1 };
+          }
+        } catch { /* Missing or external locations have no workspace source. */ }
+      }
+      pageErrors.push({ text: message, source });
     });
     cdp.on("Log.entryAdded", (params) => {
       const entry = params.entry as { level?: unknown; source?: unknown; text?: unknown } | undefined;
-      if (entry?.level === "error" && entry.source !== "network" && pageErrors.length < MAX_ERRORS) pageErrors.push(boundedError(entry.text));
+      if (entry?.level === "error" && entry.source !== "network" && pageErrors.length < MAX_ERRORS) pageErrors.push({ text: boundedError(entry.text) });
     });
     cdp.on("Network.loadingFailed", () => { failedResources++; });
     cdp.on("Network.responseReceived", (params) => {
@@ -647,7 +661,7 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
     const error = pageErrors[0];
     const outcome: CheckReceipt["outcome"] = error || blockedRequests > 0 || failedResources > 0 || !changedBy ? "fail" : "pass";
     const detail = error
-      ? `Browser captured a page error: ${error}`
+      ? `Browser captured a page error: ${error.text}${error.source ? ` at ${error.source.path}:${error.source.line}:${error.source.column}` : ""}`
       : blockedRequests > 0
         ? `Browser blocked ${blockedRequests} non-local network request(s); interaction is not accepted offline.`
         : failedResources > 0
@@ -655,7 +669,7 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
           : changedBy ?? "No visible page state changed after real pointer and keyboard input.";
     const interactionReceipt = receipt("browser_interaction", "R-interaction", input.fingerprint, outcome,
       `${detail}; blocked=${blockedRequests}; resourceErrors=${Math.min(failedResources, 99)}.`);
-    return { entry: entryReceipt, interaction: interactionReceipt };
+    return { entry: entryReceipt, interaction: interactionReceipt, ...(error?.source ? { errorSource: error.source } : {}) };
   } catch (error) {
     const reason = input.signal?.aborted
       ? "Browser check was cancelled; interaction is unverified."

@@ -125,6 +125,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       url: choiceUrl(input.baseUrl),
       model: input.model,
       system: SELECTOR_SYSTEM,
+      ...(input.sessionId ? { session_id: input.sessionId } : {}),
+      ...(input.turnId ? { run_id: input.turnId } : {}),
       onUsage: async (usage) => {
         const requestKey = "selector:" + ++selectorCalls;
         journal?.record({ kind: "maker_activity", eventKey: requestKey, payload: {
@@ -188,6 +190,19 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               }
               const feedback = renderBrowserWriteFeedback(entryPath, dependencies, runtime);
               if (runtime.interaction.outcome === "fail") {
+                const location = runtime.errorSource;
+                if (location) {
+                  const file = currentFiles.find(item => item.path === location.path);
+                  const lines = file?.text.split(/\r?\n/);
+                  if (lines && location.line <= lines.length) {
+                    const first = Math.max(1, location.line - 1);
+                    const context = lines.slice(first - 1, location.line + 1).map((line, i) => {
+                      const offset = first + i === location.line ? Math.max(0, location.column - 120) : 0;
+                      return (first + i) + " | " + line.slice(offset, offset + 260);
+                    });
+                    return { repairNeeded: true, text: feedback + "\nCurrent source near the browser error: " + JSON.stringify(context) };
+                  }
+                }
                 const entry = currentFiles.find(file => file.path === entryPath);
                 if (entry) {
                   const names = [...entry.text.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)].map(match => match[1]);
