@@ -693,7 +693,11 @@ export function composeEvidenceFallbackAnswer(state: PipelineStageState): string
   const calls = allCalls.filter(
     (c) => !c.is_error && c.output.trim().length > 0 && !isDuplicateToolDeflection(c),
   );
-  const lastCheck = allCalls.filter(isCheckCommandRecord).at(-1);
+  const lastCheckIndex = allCalls.findLastIndex(isCheckCommandRecord);
+  const lastCheck = lastCheckIndex >= 0 ? allCalls[lastCheckIndex] : undefined;
+  const editedAfterCheck = lastCheckIndex >= 0 && allCalls.slice(lastCheckIndex + 1).some(
+    (call) => !call.is_error && WRITE_EFFECT_TOOLS.has(call.name),
+  );
   const writes = allCalls.filter((call) => !call.is_error && WRITE_EFFECT_TOOLS.has(call.name));
   // Names only: what was inspected is useful, the raw bodies are not an answer.
   const inspected = [...new Set(calls
@@ -708,7 +712,7 @@ export function composeEvidenceFallbackAnswer(state: PipelineStageState): string
       ? `${writes.length} successful write operation(s); no path was recorded`
       : "no successful workspace changes were recorded";
   const checkSummary = lastCheck
-    ? `${checkLabel(lastCheck)} — ${lastCheck.is_error ? "failed" : "passed"}`
+    ? `${checkLabel(lastCheck)} — ${lastCheck.is_error ? "failed" : "passed"}${editedAfterCheck ? ", before a later edit" : ""}`
     : "none recorded";
   return [
     "No complete assistant summary is available, so this status is based on recorded tool results.",
@@ -738,7 +742,10 @@ function isCheckCommandRecord(call: ToolCallRecord): boolean {
 
 function checkLabel(call: ToolCallRecord): string {
   const command = String((call.arguments as Record<string, unknown> | undefined)?.command ?? "");
-  const pythonTest = command.match(/\bpython(?:3)?\s+([^\s;&|]+)/i)?.[1];
+  // Skip interpreter flags. `python -m unittest` used to be labeled `-m`.
+  const pythonModule = command.match(/\bpython(?:3)?(?:\s+-[A-Za-z]\S*)*\s+-m\s+([^\s;&|]+)/i)?.[1];
+  if (pythonModule) return pythonModule.split(/[\\/]/).at(-1) ?? "Python test command";
+  const pythonTest = command.match(/\bpython(?:3)?(?:\s+-[A-Za-z]\S*)*\s+([^\s;&|-][^\s;&|]*)/i)?.[1];
   if (pythonTest) return pythonTest.split(/[\\/]/).at(-1) ?? "Python test command";
   const known = command.match(/\b(?:bun(?:x)?\s+test|pytest|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|cargo\s+(?:check|test|build)|go\s+(?:test|build)|tsc(?:\s+--noEmit)?|eslint|ruff|mypy)\b/i)?.[0];
   return known ?? "check command";
@@ -4880,11 +4887,10 @@ export class PipelineExecutor {
     /** True when applyInsufficientVerdict blocked the active item. */
     itemBackstopped: boolean;
   }> {
-    const reviewerPrompt = stageSystemPrompt(
-      "reviewer",
-      options,
-      getToolsForMode("reviewer", this.runtime.listTools(), profile),
-    );
+    // The reviewer call below does not pass tools. Advertising the read-only
+    // set made the model role-play tool calls and invent file listings
+    // (2026-12-05 T1/T2). The prompt must match the call.
+    const reviewerPrompt = stageSystemPrompt("reviewer", options, []);
     const boundedRequest = truncateToTokenBudget(request, 1_000);
     const boundedPlanSummary = truncateToTokenBudget(planSummary, 1_000);
     const boundedExecutorSummary = truncateToTokenBudget(executorSummary, 3_000);

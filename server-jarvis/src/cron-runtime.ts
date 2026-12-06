@@ -1,3 +1,4 @@
+import { jarvisStateRoot } from "./state-root";
 // ═══════════════════════════════════════════════════════════════
 // ── P2B-01: Cron Runtime Adapter ──
 // ═══════════════════════════════════════════════════════════════
@@ -187,7 +188,7 @@ async function executeWithTimeout(
 }
 
 function evidenceDir(cfg: JarvisConfig): string {
-  const base = cfg.jarvis_path?.trim() || join(homedir(), ".openclaw", "jarvis");
+  const base = cfg.jarvis_path?.trim() || jarvisStateRoot();
   return join(base, "cron-evidence");
 }
 

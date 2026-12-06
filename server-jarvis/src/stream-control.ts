@@ -163,6 +163,17 @@ export function collectTerminalEvents<T extends StreamTerminalEvent>(events: T[]
   return terminal ? [terminal] : [];
 }
 
+/** A Bun body abort says only that the operation was aborted. The flags say why. */
+export function classifyBodyAbort(input: {
+  cancelled: boolean;
+  turnBudget: boolean;
+  semanticSeen: boolean;
+}): "cancelled" | "turn_budget" | "stalled" {
+  if (input.cancelled) return "cancelled";
+  if (input.turnBudget) return "turn_budget";
+  return "stalled";
+}
+
 /** Resolve concurrent reader-stop signals once, with model timeout precedence. */
 export function resolveReadStopReason(options: {
   firstTokenTimedOut: boolean;

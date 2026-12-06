@@ -124,6 +124,7 @@ export function formatTurnReason(reason: string | undefined): string | undefined
     repetition_detected: 'the answer repeated an earlier one without new evidence',
     verification_failed: 'verification failed',
     write_unverified: 'the write could not be verified',
+    readback_verified: 'the written data file was read back',
   };
   return known[reason] ?? reason.replace(/_/g, ' ');
 }

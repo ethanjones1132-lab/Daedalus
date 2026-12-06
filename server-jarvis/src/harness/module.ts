@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { HarnessSensorBatch } from "./controller";
 import { planner } from "./harnesses/planner";
 import { retry } from "./harnesses/retry";
+import { verify } from "./harnesses/verify";
 import { worker } from "./harnesses/worker";
 
 export interface RunBudget { max_rounds: number; max_ms: number; max_cloud_usd: number }
@@ -94,3 +95,4 @@ export function getHarness(id: string): RegisteredHarness {
 registerHarness(worker);
 registerHarness(planner);
 registerHarness(retry);
+registerHarness(verify);

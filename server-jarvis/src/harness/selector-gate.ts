@@ -1,0 +1,334 @@
+import type { HarnessSensorBatch } from "./controller";
+import type { HarnessModule } from "./module";
+
+const QUESTION = /^(what|why|how|when|where|who|explain|describe|summarize)\b/i;
+const EXPLICIT_WORK = /\b(fix|implement|audit|refactor|edit|create|change|update|broken|failing|failed)\b|\brun\s+the\s+tests\b/i;
+const WRITE_REQUEST = /^(?:please\s+)?write\b/i;
+const FILE_REFERENCE = /\b[\w-]+\.[a-z][\w-]*\b|\b(?:file|workspace|project|repo)\b/i;
+
+/** A conservative work cue. A path, or the word "test" alone, does not qualify. */
+export function isSelectorWork(message: string): boolean {
+  const text = message.trim();
+  if (!text || QUESTION.test(text)) return false;
+  return EXPLICIT_WORK.test(text) || (WRITE_REQUEST.test(text) && FILE_REFERENCE.test(text));
+}
+
+const ARTIFACT_REQUEST = /\b(?:build|remake|make|create)\b[\s\S]{0,160}\b(?:game|app|application|page|site|browser)\b|\bdeliver\b[\s\S]{0,80}\b(?:it|game|app|page)\b/i;
+const CONTINUATION = /^(?:please\s+)?(?:continue|resume|keep going|carry on)\b/i;
+
+export interface UnfinishedWork {
+  workId: string;
+  objective: string;
+  workspace: string;
+}
+
+export interface RouteDecisionInput {
+  message: string;
+  eligible: boolean;
+  explicitMode: "direct" | "orchestrated";
+  workspace: string;
+  unfinished?: UnfinishedWork | null;
+  readOnlyPermission?: boolean;
+}
+
+export interface RouteDecision {
+  route: "selector" | "direct";
+  reason: string;
+  objective: string | null;
+  readOnly: boolean;
+  workId: string | null;
+}
+
+function isArtifactRequest(message: string): boolean {
+  return ARTIFACT_REQUEST.test(message);
+}
+
+function scopedUnfinished(input: RouteDecisionInput): UnfinishedWork | undefined {
+  const work = input.unfinished;
+  if (!work?.objective.trim() || !work.workId.trim()) return undefined;
+  const same = process.platform === "win32"
+    ? work.workspace.toLowerCase() === input.workspace.toLowerCase()
+    : work.workspace === input.workspace;
+  return same ? work : undefined;
+}
+
+/**
+ * Chat route for one message. Questions stay direct. A continuation resumes
+ * only the unfinished objective bound to this workspace. Any other work
+ * request starts its own objective.
+ */
+export function decideWorkspaceRoute(input: RouteDecisionInput): RouteDecision {
+  const direct = (reason: string): RouteDecision => ({
+    route: "direct", reason, objective: null, readOnly: false, workId: null,
+  });
+  if (input.explicitMode === "direct") return direct("explicit_direct_mode");
+  if (!input.eligible) return direct("not_eligible");
+  const message = input.message.trim();
+  if (!message || QUESTION.test(message)) return direct("question");
+  const unfinished = scopedUnfinished(input);
+  if (CONTINUATION.test(message)) {
+    if (!unfinished) return direct("continuation_without_work");
+    return {
+      route: "selector",
+      reason: "resume_unfinished",
+      objective: unfinished.objective,
+      readOnly: input.readOnlyPermission === true,
+      workId: unfinished.workId,
+    };
+  }
+  const work = isSelectorWork(message) || isArtifactRequest(message);
+  if (!work) return direct("not_work");
+  const readOnly = input.readOnlyPermission === true || isReadOnlyTurn(message);
+  const objective = message;
+  if (input.readOnlyPermission === true) {
+    return { route: "selector", reason: "permission_read_only", objective, readOnly: true, workId: null };
+  }
+  if (readOnly) {
+    return { route: "selector", reason: "read_only_work", objective, readOnly: true, workId: null };
+  }
+  return {
+    route: "selector",
+    reason: isArtifactRequest(message) && !isSelectorWork(message) ? "artifact_request" : "explicit_work",
+    objective,
+    readOnly: false,
+    workId: null,
+  };
+}
+
+/** Drop "do not edit" so the prohibition is not read as a request to edit. */
+function withoutNoEditClause(message: string): string {
+  return message.replace(/\b(?:do not|don't|without|no)\s+(?:edit|change|write|modify|update)\w*/gi, "");
+}
+
+function asksForWrite(message: string): boolean {
+  return /\b(fix|implement|edit|change|update|create|write)\b/i.test(withoutNoEditClause(message));
+}
+
+/** Review and audit stay read-only unless the message also asks for an edit. */
+export function isReadOnlyTurn(message: string): boolean {
+  return /\b(read[- ]only|review|audit)\b/i.test(message) && !asksForWrite(message);
+}
+
+/** A read-only audit or review. A planning request stays a plan. */
+export function isAuditTurn(message: string): boolean {
+  return /\b(audit|review)\b/i.test(message) && isReadOnlyTurn(message);
+}
+
+/** File names the message asks the turn to inspect. */
+export function requestedScope(message: string): string[] {
+  const found = new Set<string>();
+  for (const match of message.matchAll(/(?:[A-Za-z]:[\\/][^\s"'`]+|[\w./\\-]+\.[a-z][\w-]*)/gi)) {
+    const base = match[0]!.replace(/\\/g, "/").replace(/[),.;:!?]+$/, "").split("/").pop()?.toLowerCase();
+    if (base?.includes(".")) found.add(base);
+  }
+  return [...found];
+}
+
+/** A planning request can finish on the plan. An implementation request cannot. */
+export function isPlanningRequest(message: string): boolean {
+  return /\bplan\b/i.test(message)
+    && !/\b(fix|implement|edit|change|update|create|write|failing|failed)\b/i.test(message);
+}
+
+export function wantsChecks(message: string): boolean {
+  return /\brun\s+(the\s+)?(tests?|typecheck|checks?)\b|\btypecheck\b|\bunittest\b|\bfailing\b|\bfailed\b/i.test(message);
+}
+
+export interface Deliverable {
+  id: string;
+  text: string;
+  status: "open" | "done";
+}
+
+/** Fold one maker report into the deliverable list. Reports are data, not authority. */
+export function applyReport(current: Deliverable[], narrative: string | undefined): Deliverable[] {
+  const text = narrative?.trim() ?? "";
+  if (!text) return current;
+  const result = new Map(current.map((item) => [item.id, item]));
+  const absorb = (status: string, id: string | undefined, body: string) => {
+    const item = body.trim().slice(0, 400);
+    if (!item) return;
+    const key = id?.toUpperCase() ?? item.toLowerCase();
+    result.set(key, { id: key, text: item, status: status.toLowerCase() === "done" ? "done" : "open" });
+  };
+  for (const match of text.matchAll(/^[ \t]*(?:[-*][ \t]+)?(Done|Open)(?:[ \t]+(D\d+))?:[ \t]*(.+)$/gim)) {
+    absorb(match[1]!, match[2], match[3]!);
+  }
+  if (result.size === current.length) {
+    for (const match of text.matchAll(/(?:^|\s)(Done|Open)(?:[ \t]+(D\d+))?:[ \t]*([\s\S]*?)(?=(?:\s(?:Done|Open)(?:[ \t]+D\d+)?:)|$)/gi)) {
+      absorb(match[1]!, match[2], match[3]!);
+    }
+  }
+  return [...result.values()];
+}
+
+export interface CompletionInput {
+  deliverables: Deliverable[];
+  readOnly: boolean;
+  planning: boolean;
+  wrote: boolean;
+  gaps: string[];
+  /** A full unfocused batch passed every required sensor on the current change. */
+  fullPass: boolean;
+  failedSensor?: string;
+  requiredChecks?: boolean;
+  artifact?: { path: string; verified: boolean };
+  /** Requirement decision. A partial contract refuses even when a suite passed. */
+  contract?: { terminal: "success" | "partial"; gaps: string[] };
+}
+
+export interface AuditCompletionInput {
+  report: string;
+  reads: readonly string[];
+  requested: readonly string[];
+  wrote: boolean;
+  requiredChecks: boolean;
+  fullPass: boolean;
+  checksRan?: boolean;
+  failedSensor?: string;
+}
+
+/** An audit closes on a delivered report. Recommendations are findings, not open work. */
+export function decideAuditCompletion(input: AuditCompletionInput): { ok: true } | { ok: false; refusal: string } {
+  if (input.wrote) return { ok: false, refusal: "A read-only audit wrote a file. Request complete was refused." };
+  if (input.requiredChecks && !input.fullPass && !input.checksRan) {
+    const name = input.failedSensor ?? "a required check";
+    return { ok: false, refusal: `${name} did not produce a usable runtime result. Request complete was refused.` };
+  }
+  const read = new Set(input.reads.map((file) => file.replace(/\\/g, "/").split("/").pop()!.toLowerCase()));
+  const unread = input.requested.filter((file) => !read.has(file.toLowerCase()));
+  if (unread.length > 0) return { ok: false, refusal: `Still unread: ${unread.join(", ")}. Request complete was refused.` };
+  if (input.requested.length === 0 && input.reads.length === 0) {
+    return { ok: false, refusal: "The audit did not read the requested scope. Request complete was refused." };
+  }
+  if (!input.report.trim()) return { ok: false, refusal: "The audit did not report findings. Request complete was refused." };
+  return { ok: true };
+}
+
+export function decideCompletion(input: CompletionInput): { ok: true } | { ok: false; refusal: string } {
+  if (input.contract?.terminal === "partial") {
+    const gap = input.contract.gaps.join("; ") || "A requirement is still unverified";
+    return { ok: false, refusal: `${gap}. Request complete was refused.` };
+  }
+  const open = input.deliverables.filter((item) => item.status === "open").map((item) => item.text);
+  if (open.length > 0) {
+    return { ok: false, refusal: `Still open: ${open.join("; ")}. Request complete was refused.` };
+  }
+  // A fresh read-back of the sole requested artifact is runtime evidence.
+  // A maker's natural-language report need not repeat it in Done/Open syntax.
+  if (input.deliverables.length === 0 && !input.fullPass && !input.artifact?.verified) {
+    return { ok: false, refusal: "The report did not name a deliverable. Request complete was refused." };
+  }
+  if (input.wrote && input.gaps.length > 0) {
+    return { ok: false, refusal: `No check covers ${input.gaps.join("; ")}. Request complete was refused.` };
+  }
+  if (input.wrote && input.readOnly) {
+    return { ok: false, refusal: "A read-only turn wrote a file. Request complete was refused." };
+  }
+  if (!input.requiredChecks && !input.failedSensor) {
+    if ((input.planning || input.readOnly) && !input.wrote) return { ok: true };
+    if (input.artifact) return input.artifact.verified ? { ok: true } : {
+      ok: false, refusal: `Read back the current content of ${input.artifact.path} and verify it against the request.`,
+    };
+  }
+  if (!input.fullPass) {
+    const name = input.failedSensor ?? "a required check";
+    return { ok: false, refusal: `${name} has no current full pass. Request complete was refused.` };
+  }
+  return { ok: true };
+}
+
+export function sensorPassed(sensor: HarnessSensorBatch["sensors"][number]): boolean {
+  if (sensor.status !== "zero" || sensor.counter !== 0 || sensor.exit_code !== 0) return false;
+  const text = `${sensor.stdout ?? ""}\n${sensor.stderr ?? ""}`;
+  if (/^Ran 0 tests\b/m.test(text)) return false;
+  if (/^\s*0 pass\b/m.test(text) && /^\s*0 fail\b/m.test(text)) return false;
+  if (/test result:\s*ok\.\s*0 passed/i.test(text)) return false;
+  const ran = text.match(/^Ran (\d+) tests?\b/m);
+  const skipped = text.match(/\bskipped=(\d+)/);
+  if (ran && skipped && Number(skipped[1]) >= Number(ran[1])) return false;
+  return true;
+}
+
+/** True when this batch is a full pass of every required sensor. */
+export function batchCertifies(batch: HarnessSensorBatch | undefined, requiredIds: readonly string[]): {
+  fullPass: boolean;
+  failedSensor?: string;
+} {
+  if (!batch || requiredIds.length === 0) return { fullPass: false };
+  const byId = new Map(batch.sensors.map((sensor) => [sensor.sensor_id, sensor]));
+  for (const id of requiredIds) {
+    const sensor = byId.get(id);
+    if (!sensor || !sensorPassed(sensor)) return { fullPass: false, failedSensor: sensor?.sensor_id ?? id };
+  }
+  const covered = new Set(batch.sensors.map((sensor) => sensor.sensor_id));
+  if (requiredIds.some((id) => !covered.has(id))) return { fullPass: false, failedSensor: requiredIds.find((id) => !covered.has(id)) };
+  return { fullPass: true };
+}
+
+export interface ChoiceEntry {
+  id: string;
+  authority: "read_only" | "read_write";
+  when: string;
+  rounds: number;
+}
+
+export function selectableHarnesses(input: {
+  modules: Array<Pick<HarnessModule, "id" | "description" | "good_for" | "limits" | "tool_access">>;
+  readOnly: boolean;
+  actionableFailure: boolean;
+}): ChoiceEntry[] {
+  return input.modules.filter((module) => {
+    if (module.id === "retry" && !input.actionableFailure) return false;
+    const readOnly = module.tool_access === "read_only";
+    if (input.readOnly && !readOnly) return false;
+    return module.id === "planner" || module.id === "worker" || module.id === "retry" || module.id === "verify";
+  }).map((module) => ({
+    id: module.id,
+    authority: module.tool_access === "read_only" ? "read_only" : "read_write",
+    when: module.good_for[0] ?? module.description,
+    rounds: module.limits.max_rounds,
+  }));
+}
+
+/** Closed JSON object `{"choice":"..."}` whose value is one of the allowed ids. */
+export function parseChoice(raw: string, allowed: readonly string[]): string | undefined {
+  const match = raw.match(/\{[\s\S]*\}/);
+  if (!match) return undefined;
+  try {
+    const value: unknown = JSON.parse(match[0]);
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (keys.length !== 1 || keys[0] !== "choice" || typeof record.choice !== "string") return undefined;
+    return allowed.includes(record.choice) ? record.choice : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A combined first action is a role plus one read. Any other key, including a
+ * write proposal, is invalid and the caller falls back to the normal choice.
+ */
+export function parseFusedChoice(raw: string, allowed: readonly string[]): { choice: string; readPath?: string } | undefined {
+  const match = raw.match(/\{[\s\S]*\}/);
+  if (!match) return undefined;
+  try {
+    const value: unknown = JSON.parse(match[0]);
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (!keys.includes("choice") || typeof record.choice !== "string" || !allowed.includes(record.choice)) return undefined;
+    if (keys.some((key) => key !== "choice" && key !== "read")) return undefined;
+    if (record.read === undefined) return keys.length === 1 ? { choice: record.choice } : undefined;
+    if (record.read === null || typeof record.read !== "object" || Array.isArray(record.read)) return undefined;
+    const read = record.read as Record<string, unknown>;
+    const readKeys = Object.keys(read);
+    if (typeof read.path !== "string" || !read.path.trim()) return undefined;
+    if (readKeys.some((key) => key !== "path" && key !== "offset" && key !== "limit")) return undefined;
+    return { choice: record.choice, readPath: read.path };
+  } catch {
+    return undefined;
+  }
+}

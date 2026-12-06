@@ -1,3 +1,4 @@
+import { jarvisStateRoot } from "../state-root";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "fs";
 import { join, dirname, sep } from "path";
 import { homedir, tmpdir } from "os";
@@ -47,7 +48,7 @@ function skillCandidatesDirOverride(): string | undefined {
 
 export function skillCandidatesDir(): string {
   const override = skillCandidatesDirOverride();
-  return override ?? join(homedir(), ".openclaw", "jarvis", "skills", "candidates");
+  return override ?? join(jarvisStateRoot(), "skills", "candidates");
 }
 
 export function skillCandidatePath(id: string): string {

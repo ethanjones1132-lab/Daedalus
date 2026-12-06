@@ -1,3 +1,4 @@
+import { jarvisStateRoot } from "./state-root";
 // ═══════════════════════════════════════════════════════════════
 // ── Durable Approval Store ──
 // ═══════════════════════════════════════════════════════════════
@@ -8,7 +9,6 @@ import { Database } from "bun:sqlite";
 import { createHash } from "crypto";
 import { mkdirSync } from "fs";
 import { dirname, join } from "path";
-import { homedir } from "os";
 
 export interface ApprovalRecord {
   request_id: string;
@@ -53,7 +53,7 @@ const APPROVAL_SCHEMA = `
 `;
 
 function serverStateDbPath(): string {
-  const p = join(homedir(), ".openclaw", "jarvis", "server-state.db");
+  const p = join(jarvisStateRoot(), "server-state.db");
   try { mkdirSync(dirname(p), { recursive: true }); } catch { /* best effort */ }
   return p;
 }

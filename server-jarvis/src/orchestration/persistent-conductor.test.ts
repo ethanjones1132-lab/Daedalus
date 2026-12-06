@@ -6,6 +6,7 @@ import {
   PersistentConductor,
   __resetPersistentConductorCachesForTests,
 } from "./persistent-conductor";
+import { __resetLocalSlotForTests, enterLocalSlot } from "./local-slot";
 import { conductorCacheSnapshot, __resetConductorCacheMetricsForTests } from "./conductor-metrics";
 import type { JarvisConfig } from "../config";
 import { defaultConfig } from "../config";
@@ -554,6 +555,40 @@ describe("PersistentConductor", () => {
     expect(body?.messages).toHaveLength(2);
   });
 
+  test("llama.cpp startup confirms the loaded model and does not prefill the coordinator", async () => {
+    const urls: string[] = [];
+    (globalThis as any).fetch = async (input: string | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url === "http://127.0.0.1:8080/v1/models") return Response.json({ data: [{ id: "gemma-test.gguf" }] });
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+    const conductor = new PersistentConductor(() => llamaCppConfig());
+    const ready = await conductor.ensureModelLoaded();
+    expect(ready.model).toBe("gemma-test.gguf");
+    expect(urls.every((url) => url.endsWith("/models"))).toBe(true);
+    expect(urls.some((url) => url.includes("chat/completions"))).toBe(false);
+  });
+
+  test("llama.cpp keep-warm checks residency and does not prefill the coordinator", async () => {
+    const urls: string[] = [];
+    (globalThis as any).fetch = async (input: string | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url === "http://127.0.0.1:8080/v1/models") return Response.json({ data: [{ id: "gemma-test.gguf" }] });
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+    const cfg = llamaCppConfig();
+    cfg.orchestrator.conductor.keep_warm = true;
+    cfg.orchestrator.conductor.keep_warm_interval_ms = 20;
+    const conductor = new PersistentConductor(() => cfg);
+    conductor.startKeepWarm();
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    conductor.stopKeepWarm();
+    expect(urls.length).toBeGreaterThan(0);
+    expect(urls.every((url) => url.endsWith("/models"))).toBe(true);
+  });
+
   test("isWarm reads llama.cpp model ids and fails open on a non-llama.cpp listing", async () => {
     const bodies: unknown[] = [
       { data: [{ id: "gemma-test.gguf" }] }, // target resolution
@@ -802,6 +837,31 @@ describe("PersistentConductor", () => {
       ?.find((message) => message.role === "user")?.content ?? "";
     expect(userMessage.length).toBeLessThan(12_000);
     expect(userMessage).toContain("Current request:");
+  });
+
+  test("keep-warm does not take the local slot while a chat turn holds it", async () => {
+    __resetLocalSlotForTests();
+    const calls: string[] = [];
+    (globalThis as any).fetch = async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/api/tags")) return Response.json({ models: [{ name: "gemma4:e2b" }] });
+      if (url.endsWith("/api/ps")) return Response.json({ models: [] });
+      if (url.endsWith("/api/generate")) return Response.json({ done: true });
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+    const release = enterLocalSlot();
+    const conductor = new PersistentConductor(() => makeConfig({
+      persist_sessions: false,
+      keep_warm: true,
+      keep_warm_interval_ms: 20,
+    }));
+    conductor.startKeepWarm();
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    expect(calls.some((url) => url.endsWith("/api/generate"))).toBe(false);
+    release();
+    conductor.stopKeepWarm();
+    __resetLocalSlotForTests();
   });
 
   test("keep-warm loop skips a ping when a recent route already renewed warm state", async () => {

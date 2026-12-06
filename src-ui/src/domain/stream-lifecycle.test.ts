@@ -100,6 +100,14 @@ describe('Session stream terminal lifecycle', () => {
     expect(unreported.text).toBe('useful');
     expect(unreported.hardError).toBe(false);
     expect(unreported.code).toBeUndefined();
+    expect(unreported.reason).toBeUndefined();
+
+    expect(decodeResultFrame({
+      type: 'result',
+      subtype: 'partial',
+      reason: 'write_unverified',
+      result: 'useful',
+    })).toMatchObject({ outcome: 'partial', reason: 'write_unverified', code: undefined });
   });
 
   it('gives is_error precedence and rejects explicit unknown result subtypes', () => {

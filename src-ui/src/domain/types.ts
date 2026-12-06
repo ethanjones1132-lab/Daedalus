@@ -332,6 +332,8 @@ export interface JarvisMessage {
   isError?: boolean;
   /** Machine-readable error code (e.g. "first_token_timeout") shown as muted detail. */
   errorCode?: string;
+  /** Completion-policy reason when the terminal frame had no `code`. */
+  terminalReason?: string;
   /** Set on a finalized assistant bubble that ended because the user/stream was cancelled. */
   isCancelled?: boolean;
   terminalOutcome?: JarvisTerminalOutcome;

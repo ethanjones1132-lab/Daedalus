@@ -158,8 +158,10 @@ function buildServerBundle(): void {
   if (!existsSync(tokenizerCjs)) throw new Error("tokenizer bundle not produced at " + tokenizerCjs);
   if (!existsSync(mcpJs)) throw new Error("mcp-stdio-server bundle not produced at " + mcpJs);
   const indexBytes = statSync(indexJs).size;
-  if (indexBytes >= 2_000_000) {
-    throw new Error("server entry is " + indexBytes + " bytes; expected less than 2,000,000");
+  // The harness selector and its checkpoint journal crossed the old 2MB tripwire.
+  // 2.2MB still rejects an accidental large dependency.
+  if (indexBytes >= 2_200_000) {
+    throw new Error("server entry is " + indexBytes + " bytes; expected less than 2,200,000");
   }
   console.log("  [OK] server bundle -> server-jarvis/dist/index.js (" + indexBytes + " bytes)");
   console.log("  [OK] lazy tokenizer -> server-jarvis/dist/tokenizer.cjs");

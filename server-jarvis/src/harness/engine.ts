@@ -1,4 +1,6 @@
 import { DEFAULT_ORCHESTRATOR_AGENTS, type OrchestratorAgent } from "../orchestration/agent-pool";
+import { batchCertifies } from "./selector-gate";
+import { renderSensorEvidence } from "./selector-handoff";
 import { agentFamily, modelFamily, resolveHarnessAgent } from "./agents";
 import type {
   HarnessControllerInput,
@@ -7,6 +9,7 @@ import type {
   HarnessRunResult,
   HarnessSensorBatch,
   HarnessStopReason,
+  WriteBlock,
 } from "./controller";
 import {
   assessEscalationPlan, noteConsultation, reportSelfReportedStuck, resetEscalation, runConsultation,
@@ -42,6 +45,20 @@ export interface EngineInput extends HarnessControllerInput {
   escalation?: boolean;
   /** Preserve the shipped, non-switchable controller's limits and event contract. */
   legacyWorker?: boolean;
+  /**
+   * Chat selector mode. One attachment, no applied switch, no escalation, and
+   * no checker call. Planner skips the command batch. Retry and verify return
+   * after one round. Worker may use its own round cap and can stop green
+   * without a Harness-page control callback.
+   */
+  singleAttachment?: boolean;
+  /** A chat audit observes a sanctioned check before asking the read-only maker for findings. */
+  audit?: boolean;
+  /**
+   * Live turn deadline. Approval pauses move this forward the same way the
+   * outer turn budget does. A snapshot `deadline_ms` stays the fallback.
+   */
+  liveDeadlineAt?: () => number;
 }
 
 function attachment(id: string, params: unknown) {
@@ -173,6 +190,10 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
     Math.min(callerDeadline, engineDeadline);
   const deadlineAt = startedAt + deadlineMs;
   if (!Number.isFinite(deadlineAt) || deadlineAt <= startedAt) throw new Error("deadline_ms must be a positive finite duration");
+  const currentDeadline = (): number => {
+    const live = input.liveDeadlineAt?.();
+    return typeof live === "number" && Number.isFinite(live) ? live : deadlineAt;
+  };
   const deadlineReason = legacyWorker || (input.deadline_ms !== undefined && callerDeadline <= engineDeadline) ? "deadline" : "run_budget";
   const manifestCap = manifest.max_cost_usd ?? Infinity;
   // A supplied run budget lowers the manifest's own cap in the fixed-worker
@@ -188,7 +209,7 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
   const run = store.createRun({ id: input.run_id, project_root: manifest.project_root, manifest_id: manifest.id, manifest_hash: manifestHash(manifest) });
   // The fixed worker controller is the shipped loop. The ladder is opt-in and
   // never changes what that controller does with its own rounds.
-  const escalations = input.escalation === true && !legacyWorker;
+  const escalations = input.escalation === true && !legacyWorker && input.singleAttachment !== true;
   if (escalations) resetEscalation(run.id);
   /** A ladder switch that must hold the next boundary ahead of a scripted one. */
   let forced: { attachment: ReturnType<typeof attachment>; reason: string } | undefined;
@@ -209,10 +230,16 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
   /** The run refused cloud spend because its budget was already exhausted. */
   let cloudBudgetRefused = false;
   let lastSensors: HarnessSensorBatch | undefined;
+  let suggestion: { id: string; why: string } | undefined;
+  let lastRoundFocused = false;
+  let skippedSensors = false;
+  let writeBlock: WriteBlock | undefined;
+  const narratives: string[] = [];
+  const writtenPaths: string[] = [];
   const history: EngineEvent[] = [];
   const budgetLeft = (): RunBudget => ({
     max_rounds: Math.max(0, budget.max_rounds - rounds),
-    max_ms: Math.max(0, deadlineAt - now()),
+    max_ms: Math.max(0, currentDeadline() - now()),
     max_cloud_usd: Math.max(0, cloudCap - cloudSpent),
   });
   const state = (): EngineState => structuredClone({
@@ -265,16 +292,21 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
   const attachmentDeadline = () => attachedAt + (attached.module.limits.max_ms ?? Infinity);
   const armDeadline = () => {
     if (timer !== undefined) clearTimeout(timer);
-    const at = Math.min(deadlineAt, attachmentDeadline());
+    const at = Math.min(currentDeadline(), attachmentDeadline());
     timer = setTimeout(() => {
-      timedOut = deadlineAt <= attachmentDeadline() ? deadlineReason : "harness_stop";
+      const stillAt = Math.min(currentDeadline(), attachmentDeadline());
+      if (now() < stillAt) {
+        armDeadline();
+        return;
+      }
+      timedOut = currentDeadline() <= attachmentDeadline() ? deadlineReason : "harness_stop";
       abort.abort();
     }, Math.min(MAX_DEADLINE_MS, Math.max(0, at - now())));
   };
   const elapsedStop = (): HarnessStopReason | undefined => {
     if (input.signal?.aborted) return "cancelled";
     if (timedOut) return timedOut;
-    if (now() >= deadlineAt) return deadlineReason;
+    if (now() >= currentDeadline()) return deadlineReason;
     if (now() >= attachmentDeadline()) return "harness_stop";
   };
   const spendStop = (): HarnessStopReason | undefined => {
@@ -330,7 +362,7 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
     else {
       try {
         const admission = input.admission.acquire({ workClass: "background", signal: abort.signal,
-          deadlineAt: Math.min(deadlineAt, attachmentDeadline()) }).then((acquired) => {
+          deadlineAt: Math.min(currentDeadline(), attachmentDeadline()) }).then((acquired) => {
           if (abort.signal.aborted) acquired.release();
           else lease = acquired;
         });
@@ -374,13 +406,25 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       input.onRound?.(structuredClone(policy), state());
       const beforeMaker = roundStop();
       if (beforeMaker) { reason = beforeMaker; break; }
+      let auditBatch: HarnessSensorBatch | undefined;
+      let briefValues = input.briefValues;
+      if (input.singleAttachment && input.audit && readOnly && manifest.sensors.length > 0) {
+        try { auditBatch = await wait(input.sensors({ manifest, signal: abort.signal })); }
+        catch (error) { reason = stepFailure(error); break; }
+        lastSensors = auditBatch;
+        const afterAudit = roundStop();
+        if (afterAudit) { reason = afterAudit; break; }
+        briefValues = { ...briefValues, task: [briefValues?.task,
+          `Runtime check evidence for this audit:\n${renderSensorEvidence(auditBatch, true)}`].filter(Boolean).join("\n\n") };
+      }
       let maker: Awaited<ReturnType<typeof input.runMaker>>;
       try {
         maker = await wait(input.runMaker({
           manifest, round: rounds, signal: abort.signal, budget_left: budgetLeft(),
-          ...(input.briefValues !== undefined ? { briefValues: input.briefValues } : {}),
-          ...(policy.instructions ? { instructions: policy.instructions } : {}),
+          ...(briefValues !== undefined ? { briefValues } : {}),
+          ...(policy.instructions && !input.audit ? { instructions: policy.instructions } : {}),
           ...(readOnly ? { read_only: true } : {}),
+          ...(readOnly && input.audit ? { audit: true } : {}),
         }));
       } catch (error) {
         // A timeout or cancellation is the boundary's own verdict and keeps its
@@ -394,8 +438,20 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       }
       const roundCost = maker?.cost_usd;
       if (typeof roundCost === "number" && Number.isFinite(roundCost) && roundCost > 0) chargeReported(roundCost);
+      if (maker?.write_block) writeBlock = maker.write_block;
+      if (typeof maker?.narrative === "string" && maker.narrative.trim()) narratives.push(maker.narrative.trim());
+      if (Array.isArray(maker?.written_paths)) {
+        for (const written of maker.written_paths) {
+          if (typeof written === "string" && written.trim()) writtenPaths.push(written.trim());
+        }
+      }
       const afterMaker = elapsedStop();
       if (afterMaker) { reason = afterMaker; break; }
+      if (writeBlock) {
+        reason = "write_denied";
+        makerFailure = { errorCode: writeBlock.code, failureDetail: writeBlock.reason };
+        break;
+      }
       if (maker?.failed && maker.errorCode !== "request_limit") {
         reason = "maker_failed";
         // The delegate's real cause, never a replacement for `maker_failed`:
@@ -411,9 +467,19 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       // ladder treats it as evidence rather than silently ignoring the turn.
       if (escalations && maker?.continue === false) reportSelfReportedStuck(run.id);
 
+      lastRoundFocused = focus !== undefined && focus.size > 0;
       let batch: HarnessSensorBatch;
-      try { batch = await wait(input.sensors({ manifest, signal: abort.signal })); }
-      catch (error) { reason = stepFailure(error); break; }
+      if (auditBatch) {
+        batch = auditBatch;
+        skippedSensors = false;
+      } else if (input.singleAttachment === true && (attached.module.id === "planner" || manifest.sensors.length === 0)) {
+        skippedSensors = true;
+        batch = { counter_vector: {}, sensors: [] };
+      } else {
+        skippedSensors = false;
+        try { batch = await wait(input.sensors({ manifest, signal: abort.signal })); }
+        catch (error) { reason = stepFailure(error); break; }
+      }
       // A sensor pass that reports its own spend is charged like any other
       // model call, so the cap is checked against it before the next call.
       const sensorCost = batch.cost_usd;
@@ -451,9 +517,16 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       if (decision.kind === "stop") { reason = "harness_stop"; detail = decision.reason; break; }
       if (decision.kind === "suggest_switch") {
         store.appendEvent({ run_id: run.id, event_type: "suggest_switch", payload: { ...decision, round: rounds } });
+        suggestion = { id: decision.id, why: decision.why };
         // A handoff is only real when the engine applies it at the next round
         // boundary. The target is validated like any other attachment, and a
-        // module suggesting itself cannot spin the run.
+        // module suggesting itself cannot spin the run. A selector attachment
+        // records the advice and returns so the model can choose.
+        if (input.singleAttachment === true) {
+          reason = "harness_stop";
+          detail = decision.why;
+          break;
+        }
         if (!legacyWorker && !queued && decision.id !== attached.metadata.id && !elapsedStop()) {
           queue("switch", decision.id, undefined, decision.why);
         }
@@ -527,7 +600,7 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
         batch.sensors.every((result) => isPassingSensorResult(result) ||
           (result.status === "not_applicable" && declaredSensors.get(result.sensor_id)?.kind === "unavailable")) &&
         manifest.sensors.every((sensor) => batch.sensors.some((result) => result.sensor_id === sensor.id));
-      if (evidenceComplete && manifest.checker.enabled && !policy.skip_checker) {
+      if (input.singleAttachment !== true && evidenceComplete && manifest.checker.enabled && !policy.skip_checker) {
         // The checker is a model call, so the spend stop is taken before it
         // starts as well as between rounds. A run already at its cap must not
         // buy one more verdict.
@@ -563,6 +636,11 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
         } catch (error) { reason = stepFailure(error); }
         break;
       }
+      if (input.singleAttachment === true && !focus && !manifest.checker.enabled &&
+        batchCertifies(batch, manifest.sensors.filter((sensor) => sensor.required).map((sensor) => sensor.id)).fullPass) {
+        reason = "passed";
+        break;
+      }
       if (!queued && !forced && (legacyWorker || input.onControl !== undefined) && evidenceComplete &&
         !manifest.checker.enabled && manifest.sensors.some((sensor) =>
         sensor.required && batch.sensors.some((result) => sensor.id === result.sensor_id && isPassingSensorResult(result)))) {
@@ -573,6 +651,13 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       if (!queued && !forced && (legacyWorker || !evidenceComplete) && manifest.loop.abort_on_no_progress && previous &&
         !vectorImproved(previous, batch.counter_vector)) {
         reason = "no_progress";
+        break;
+      }
+      if (input.singleAttachment === true && attached.module.id !== "worker") {
+        if (reason === "max_rounds") {
+          reason = "harness_stop";
+          detail = "attachment boundary";
+        }
         break;
       }
       previous = batch.counter_vector;
@@ -600,5 +685,18 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
     } });
     if (escalations) resetEscalation(run.id);
   }
-  return { run_id: run.id, stop_reason: reason, rounds, ...(abandoned ? { abandoned: true } : {}) };
+  const uniquePaths = [...new Set(writtenPaths)];
+  return {
+    run_id: run.id,
+    stop_reason: reason,
+    rounds,
+    ...(abandoned ? { abandoned: true } : {}),
+    ...(suggestion ? { suggestion } : {}),
+    ...(lastSensors ? { sensors: lastSensors } : {}),
+    ...(narratives.length > 0 ? { narrative: narratives.join("\n") } : {}),
+    ...(uniquePaths.length > 0 ? { written_paths: uniquePaths } : {}),
+    ...(lastRoundFocused ? { focused: true } : {}),
+    ...(skippedSensors ? { skipped_sensors: true } : {}),
+    ...(writeBlock ? { write_block: writeBlock } : {}),
+  };
 }

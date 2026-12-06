@@ -85,6 +85,9 @@ import { createBoundaryProjectionStore } from "./activation-boundary";
 import { handleAgentRequest, isAgentRoute, reportAgentsRoot } from "./agent-routes";
 import { handleTuningProposalsRequest } from "./tuning-routes";
 import { createCheckerModelCall, createDelegateMakerTurn, createHarnessExecution } from "./harness/execution";
+import { runChatHarnessSelector } from "./harness/chat-selector";
+import { recoverUnfinishedWork, recordDispatchRoute } from "./harness/selector-checkpoints";
+import { decideWorkspaceRoute } from "./harness/selector-gate";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
 import { createKnownProjectRootResolver } from "./harness/project-roots";
 import { HarnessStore } from "./harness/store";
@@ -191,7 +194,6 @@ import {
 import {
   createStreamLivenessTracker,
   createDisconnectAwareWrite,
-  ResettableWatchdog,
   StageBudgetExhaustedError,
   StageDeadlineExceededError,
   StreamIdleTimeoutError,
@@ -203,6 +205,7 @@ import {
   ActiveStreamRegistry,
   bindClientDisconnectToStreamLease,
   classifyAbortReason,
+  classifyBodyAbort,
   CLIENT_DISCONNECTED_ABORT_REASON,
   createIdempotentReaderCancel,
   registerAbortHandler,
@@ -228,6 +231,8 @@ import {
   logCachedTokensProbe,
 } from "./orchestration/prompt-cache-stable";
 import { defineAgent } from "./orchestration/define-agent";
+import { lengthLimitRecovery, repeatedReadRedirect, toolArgumentsComplete } from "./generation-recovery";
+import { readFileContext } from "./filesystem-bundle";
 import { prepareToolResultForContext } from "./tool-result-truncation";
 import { detectDegenerateTail } from "./stream-degeneration";
 import { extractDeltaText } from "./sse-delta";
@@ -235,6 +240,7 @@ import { buildCliToolResultFrame } from "./cli-tool-result-frame";
 import { SessionRepetitionStore, assessRepetition, shouldShortCircuitRepeat } from "./orchestration/repetition-guard";
 import { Coordinator } from "./orchestration/coordinator";
 import { PersistentConductor } from "./orchestration/persistent-conductor";
+import { enterLocalSlot } from "./orchestration/local-slot";
 import {
   SessionMemory,
   mergeSharedContextHints,
@@ -256,7 +262,7 @@ import { PipelineExecutor, productionExecutorDelegateRuntime } from "./orchestra
 import { extractRootGrants } from "./orchestration/workspace-grants";
 import { combinedStageExclusions, StageHealthRegistry, type RecoverableFailureKind } from "./orchestration/stage-health";
 import { ModelScorecard, type ScorecardAttempt } from "./orchestration/model-scorecard";
-import { computeBoundedRequestTimeoutMs, createTurnBudget, extendForLocalInference, requestTimeoutMessage } from "./orchestration/turn-budget";
+import { computeBoundedRequestTimeoutMs, createTurnBudget, directLocalPrefillRemainingMs, extendForLocalInference, requestTimeoutMessage } from "./orchestration/turn-budget";
 import { assessWorkspaceEvidence, isDeepReadRequest, resolveWorkspaceReadScope } from "./orchestration/evidence-sufficiency";
 import { FORCE_DEEP_READ_PATTERN } from "./orchestration/repetition-guard";
 import { acquireAdmissionForStream } from "./orchestration/admission-boundary";
@@ -291,6 +297,7 @@ import {
 import { collectReadToolPaths, resolveTaskTargetPaths } from "./orchestration/effect-gate";
 import {
   applyStricterOutcomeFloor,
+  dataFileReadBackVerified,
   decideCompletion,
 } from "./orchestration/completion-policy";
 import { buildBoundedHistoryBlock, HISTORY_BUDGET_TOKENS } from "./orchestration/context-budget";
@@ -314,6 +321,7 @@ import {
 import { makeCallModel } from "./eval/call-model";
 import { normalizeStreamedToolCalls } from "./streaming-tool-calls";
 import { countTokens } from "./tokens";
+import { applyLlamaGenerationBounds, createLocalReasoningGuard, LocalReasoningLimitError, normalizeLlamaOutputTokens } from "./local-generation";
 import { WorkspaceAffinityStore } from "./orchestration/workspace-affinity";
 import { createRuntimeMonitor, shouldLogRuntimePerformance } from "./performance/runtime-monitor";
 import { loadInferenceFeedback } from "./self-tuning/inference-feedback";
@@ -1319,7 +1327,8 @@ async function compactHistory(
   if (isOllama && !isLlamaCpp) {
     requestBody.max_tokens = cfg.compaction?.max_tokens ?? 2048;
   } else if (isLlamaCpp) {
-    requestBody.max_tokens = Math.max(4_096, cfg.compaction?.max_tokens ?? 2048);
+    requestBody.max_tokens = cfg.compaction?.max_tokens ?? 2048;
+    applyLlamaGenerationBounds(requestBody, cfg.llama_cpp.context_window, cfg.llama_cpp.reasoning_budget);
   } else {
     await applyOpenRouterRequestConfig(requestBody, cfg, modelName, requestBody.messages, {
       requestedTemperature: surfaceTemperature(cfg, "compaction"),
@@ -2149,6 +2158,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
     // can read them — the per-turn `actualModelUsed`/`fetchRes` are declared
     // inside the `while` loop body, which is invisible to a sibling catch.
     let lastActualModelUsed: string | undefined;
+    let releaseLocalSlot: (() => void) | undefined;
     try {
       const systemPrompt = options.systemPromptOverride ?? cfg.system_prompt;
       const acquiredLease = await acquireAdmissionForStream({
@@ -2178,6 +2188,10 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       admissionLease = acquiredLease;
       const isLlamaCpp = cfg.active_backend === "llama_cpp";
       const isOllama = cfg.active_backend === "ollama" || isLlamaCpp;
+      if (isLlamaCpp || cfg.active_backend === "ollama") {
+        releaseLocalSlot = enterLocalSlot();
+        console.log(`[local-slot] held t=${Date.now()}`);
+      }
       const localTarget = isLlamaCpp
         ? { chatUrl: `${cfg.llama_cpp.base_url.replace(/\/+$/, "")}/chat/completions`, modelName: cfg.llama_cpp.model, tried: [cfg.llama_cpp.base_url], supportsNativeTools: true }
         : isOllama ? await resolveOllamaChatTarget(cfg) : null;
@@ -2465,8 +2479,98 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         });
       }
 
+      // ── Local harness selector ───────────────────────────────────
+      // A llama.cpp work turn lets the model pick a harness. Questions on
+      // that same gate skip the role pipeline and use the direct loop below.
+      // The route is recorded before any model call so a failed generation
+      // still says which path was chosen and why.
+      let selectorDirect = false;
+      const selectorEligible = cfg.orchestrator?.enabled === true
+        && cfg.active_backend === "llama_cpp"
+        && !cloudHelpersAllowed(cfg)
+        && Boolean(activeWorkspacePath);
+      const decision = decideWorkspaceRoute({
+        message,
+        eligible: selectorEligible,
+        explicitMode: cfg.orchestrator?.enabled === true ? "orchestrated" : "direct",
+        workspace: activeWorkspacePath ?? "",
+        unfinished: activeWorkspacePath ? recoverUnfinishedWork(sessionId, activeWorkspacePath) : undefined,
+        readOnlyPermission: cfg.tools?.enabled === false,
+      });
+      const recorded = recordDispatchRoute({
+        sessionId,
+        workspace: activeWorkspacePath ?? "",
+        decision,
+      });
+      await streamWrite(`data: ${JSON.stringify({
+        type: "route_decision",
+        route: decision.route,
+        reason: decision.reason,
+        read_only: decision.readOnly,
+        work_id: recorded.workId,
+        session_id: sessionId,
+      })}\n\n`);
+      if (selectorEligible && decision.route === "direct") {
+        selectorDirect = true;
+      } else if (selectorEligible && activeWorkspacePath) {
+        extendForLocalInference(turnBudget, cfg.active_backend);
+        const execution = serverHarnessExecution();
+        const selectorMessage = decision.reason === "resume_unfinished" && decision.objective
+          ? `${decision.objective}\n\nResume note: ${message}`
+          : message;
+        const envSelectorFlag = (name: string, fallback: boolean): boolean => {
+          const value = process.env[name];
+          if (value === "1") return true;
+          if (value === "0") return false;
+          return fallback;
+        };
+        const selected = await runChatHarnessSelector({
+          workspace: activeWorkspacePath,
+          message: selectorMessage,
+          ...(decision.readOnly ? { readOnly: true } : {}),
+          ...(recorded.workId ? {
+            handoff: {
+              workId: recorded.workId,
+              objective: decision.objective ?? message,
+              model: cfg.llama_cpp.model,
+              startedAt: new Date(turnBudget.startedAt).toISOString(),
+            },
+          } : {}),
+          baseUrl: cfg.llama_cpp.base_url,
+          model: cfg.llama_cpp.model,
+          signal: streamAbort.signal,
+          deadlineAt: turnBudget.deadlineAt,
+          liveDeadlineAt: () => Date.now() + turnBudget.remainingMs(),
+          finalizationReserveMs: turnBudget.finalization_reserve_ms,
+          sessionId,
+          turnId: `${sessionId}:${turnBudget.startedAt}`,
+          flags: {
+            checkpoints: envSelectorFlag("JARVIS_SELECTOR_CHECKPOINTS", true),
+            stableCache: envSelectorFlag("JARVIS_SELECTOR_STABLE_CACHE", true),
+            readBundle: envSelectorFlag("JARVIS_SELECTOR_READ_BUNDLE", true),
+            fusedFirstAction: envSelectorFlag("JARVIS_SELECTOR_FUSED_ACTION", false),
+          },
+          sensors: execution.sensors,
+          runMaker: execution.runMaker,
+          ...(ctx.requestApproval ? { requestApproval: ctx.requestApproval } : {}),
+          onProgress: async (line) => {
+            await streamWrite(`data: ${JSON.stringify({ type: "stream_event", delta: { text: `${line}\n` }, session_id: sessionId })}\n\n`);
+          },
+        });
+        if (selected.kind === "direct") selectorDirect = true;
+        else {
+          recordMemoryTerminal(selected.subtype === "success" ? "completed" : "partial", selected.code ?? null);
+          await session.finish(selected.text, {
+            subtype: selected.subtype,
+            isError: false,
+            ...(selected.code ? { code: selected.code, reason: selected.reason } : {}),
+          });
+          return;
+        }
+      }
+
       // ── Orchestrator path (PAMO-SET Phase 2) ─────────────────────
-      if (cfg.orchestrator?.enabled) {
+      if (cfg.orchestrator?.enabled && !selectorDirect) {
         // Task 3.3: fail-fast memo. If this request is a near-identical retry
         // of a request that just failed for lack of evidence/progress (and
         // carries nothing new — no concrete file, no 'force deep read'),
@@ -2800,7 +2904,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
 
           if (isLocalInference) {
             if (isLlamaCpp) {
-              requestBody.max_tokens = Math.max(4_096, callOptions?.max_tokens ?? cfg.max_tokens);
+              requestBody.max_tokens = normalizeLlamaOutputTokens(callOptions?.max_tokens ?? cfg.max_tokens);
               requestBody.temperature = callOptions?.temperature ?? cfg.temperature;
               if (cfg.top_p !== undefined) requestBody.top_p = cfg.top_p;
               requestBody.cache_prompt = true;
@@ -2986,6 +3090,9 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
 
           let fetchRes: Response;
           let actualModelUsed = modelName;
+          if (isLlamaCpp) {
+            applyLlamaGenerationBounds(requestBody, providerContextWindow ?? cfg.llama_cpp.context_window, cfg.llama_cpp.reasoning_budget);
+          }
           let actualProviderUsed: string = isLlamaCpp ? "llama_cpp" : isOllama ? "ollama" : effectiveProvider;
           try {
             if (useFallback) {
@@ -3293,6 +3400,9 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           let degenerateCheckCounter = 0;
           let degenerateStreamDetected = false;
           const stageName = callOptions?.stageLabel ?? "agent";
+          const localReasoning = actualProviderUsed === "llama_cpp"
+            ? createLocalReasoningGuard(requestBody.reasoning_budget_tokens) : undefined;
+          let localReasoningLimitExceeded = false;
           const streamLiveness = createStreamLivenessTracker({
             interTokenMs: MODEL_INTER_TOKEN_TIMEOUT_MS,
             visibleMs: MODEL_VISIBLE_PROGRESS_TIMEOUT_MS,
@@ -3450,6 +3560,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             if (stopReason === "visible_progress_timeout") {
               throw new VisibleProgressTimeoutError(actualModelUsed, stageName, MODEL_VISIBLE_PROGRESS_TIMEOUT_MS, actualProviderUsed);
             }
+            if (localReasoningLimitExceeded) throw new LocalReasoningLimitError();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split("\n");
@@ -3489,12 +3600,24 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
 
                 const deltaText = extractDeltaText(choice);
                 if (deltaText.reasoning) {
-                  // Reasoning proves the model is alive, but it is not the
-                  // visible first token used for latency telemetry. Start the
-                  // transport/visible-progress watchdogs without reporting a
-                  // visible token latency.
                   markTransportProgress();
+                  if (localReasoning) {
+                    const status = localReasoning.push(deltaText.reasoning);
+                    if (status === "repeating" || status === "over_budget") {
+                      degenerateStreamDetected = status === "repeating";
+                      localReasoningLimitExceeded = status === "over_budget";
+                      void cancelReader("Local reasoning guard stopped generation");
+                      break;
+                    }
+                    // Local reasoning has both a token bound and a stage deadline.
+                    // Keep visible-first-token telemetry tied to answer/tool output.
+                    streamLiveness.onBoundedReasoningProgress();
+                    if (status === "started") {
+                      await streamWrite(`data: ${JSON.stringify({ type: "agent_activity", stage: "local_reasoning", text: "Local model is reasoning", session_id: sessionId })}\n\n`);
+                    }
+                  }
                 }
+                if (deltaText.visible || choice.delta?.tool_calls?.length) localReasoning?.finishPhase();
                 let chunkText = deltaText.visible;
                 if (chunkText) {
                   chunkText = chunkText.replace(/<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|<\|im_sep\|>/g, "");
@@ -4964,6 +5087,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           requirement: turnReq.requirement,
           repeated: repetitionVerdict.repeated,
           checkResult: result.checkResult,
+          readBackVerified: dataFileReadBackVerified(successfulToolCalls),
         });
         // Task 5.3: verification-gated reward floor. Apply only when the floor
         // is *stricter* than decideCompletion — never promote partial
@@ -5455,6 +5579,10 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       let forceFinalAnswerOnly = false;
       let verifiedWebSearchDone = false;
       let toolExecutionCount = 0;
+      let lengthRecoveryUsed = false;
+      let readRedirectUsed = false;
+      const verifiedWritePaths: string[] = [];
+      const seenReads: Array<{ path: string; start: number; end: number }> = [];
       // DD-088: `<tool_call>` blocks the model emitted that could not be
       // parsed. They never execute, but they are reported and stop a turn
       // with no other calls from settling as a clean success.
@@ -5465,6 +5593,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       lastFallbackModel = undefined;
       const requiresVerifiedWebSearch = cfg.tools.enabled && hasExplicitWebSearchIntent(message);
       const requiresLocalToolUse = cfg.tools.enabled && hasLocalWorkspaceToolIntent(message);
+      if (isLlamaCpp) extendForLocalInference(turnBudget, cfg.active_backend);
 
        const cachedTextToolInstructions = cfg.tools.enabled && useTextToolProtocol
         ? buildTextToolInstructions(runtime.listTools())
@@ -5611,7 +5740,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         const requestBody: Record<string, any> = { model: modelName, messages: normalizedMessages, stream: true };
         if (isOllama) {
           if (isLlamaCpp) {
-            requestBody.max_tokens = Math.max(4_096, cfg.max_tokens);
+            requestBody.max_tokens = normalizeLlamaOutputTokens(cfg.max_tokens);
             requestBody.temperature = effectiveTemp;
             if (cfg.top_p !== undefined) requestBody.top_p = cfg.top_p;
             requestBody.cache_prompt = true;
@@ -5700,7 +5829,9 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         const ctrl = new AbortController();
         const requestBudgetMs = computeBoundedRequestTimeoutMs("agent_loop", turnBudget, requestTimeout);
         let turnDeadlineAbortedRequest = false;
-        const transportBudgetMs = isLlamaCpp ? requestBudgetMs + LLAMA_WARMUP_BUDGET_MS : requestBudgetMs;
+        const transportBudgetMs = isLlamaCpp
+          ? directLocalPrefillRemainingMs(directAttemptStartedAt, requestBudgetMs, turnBudget.deadlineAt, Date.now())
+          : requestBudgetMs;
         const timeout = setTimeout(() => {
           turnDeadlineAbortedRequest = Date.now() >= turnBudget.deadlineAt;
           ctrl.abort();
@@ -5770,6 +5901,9 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             // request still happens (recordInference needs SOMETHING to bucket
             // the turn under).
             lastProviderUsed = isLlamaCpp ? "llama_cpp" : isOllama ? "ollama" : "openrouter";
+            if (isLlamaCpp) {
+              applyLlamaGenerationBounds(requestBody, cfg.llama_cpp.context_window, cfg.llama_cpp.reasoning_budget);
+            }
             const directRequest = () => fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(requestBody), signal: ctrl.signal });
             fetchRes = isLlamaCpp
               ? await withLlamaWarmup("agent_loop", ctrl.signal, directRequest)
@@ -5804,6 +5938,14 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             throw new TurnDeadlineExceededError("agent_loop_request", TOTAL_TURN_TIMEOUT_MS);
           }
           if (fetchErr.name === "AbortError") {
+            const cause = classifyBodyAbort({
+              cancelled: false,
+              turnBudget: false,
+              semanticSeen: false,
+            });
+            if (isLlamaCpp && cause === "stalled") {
+              throw new FirstTokenTimeoutError(modelName, "agent_loop", transportBudgetMs, lastProviderUsed);
+            }
             throw new Error(requestTimeoutMessage(requestBudgetMs));
           }
           if (isOllama && (fetchErr.message?.includes("ECONNREFUSED") || fetchErr.message?.includes("fetch failed"))) {
@@ -5877,6 +6019,9 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 choice: "fallback",
                 startedAt: Date.now(),
               };
+              if (isLlamaCpp) {
+                applyLlamaGenerationBounds(requestBody, cfg.llama_cpp.context_window, cfg.llama_cpp.reasoning_budget);
+              }
               const retryRequest = () => fetch(baseUrl, { method: "POST", headers, body: JSON.stringify(requestBody), signal: retryCtrl.signal });
               fetchRes = isLlamaCpp
                 ? await withLlamaWarmup("agent_loop", retryCtrl.signal, retryRequest)
@@ -5929,6 +6074,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           throw new Error("No response body from API");
         }
         cleanupRequestAbort();
+        clearTimeout(timeout);
         const cancelReader = createIdempotentReaderCancel(reader);
         const cleanupReaderAbort = registerAbortHandler(streamAbort.signal, () => {
           void cancelReader("Session turn cancelled");
@@ -5954,14 +6100,15 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         // despite the override being "in effect". `firstTokenTimeoutFor`
         // clamps to [1_000, 60_000] so this watchdog can never fire
         // after the outer 60s stream-stall watchdog would have.
-        const agentLoopPool = new AgentPool(await routableAgentsWithProviderHealth(cfg));
-        const firstTokenMs = firstTokenTimeoutFor(
-          agentLoopPool,
-          modelName,
-          MODEL_FIRST_TOKEN_TIMEOUT_MS,
-          60_000,
-          lastProviderUsed,
-        );
+        const firstTokenMs = isLlamaCpp
+          ? directLocalPrefillRemainingMs(directAttemptStartedAt, requestBudgetMs, turnBudget.deadlineAt, Date.now())
+          : firstTokenTimeoutFor(
+            new AgentPool(await routableAgentsWithProviderHealth(cfg)),
+            modelName,
+            MODEL_FIRST_TOKEN_TIMEOUT_MS,
+            60_000,
+            lastProviderUsed,
+          );
         // P0-B (2026-07-02): see FirstTokenTimeoutError in this file.
         // The previous build called `streamAbort.abort("First-token timeout")`
         // from inside this timer — same abort domain as the user Stop
@@ -5973,42 +6120,54 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         // `streamJarvis` catch block surfaces as a structured
         // `error` frame with `code: "first_token_timeout"`.
         let firstTokenTimeoutFired = false;
+        let turnDeadlineExceeded = false;
         const firstTokenTimer = setTimeout(() => {
           if (!firstTokenReceived && !streamAbort.signal.aborted) {
-            firstTokenTimeoutFired = true;
+            if (isLlamaCpp && Date.now() >= turnBudget.deadlineAt) turnDeadlineExceeded = true;
+            else firstTokenTimeoutFired = true;
             console.warn(`[Jarvis Agent Loop] First-token timeout (${firstTokenMs / 1000}s) on model=${modelName} — aborting stream`);
             cancelReader("First-token timeout").catch(() => {});
           }
         }, firstTokenMs);
         let streamIdleTimeoutFired = false;
-        let turnDeadlineExceeded = false;
         // Intra-stream degeneration guard (stream-degeneration.ts): see the
         // matching comment in the orchestrator callModel read loop above.
         let degenerateCheckCounter = 0;
         let degenerateStreamDetected = false;
-        const streamIdleWatchdog = new ResettableWatchdog(
-          MODEL_INTER_TOKEN_TIMEOUT_MS,
-          () => {
+        let visibleProgressTimeoutFired = false;
+        let localReasoningLimitExceeded = false;
+        let localFinishReason: string | undefined;
+        const localReasoning = isLlamaCpp ? createLocalReasoningGuard(requestBody.reasoning_budget_tokens) : undefined;
+        const streamLiveness = createStreamLivenessTracker({
+          interTokenMs: MODEL_INTER_TOKEN_TIMEOUT_MS,
+          visibleMs: MODEL_VISIBLE_PROGRESS_TIMEOUT_MS,
+          watchVisible: isLlamaCpp,
+          onTransportStall: () => {
             streamIdleTimeoutFired = true;
-            console.warn(`[Jarvis Agent Loop] Inter-token timeout (${MODEL_INTER_TOKEN_TIMEOUT_MS / 1000}s) on model=${actualModelUsed} — cancelling reader`);
-            cancelReader("Inter-token timeout").catch(() => {});
+            void cancelReader("Inter-token timeout");
           },
-        );
-        const markSemanticProgress = () => {
+          onVisibleStall: () => {
+            visibleProgressTimeoutFired = true;
+            void cancelReader("Visible-progress timeout");
+          },
+        });
+        const markSemanticProgress = (visible = true) => {
           if (!firstTokenReceived) {
             firstTokenReceived = true;
             clearTimeout(firstTokenTimer);
-            streamIdleWatchdog.start();
-          } else {
-            streamIdleWatchdog.touch();
           }
+          if (visible) streamLiveness.onVisibleProgress();
+          else streamLiveness.onTransportProgress();
         };
+        const generationDeadlineAt = isLlamaCpp
+          ? turnBudget.deadlineAt - turnBudget.finalization_reserve_ms
+          : turnBudget.deadlineAt;
         const turnDeadlineTimer = setTimeout(() => {
           if (!streamAbort.signal.aborted) {
             turnDeadlineExceeded = true;
             cancelReader("Turn deadline exceeded").catch(() => {});
           }
-        }, Math.max(0, turnBudget.deadlineAt - Date.now()));
+        }, Math.max(0, generationDeadlineAt - Date.now()));
         let activeToolCalls: any[] = [];
         const holdVisibleText = !forceFinalAnswerOnly
           && ((requiresVerifiedWebSearch && !verifiedWebSearchDone)
@@ -6026,7 +6185,24 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             if (streamAbort.signal.aborted) {
               await emitCancelled();
             }
-            const readResult = await reader.read();
+            let readResult: ReadableStreamReadResult<Uint8Array>;
+            try {
+              readResult = await reader.read();
+            } catch (readErr: any) {
+              const aborted = readErr?.name === "AbortError" || /aborted/i.test(String(readErr?.message ?? ""));
+              if (!aborted) throw readErr;
+              const cause = classifyBodyAbort({
+                cancelled: streamAbort.signal.aborted,
+                turnBudget: turnDeadlineExceeded || Date.now() >= generationDeadlineAt,
+                semanticSeen: firstTokenReceived,
+              });
+              if (cause === "cancelled") await emitCancelled();
+              if (cause === "turn_budget") throw new TurnDeadlineExceededError("agent_loop", turnBudget.turn_ms);
+              if (firstTokenReceived) {
+                throw new StreamIdleTimeoutError(modelName, "agent_loop", MODEL_INTER_TOKEN_TIMEOUT_MS, lastProviderUsed ?? "llama_cpp");
+              }
+              throw new FirstTokenTimeoutError(modelName, "agent_loop", firstTokenMs, lastProviderUsed ?? "llama_cpp");
+            }
             const { done, value } = readResult;
             // P0-B (2026-07-02): the first-token watchdog sets the flag
             // (and calls `reader.cancel()`) without touching `streamAbort`.
@@ -6036,6 +6212,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             const stopReason = resolveReadStopReason({
               firstTokenTimedOut: firstTokenTimeoutFired,
               streamIdleTimedOut: streamIdleTimeoutFired,
+              visibleProgressTimedOut: visibleProgressTimeoutFired,
               turnDeadlineExceeded,
               degenerateStreamDetected,
               signal: streamAbort.signal,
@@ -6053,6 +6230,10 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             if (stopReason === "turn_deadline_exceeded") {
               throw new TurnDeadlineExceededError("agent_loop", turnBudget.turn_ms);
             }
+            if (stopReason === "visible_progress_timeout") {
+              throw new VisibleProgressTimeoutError(actualModelUsed, "agent_loop", MODEL_VISIBLE_PROGRESS_TIMEOUT_MS, lastProviderUsed);
+            }
+            if (localReasoningLimitExceeded) throw new LocalReasoningLimitError();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split("\n");
@@ -6081,12 +6262,26 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                   }
                 }
 
-                const agentDelta = extractDeltaText(json.choices?.[0]);
+                const choice = json.choices?.[0];
+                if (isLlamaCpp && choice?.finish_reason) localFinishReason = choice.finish_reason;
+                const agentDelta = extractDeltaText(choice);
                 if (agentDelta.reasoning) {
-                  // Hidden reasoning is semantic progress for the watchdog,
-                  // but stays out of the user-visible turn text.
-                  markSemanticProgress();
+                  markSemanticProgress(false);
+                  if (localReasoning) {
+                    const status = localReasoning.push(agentDelta.reasoning);
+                    if (status === "repeating" || status === "over_budget") {
+                      degenerateStreamDetected = status === "repeating";
+                      localReasoningLimitExceeded = status === "over_budget";
+                      void cancelReader("Local reasoning guard stopped generation");
+                      break;
+                    }
+                    streamLiveness.onBoundedReasoningProgress();
+                    if (status === "started") {
+                      await writer.write(encoder.encode(`data: ${JSON.stringify({ type: "agent_activity", stage: "local_reasoning", text: "Local model is reasoning", session_id: sessionId })}\n\n`));
+                    }
+                  }
                 }
+                if (agentDelta.visible || choice?.delta?.tool_calls?.length) localReasoning?.finishPhase();
                 let content: string | undefined = agentDelta.visible || undefined;
                 if (content) {
                   // Strip ChatML leakage tokens
@@ -6130,9 +6325,34 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           clearTimeout(timeout);
           clearTimeout(firstTokenTimer);
           clearTimeout(turnDeadlineTimer);
-          streamIdleWatchdog.stop();
+          streamLiveness.stop();
           cleanupReaderAbort();
           cleanupRequestAbort();
+        }
+
+        if (localFinishReason === "length") {
+          const complete = activeToolCalls.length > 0 && activeToolCalls.every((call) =>
+            Boolean(call?.name) && toolArgumentsComplete(call?.arguments ?? ""),
+          );
+          if (!complete) {
+            // A truncated tool call must never execute. One smaller edit may follow.
+            if (holdVisibleText && turnText.trim() && !activeToolCalls.some((call) => call?.name)) {
+              await emitVisibleText(turnText);
+            }
+            await completeReasoning();
+            const recovery = lengthLimitRecovery({
+              argumentsText: activeToolCalls.map((call) => call?.arguments ?? "").join(""),
+              verifiedPaths: verifiedWritePaths,
+              nextAction: "Make one smaller edit toward the unfinished file.",
+              used: lengthRecoveryUsed,
+            });
+            if (recovery.retry) {
+              lengthRecoveryUsed = true;
+              currentPrompt = recovery.message;
+              continue;
+            }
+            throw new LocalReasoningLimitError(recovery.message);
+          }
         }
 
         if (pendingDirectRoute) {
@@ -6516,7 +6736,36 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               ctx,
             );
             const toolOutput = toolResult.is_error ? (toolResult.error || toolResult.output) : toolResult.output;
-            const preparedToolResult = prepareToolResultForContext(toolOutput, MAX_TOOL_RESULT_CHARS);
+            let modelToolOutput = tc.function.name === "read_file" && !toolResult.is_error
+              ? readFileContext(toolOutput, MAX_TOOL_RESULT_CHARS)
+              : toolOutput;
+            if (!toolResult.is_error && (tc.function.name === "write_file" || tc.function.name === "edit_file")) {
+              const written = typeof parsedArgs.path === "string" ? parsedArgs.path : "";
+              if (written && !verifiedWritePaths.includes(written)) verifiedWritePaths.push(written);
+            }
+            if (tc.function.name === "read_file" && !toolResult.is_error) {
+              const numbers = [...toolOutput.matchAll(/^\s*(\d+)\s\|/gm)].map((match) => Number(match[1]));
+              const readPath = typeof parsedArgs.path === "string" ? parsedArgs.path : "";
+              if (readPath && numbers.length > 0) {
+                const start = numbers[0]!;
+                const end = numbers[numbers.length - 1]!;
+                const decision = repeatedReadRedirect({
+                  path: readPath,
+                  start,
+                  end,
+                  seen: seenReads,
+                  missing: [],
+                  used: readRedirectUsed,
+                });
+                if (decision.redirect) {
+                  readRedirectUsed = true;
+                  modelToolOutput = decision.note;
+                } else {
+                  seenReads.push({ path: readPath, start, end });
+                }
+              }
+            }
+            const preparedToolResult = prepareToolResultForContext(modelToolOutput, MAX_TOOL_RESULT_CHARS);
             toolExecutionCount++;
             // DD-048: a native web_search only counts as verified when the
             // runtime result succeeded; prior success stays sticky.
@@ -6615,6 +6864,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       const isVisibleProgressTimeout = error?.name === "VisibleProgressTimeoutError";
       const isTurnDeadlineExceeded = error?.name === "TurnDeadlineExceededError";
       const isDegenerateStream = error?.name === "DegenerateStreamError";
+      const isLocalReasoningLimit = error instanceof LocalReasoningLimitError;
       // DD-102: the fitter refused to build a request it could not make valid.
       const isContextTooSmall = error?.name === "ContextTooSmallError";
       const isLlamaWarmupFailure = error instanceof LlamaWarmupError || error?.code === "llama_model_unavailable";
@@ -6630,7 +6880,9 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 ? "degenerate_stream"
                 : isContextTooSmall
                   ? CONTEXT_TOO_SMALL
-                  : isLlamaWarmupFailure
+                  : isLocalReasoningLimit
+                    ? "local_generation_limit"
+                    : isLlamaWarmupFailure
                     ? "llama_model_unavailable"
           : undefined;
       const userFacingMsg = isLlamaWarmupFailure
@@ -6699,6 +6951,8 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         await session.error(userFacingMsg, errorCode, routePlan.summary());
       } catch {}
     } finally {
+      releaseLocalSlot?.();
+      releaseLocalSlot = undefined;
       if (orchestratorRunFinalizer && !orchestratorRunFinalizer.isFinalized()) {
         try {
           orchestratorRunFinalizer.finalize({
@@ -7530,8 +7784,11 @@ async function warmPersistentConductorUntilReady(): Promise<void> {
   let attempt = 0;
   while (loadConfig().orchestrator.conductor.enabled && loadConfig().orchestrator.conductor.keep_warm) {
     try {
-      const { model, latencyMs } = await persistentConductor.warmUp();
-      console.log(`[PersistentConductor] warm model=${model} latency_ms=${latencyMs}`);
+      const llamaCpp = loadConfig().orchestrator.conductor.kv_backend === "llama_cpp";
+      const { model, latencyMs } = llamaCpp
+        ? await persistentConductor.ensureModelLoaded()
+        : await persistentConductor.warmUp();
+      console.log(`[PersistentConductor] ${llamaCpp ? "model loaded" : "warm"} model=${model} latency_ms=${latencyMs}${llamaCpp ? " prefill=deferred" : ""}`);
       persistentConductor.startKeepWarm();
       return;
     } catch (error) {

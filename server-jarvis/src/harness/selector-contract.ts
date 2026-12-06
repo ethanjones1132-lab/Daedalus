@@ -1,0 +1,258 @@
+export type HandlingMode = "implementation" | "artifact" | "read_only";
+export type RequirementState = "open" | "unverified" | "blocked" | "verified";
+export type ReceiptOutcome = "pass" | "fail" | "missing" | "stale" | "denied" | "zero_tests";
+
+export interface Requirement {
+  id: string;
+  /** Where the requirement came from: the original request, or an accepted spec. */
+  source: string;
+  mode: HandlingMode;
+  /** Verifier ids from the closed runtime registry. A made-up id cannot close the item. */
+  verifierIds: string[];
+  /** Basename token an artifact requirement must prove, such as README. */
+  artifactToken?: string;
+}
+
+export interface TaskContract {
+  revision: number;
+  request: string;
+  requirements: Requirement[];
+}
+
+export interface CheckReceipt {
+  verifierId: string;
+  /** Requirements this result is explicitly allowed to close. A suite pass closes nothing else. */
+  requirementIds: readonly string[];
+  inputFingerprint: string;
+  outcome: ReceiptOutcome;
+  fresh: boolean;
+  evidenceRef: string;
+}
+
+export interface ContractCheckpoint {
+  writes: readonly string[];
+  reads: readonly string[];
+  findings: string;
+  /** Basenames whose read-back hash still matches the write that settled. */
+  provenBasenames?: readonly string[];
+  /** Set together with a receipt fingerprint. A mismatch makes a pass stale. */
+  fingerprint?: string;
+}
+
+export interface ContractDecision {
+  states: Record<string, RequirementState>;
+  terminal: "success" | "partial";
+  gaps: string[];
+  visible: string[];
+}
+
+export function deriveContract(input: {
+  request: string;
+  audit: boolean;
+  readOnly: boolean;
+  artifactPath?: string;
+  requiredVerifierIds: readonly string[];
+}): TaskContract {
+  const request = input.request;
+  const requirements: Requirement[] = [];
+  if (input.audit || (input.readOnly && !input.artifactPath)) {
+    requirements.push({
+      id: "R-audit",
+      source: "request",
+      mode: "read_only",
+      verifierIds: ["read_coverage"],
+    });
+    return { revision: 1, request, requirements };
+  }
+  const browser = !input.audit && !input.readOnly && !input.artifactPath && input.requiredVerifierIds.length === 0
+    ? deriveBrowserContract(request)
+    : undefined;
+  if (browser) return browser;
+  if (input.artifactPath && input.requiredVerifierIds.length === 0) {
+    requirements.push({
+      id: "R-artifact",
+      source: "request",
+      mode: "artifact",
+      verifierIds: [`artifact:${baseName(input.artifactPath)}`],
+      artifactToken: baseName(input.artifactPath),
+    });
+    return { revision: 1, request, requirements };
+  }
+  for (const verifierId of input.requiredVerifierIds) {
+    requirements.push({
+      id: `R-${verifierId}`,
+      source: "request",
+      mode: "implementation",
+      verifierIds: [verifierId],
+    });
+  }
+  if (/\breadme\b/i.test(request) && !requirements.some((item) => item.artifactToken?.toLowerCase() === "readme")) {
+    requirements.push({
+      id: "R-readme",
+      source: "request",
+      mode: "artifact",
+      verifierIds: ["artifact:README"],
+      artifactToken: "README",
+    });
+  }
+  if (/\bcli\b/i.test(request) && !requirements.some((item) => item.id === "R-cli")) {
+    requirements.push({
+      id: "R-cli",
+      source: "request",
+      mode: "implementation",
+      verifierIds: ["cli_behavior"],
+    });
+  }
+  return { revision: 1, request, requirements };
+}
+
+/**
+ * A later role may add a requirement. It cannot rename one or swap its verifier.
+ * The original request text stays on the contract.
+ */
+export function proposeRequirements(contract: TaskContract, proposed: readonly Requirement[]): TaskContract {
+  const known = new Set(contract.requirements.map((item) => item.id));
+  const added = proposed.filter((item) => item.id && !known.has(item.id) && item.verifierIds.length > 0);
+  if (added.length === 0) return contract;
+  return {
+    ...contract,
+    revision: contract.revision + 1,
+    requirements: [...contract.requirements, ...added.map((item) => ({ ...item, source: item.source || "accepted" }))],
+  };
+}
+
+export function evaluateContract(
+  contract: TaskContract,
+  checkpoint: ContractCheckpoint,
+  receipts: readonly CheckReceipt[] = [],
+): ContractDecision {
+  const states: Record<string, RequirementState> = {};
+  const gaps: string[] = [];
+  const visible: string[] = [];
+  const proven = new Set((checkpoint.provenBasenames ?? []).map((name) => name.toLowerCase()));
+  const writes = checkpoint.writes.map((file) => file.toLowerCase());
+
+  for (const requirement of contract.requirements) {
+    const matching = receipts.filter((receipt) =>
+      receipt.requirementIds.includes(requirement.id) && requirement.verifierIds.includes(receipt.verifierId));
+    for (const receipt of matching) {
+      if (receipt.outcome !== "pass") visible.push(`${requirement.id} ${receipt.verifierId}: ${receipt.outcome}`);
+    }
+    const current = matching.filter((receipt) => receiptCurrent(receipt, checkpoint));
+    states[requirement.id] = stateFor(requirement, current, checkpoint, proven, writes);
+    if (states[requirement.id] !== "verified") {
+      gaps.push(`${requirement.id} is ${states[requirement.id]}`);
+    }
+  }
+
+  const terminal = contract.requirements.length > 0 && contract.requirements.every((item) => states[item.id] === "verified")
+    ? "success"
+    : "partial";
+  return { states, terminal, gaps, visible };
+}
+
+export function receiptsFromSensors(
+  contract: TaskContract,
+  sensors: { sensors: ReadonlyArray<{ sensor_id: string; status: string }> } | undefined,
+): CheckReceipt[] {
+  if (!sensors) return [];
+  const receipts: CheckReceipt[] = [];
+  for (const sensor of sensors.sensors) {
+    const requirementIds = contract.requirements
+      .filter((requirement) => requirement.verifierIds.includes(sensor.sensor_id))
+      .map((requirement) => requirement.id);
+    if (requirementIds.length === 0) continue;
+    receipts.push({
+      verifierId: sensor.sensor_id,
+      requirementIds,
+      inputFingerprint: "",
+      outcome: sensorOutcome(sensor.status),
+      fresh: true,
+      evidenceRef: sensor.sensor_id,
+    });
+  }
+  return receipts;
+}
+
+function sensorOutcome(status: string): ReceiptOutcome {
+  if (status === "zero") return "pass";
+  if (status === "zero_tests") return "zero_tests";
+  if (status === "denied" || status === "unapproved") return "denied";
+  if (status === "not_applicable" || status === "skipped") return "missing";
+  return "fail";
+}
+
+function receiptCurrent(receipt: CheckReceipt, checkpoint: ContractCheckpoint): boolean {
+  if (receipt.outcome === "stale") return false;
+  if (receipt.outcome === "pass" && !receipt.fresh) return false;
+  if (receipt.inputFingerprint && checkpoint.fingerprint && receipt.inputFingerprint !== checkpoint.fingerprint) return false;
+  return true;
+}
+
+function stateFor(
+  requirement: Requirement,
+  receipts: readonly CheckReceipt[],
+  checkpoint: ContractCheckpoint,
+  proven: Set<string>,
+  writes: readonly string[],
+): RequirementState {
+  if (receipts.some((receipt) => receipt.outcome === "denied")) return "blocked";
+  if (requirement.mode === "read_only") {
+    if (checkpoint.findings.trim() && checkpoint.reads.length > 0) return "verified";
+    if (checkpoint.findings.trim() || checkpoint.reads.length > 0) return "unverified";
+    return "open";
+  }
+  if (requirement.mode === "artifact") {
+    const token = (requirement.artifactToken ?? "").toLowerCase();
+    if (token && [...proven].some((name) => name.includes(token))) return "verified";
+    if (token && writes.some((file) => file.includes(token))) return "unverified";
+    return receipts.some((receipt) => receipt.outcome === "pass") ? "verified" : "open";
+  }
+  if (receipts.some((receipt) => receipt.outcome === "pass")) return "verified";
+  if (receipts.length > 0) return "unverified";
+  return "open";
+}
+
+const BROWSER_ARTIFACT = /\b(?:build|remake|make|create)\b[\s\S]{0,160}\b(?:game|browser)\b/i;
+const SCRIPT_SRC = /<script[^>]+src=["']([^"']+)["']/gi;
+
+/** A browser deliverable has an entry, local dependencies, and an interaction that files alone cannot close. */
+export function deriveBrowserContract(request: string): TaskContract | undefined {
+  if (!BROWSER_ARTIFACT.test(request)) return undefined;
+  return {
+    revision: 1,
+    request,
+    requirements: [
+      { id: "R-entry", source: "request", mode: "artifact", verifierIds: ["browser_entry"], artifactToken: "index.html" },
+      { id: "R-deps", source: "request", mode: "artifact", verifierIds: ["browser_dependencies"] },
+      { id: "R-interaction", source: "request", mode: "artifact", verifierIds: ["browser_interaction"] },
+    ],
+  };
+}
+
+export function browserDependencyReceipt(files: ReadonlyArray<{ path: string; text: string }>, fingerprint: string): CheckReceipt {
+  const present = new Set(files.map((file) => file.path.replace(/\\/g, "/")));
+  const missing: string[] = [];
+  for (const file of files) {
+    if (!file.path.endsWith(".html")) continue;
+    for (const match of file.text.matchAll(SCRIPT_SRC)) {
+      const src = match[1] ?? "";
+      if (/^https?:/i.test(src)) continue;
+      const resolved = file.path.replace(/\\/g, "/").split("/").slice(0, -1).concat(src).join("/");
+      if (!present.has(resolved)) missing.push(resolved);
+    }
+  }
+  const html = files.some((file) => file.path.endsWith(".html"));
+  return {
+    verifierId: "browser_dependencies",
+    requirementIds: ["R-deps"],
+    inputFingerprint: fingerprint,
+    outcome: html && missing.length === 0 ? "pass" : "missing",
+    fresh: true,
+    evidenceRef: missing.join(", ") || "resolved",
+  };
+}
+
+function baseName(file: string): string {
+  return file.replace(/\\/g, "/").split("/").pop() || file;
+}

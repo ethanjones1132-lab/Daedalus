@@ -1,7 +1,7 @@
+import { jarvisStateRoot } from "../state-root";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "fs";
 import { dirname, join, posix, win32 } from "path";
-import { homedir } from "os";
 import { manifestHash, validateManifest, type HarnessManifest } from "./manifest";
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
@@ -77,8 +77,8 @@ const HARNESS_SCHEMA = `
   );
 `;
 
-function serverStateDbPath(): string {
-  const path = join(homedir(), ".openclaw", "jarvis", "server-state.db");
+export function serverStateDbPath(): string {
+  const path = join(jarvisStateRoot(), "server-state.db");
   try { mkdirSync(dirname(path), { recursive: true }); } catch { /* best effort */ }
   return path;
 }

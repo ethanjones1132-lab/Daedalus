@@ -13,7 +13,7 @@ import { WorkspaceSandboxDeniedError } from "./fs-scope";
 import { preflightCheck } from "./preflight-checks";
 import { ToolExecutionError } from "./tool-types";
 import type { ToolDefinition, ToolCall, ToolResult, ToolErrorCode } from "./tool-types";
-import type { WriteEffectObservation } from "./orchestration/content-fingerprint";
+import type { ContentFingerprint, WriteEffectObservation } from "./orchestration/content-fingerprint";
 
 // ── Re-export tool types so callers import from one place ─────────────────────
 export type { ToolDefinition, ToolCall, ToolResult };
@@ -158,6 +158,14 @@ export interface ExecutionContext {
   signal?: AbortSignal;
   /** Pre/post content hashes recorded by filesystem write handlers for effect gating. */
   write_effects?: WriteEffectObservation[];
+  /** Prepared write, recorded before the bytes are committed. */
+  onWriteIntent?: (intent: import("./orchestration/content-fingerprint").WriteIntent) => void;
+  /** Settled write, recorded even when the caller never reads write_effects. */
+  onWriteSettled?: (effect: WriteEffectObservation) => void;
+  /** Receives a fingerprint of the exact bytes returned by a whole-file read. */
+  onWholeFileRead?: (file: ContentFingerprint) => void;
+  /** A selector batch approval covers all exact hunks or applies none. */
+  atomicMultiEdit?: boolean;
   /**
    * Optional approval prompt for tools whose policy resolves to "ask".
    * When present, `execute()` awaits it on an "ask" decision and only runs the

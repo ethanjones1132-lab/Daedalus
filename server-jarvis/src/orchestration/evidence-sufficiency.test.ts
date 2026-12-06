@@ -133,6 +133,21 @@ describe("explicit workspace read scope", () => {
     expect(scoped.reason).toContain("explicit scope satisfied");
   });
 
+  test("does not lock a write turn whose only 'only' belongs to the output", () => {
+    // 2026-12-05 T1: the loose "read ... only" span treated "write only the
+    // number" as a read-only allowlist of config.json, so the dataset was
+    // never summed and the report was never written.
+    const request =
+      "In D:\\jarvis-lab\\qwen-agent\\t1 read config.json and follow it: sum the column it names from the dataset it names, and write only the number to the report file it names.";
+    expect(resolveWorkspaceReadScope(request, "D:\\jarvis-lab\\qwen-agent\\t1")).toBeUndefined();
+  });
+
+  test("still treats 'read README.md only' as a one-file allowlist", () => {
+    expect(resolveWorkspaceReadScope("read README.md only", root)).toMatchObject({
+      allowedPaths: ["README.md"],
+    });
+  });
+
   test("allows only the root listing and allowlisted file reads", () => {
     const scope = resolveWorkspaceReadScope(request, root)!;
     expect(workspaceReadScopeViolation({ id: "1", name: "list_directory", arguments: { path: root } }, scope)).toBeUndefined();

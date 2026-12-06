@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   applyStricterOutcomeFloor,
+  dataFileReadBackVerified,
   decideCompletion,
   isAuthoritativelyGreen,
 } from "./completion-policy";
@@ -318,5 +319,39 @@ describe("decideCompletion", () => {
       repeated: false,
       checkResult: undefined,
     })).toEqual({ taskStatus: "paused", runOutcome: "partial", reason: "write_unverified" });
+  });
+
+  test("a data file that was read back is verified without a test runner", () => {
+    const calls = [
+      { name: "write_file", arguments: { path: "D:\\jarvis-lab\\qwen-agent\\t2\\reorder.txt" } },
+      { name: "read_file", arguments: { path: "D:/jarvis-lab/qwen-agent/t2/reorder.txt" } },
+    ];
+    expect(dataFileReadBackVerified(calls)).toBe(true);
+    expect(decideCompletion({
+      pipelineOutcome: "success",
+      reconciledStatus: "completed",
+      writeIntent: true,
+      wroteCode: true,
+      repeated: false,
+      readBackVerified: true,
+    })).toEqual({ taskStatus: "completed", runOutcome: "success", reason: "readback_verified" });
+  });
+
+  test("a source write is not verified by reading it back", () => {
+    expect(dataFileReadBackVerified([
+      { name: "write_file", arguments: { path: "stock.py" } },
+      { name: "read_file", arguments: { path: "stock.py" } },
+    ])).toBe(false);
+  });
+
+  test("a failed check still beats a data-file read-back", () => {
+    expect(decideCompletion({
+      pipelineOutcome: "success",
+      reconciledStatus: "completed",
+      writeIntent: true,
+      repeated: false,
+      readBackVerified: true,
+      checkResult: failedCheck,
+    })).toEqual({ taskStatus: "paused", runOutcome: "partial", reason: "verification_failed" });
   });
 });

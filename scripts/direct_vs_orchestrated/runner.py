@@ -148,6 +148,14 @@ def child_env(home: Path, *, workspace: Path) -> dict[str, str]:
     env.update({key: str(value) for key, value in path_values.items()})
     env["JARVIS_SERVER_HOST"] = "127.0.0.1"
     env["JARVIS_WORKSPACE"] = str(isolated_workspace)
+    for key in (
+        "JARVIS_SELECTOR_CHECKPOINTS",
+        "JARVIS_SELECTOR_STABLE_CACHE",
+        "JARVIS_SELECTOR_READ_BUNDLE",
+        "JARVIS_SELECTOR_FUSED_ACTION",
+    ):
+        if key in os.environ:
+            env[key] = os.environ[key]
     for secret in CLOUD_SECRET_NAMES:
         env.pop(secret, None)
     return env
@@ -664,6 +672,7 @@ def build_provenance(
     bun_argv: Sequence[str],
     source_snapshot: dict[str, Any] | None = None,
     artifact_hashes: dict[str, str] | None = None,
+    trial_flags: dict[str, bool | None] | None = None,
 ) -> dict[str, Any]:
     source = source_snapshot if source_snapshot is not None else source_fingerprint(repo_root)
     hashes = artifact_hashes or {
@@ -683,6 +692,12 @@ def build_provenance(
         "bun_sha256": hashes["bun_sha256"],
         "bun_argv_redacted": _redact_argv(bun_argv),
         "hardware": _hardware_facts(),
+        "trial_flags": trial_flags if trial_flags is not None else {
+            "checkpoints": None,
+            "stable_cache": None,
+            "read_bundle": None,
+            "fused_action": None,
+        },
     }
 
 
@@ -1584,6 +1599,7 @@ def _execute_campaign(
 
 def run_comparison(args: argparse.Namespace) -> Path:
     """Start only owned loopback processes, validate readiness, then clean up."""
+    install_trial_flags(args)
     repo_root = REPO_ROOT.resolve(strict=True)
     # This guard recognizes only the server's explicit allowlisted host override
     # or an explicit loopback source bind. The child environment below pins the
@@ -1646,6 +1662,7 @@ def run_comparison(args: argparse.Namespace) -> Path:
         bun_argv=bun_model_argv,
         source_snapshot=source_snapshot,
         artifact_hashes=artifact_hashes,
+        trial_flags=trial_flags_from_args(args),
     )
     configs = build_mode_configs(
         isolated_home=homes,
@@ -1720,7 +1737,37 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bun", type=Path, help="Bun executable path; defaults to the resolved Bun on PATH")
     parser.add_argument("--served-alias", default="jarvis-comparison-local")
     parser.add_argument("--llama-arg", action="append", default=[], help="additional llama-server flag; repeat as needed")
+    parser.add_argument("--checkpoints", action=argparse.BooleanOptionalAction, default=None,
+                        help="arm switch for the requirement journal; omit to keep the server default")
+    parser.add_argument("--stable-cache", action=argparse.BooleanOptionalAction, default=None, dest="stable_cache",
+                        help="arm switch for the stable maker profile")
+    parser.add_argument("--read-bundle", action=argparse.BooleanOptionalAction, default=None, dest="read_bundle",
+                        help="arm switch for the scoped multi-file read")
+    parser.add_argument("--fused-action", action=argparse.BooleanOptionalAction, default=None, dest="fused_action",
+                        help="arm switch for a combined first read")
     return parser
+
+
+TRIAL_FLAG_ENV = {
+    "checkpoints": "JARVIS_SELECTOR_CHECKPOINTS",
+    "stable_cache": "JARVIS_SELECTOR_STABLE_CACHE",
+    "read_bundle": "JARVIS_SELECTOR_READ_BUNDLE",
+    "fused_action": "JARVIS_SELECTOR_FUSED_ACTION",
+}
+
+
+def trial_flags_from_args(args: argparse.Namespace) -> dict[str, bool | None]:
+    return {name: getattr(args, name, None) for name in TRIAL_FLAG_ENV}
+
+
+def install_trial_flags(args: argparse.Namespace) -> None:
+    """Publish arm switches on the allowlisted child environment. None keeps the server default."""
+    for name, key in TRIAL_FLAG_ENV.items():
+        value = getattr(args, name, None)
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = "1" if value else "0"
 
 
 def main(argv: Sequence[str] | None = None) -> int:

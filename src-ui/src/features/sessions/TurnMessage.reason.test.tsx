@@ -24,6 +24,14 @@ describe('TurnMessage partial reason reporting', () => {
     expect(badge).toHaveTextContent('reason not reported');
   });
 
+  it('shows the completion-policy reason when the frame had no code', () => {
+    render(<TurnMessage message={{ ...partialMessage(), terminalReason: 'write_unverified' }} index={2} />);
+
+    const badge = screen.getByLabelText('Partial result');
+    expect(badge).toHaveTextContent('the write could not be verified');
+    expect(badge).not.toHaveTextContent('reason not reported');
+  });
+
   it('shows the server-reported code instead of the fallback text', () => {
     render(<TurnMessage message={partialMessage('upstream_stage_failed')} index={1} />);
 

@@ -1,3 +1,4 @@
+import { jarvisStateRoot } from "./state-root";
 // ═══════════════════════════════════════════════════════════════
 // ── Durable Todo Store ──
 // ═══════════════════════════════════════════════════════════════
@@ -7,7 +8,6 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "fs";
 import { dirname, join } from "path";
-import { homedir } from "os";
 
 export interface TodoItem {
   id: string;
@@ -51,7 +51,7 @@ const TODO_SCHEMA = `
 `;
 
 function serverStateDbPath(): string {
-  const p = join(homedir(), ".openclaw", "jarvis", "server-state.db");
+  const p = join(jarvisStateRoot(), "server-state.db");
   try { mkdirSync(dirname(p), { recursive: true }); } catch { /* best effort */ }
   return p;
 }

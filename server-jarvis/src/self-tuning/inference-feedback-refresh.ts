@@ -1,3 +1,4 @@
+import { jarvisStateRoot } from "../state-root";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -72,7 +73,7 @@ export async function refreshInferenceFeedback(options: {
   if (!scriptPath) {
     return { success: false, output: "", error: "automate_inference_metrics.py not found in runtime assets" };
   }
-  const jarvisRoot = join(homedir(), ".openclaw", "jarvis");
+  const jarvisRoot = jarvisStateRoot();
   const paths: InferenceFeedbackCommandPaths = {
     python: options.paths?.python ?? process.env.JARVIS_PYTHON_BIN ?? "python",
     dbPath: options.paths?.dbPath ?? selfTuningDbPath(),

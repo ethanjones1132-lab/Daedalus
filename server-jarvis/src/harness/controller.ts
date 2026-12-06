@@ -1,4 +1,5 @@
 import type { OrchestratorAgent } from "../orchestration/agent-pool";
+import type { ContentFingerprint } from "../orchestration/content-fingerprint";
 import { runEngine, type EngineControl } from "./engine";
 import type { HarnessManifest } from "./manifest";
 import type { RunBudget } from "./module";
@@ -6,7 +7,7 @@ import type { HarnessRoundInput, HarnessStore } from "./store";
 
 export { MAX_DEADLINE_MS } from "./engine";
 
-export type HarnessStopReason = "passed" | "max_rounds" | "cancelled" | "approval_denied" | "no_progress" | "maker_failed" |
+export type HarnessStopReason = "passed" | "max_rounds" | "cancelled" | "approval_denied" | "write_denied" | "no_progress" | "maker_failed" |
   "checker_rejected" | "deadline" | "run_failed" | "budget_exceeded" | "run_budget" | "harness_stop" | "switch_limit";
 
 export interface HarnessRunResult {
@@ -15,6 +16,29 @@ export interface HarnessRunResult {
   rounds: number;
   /** True when an aborted step outlived the bounded settle wait. */
   abandoned?: boolean;
+  /** Switch the module suggested. A single-attachment run records it and does not apply it. */
+  suggestion?: { id: string; why: string };
+  /** Sensor batch from the attachment's last round, when that round ran sensors. */
+  sensors?: HarnessSensorBatch;
+  /** Maker reports from this attachment, in round order. */
+  narrative?: string;
+  /** Workspace-relative paths this attachment wrote or edited. */
+  written_paths?: string[];
+  /** The last round narrowed sensors. That batch cannot certify the request. */
+  focused?: boolean;
+  /** Planner boundary: the module finished without a command batch. */
+  skipped_sensors?: boolean;
+  /** A chat write the turn cannot resolve. Sensors and another role do not run. */
+  write_block?: WriteBlock;
+  /** Basenames successfully read during this attachment. */
+  reads?: string[];
+}
+
+/** A mutating chat tool the turn cannot retry through another role. */
+export interface WriteBlock {
+  code: "approval_required" | "approval_unavailable" | "approval_rejected" | "policy_denied";
+  path: string;
+  reason: string;
 }
 
 export interface HarnessSensorBatch {
@@ -59,6 +83,30 @@ export interface HarnessMakerInput {
    * workspace-mutating delegate.
    */
   read_only?: boolean;
+  /** A report of observed defects and later changes, with no workspace writes. */
+  audit?: boolean;
+  /**
+   * Chat selector turns use the session's own tool authority. Harness-page
+   * runs leave this unset and keep the pre-authorized maker gate.
+   */
+  chat_authority?: boolean;
+  /** Scoped tool receipts used for artifact read-back in a chat turn. */
+  onFileEvidence?: (kind: "read" | "write", file: ContentFingerprint) => void;
+  onWriteIntent?: import("../tool-runtime").ExecutionContext["onWriteIntent"];
+  onWriteSettled?: import("../tool-runtime").ExecutionContext["onWriteSettled"];
+  /** Hold one effective template mode for this maker trajectory. */
+  stableCache?: boolean;
+  /** Offer the scoped multi-file read. */
+  readBundle?: boolean;
+  /** Stop admitting another model reply after a write once this time is reached. */
+  workDeadlineAt?: number;
+  /** Chat approval hook. Present only when this turn can prompt the user. */
+  requestApproval?: (req: {
+    call_id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+    policy_source: string;
+  }) => Promise<boolean>;
   /**
    * The run's remaining budget when this turn was requested, including its
    * remaining cloud dollars. A boundary that would launch a paid/cloud call
@@ -144,7 +192,14 @@ export interface HarnessControllerInput {
   store: Pick<HarnessStore, "createRun" | "appendRound" | "appendSensorResult" | "appendEvent" | "addRunCost">;
   sensors: (input: { manifest: HarnessManifest; signal: AbortSignal }) => Promise<HarnessSensorBatch>;
   runMaker: (input: HarnessMakerInput) =>
-    Promise<({ failed?: boolean; continue?: boolean; cost_usd?: number } & HarnessMakerUsage & HarnessMakerFailure) | void>;
+    Promise<({
+      failed?: boolean;
+      continue?: boolean;
+      cost_usd?: number;
+      narrative?: string;
+      written_paths?: string[];
+      write_block?: WriteBlock;
+    } & HarnessMakerUsage & HarnessMakerFailure) | void>;
   /** The actual model for a maker that runs outside the delegate pool. */
   localMakerModel?: (input: { manifest: HarnessManifest; signal: AbortSignal }) => string | undefined;
   runChecker: (input: HarnessCheckerInput) => Promise<HarnessCheckerVerdict>;

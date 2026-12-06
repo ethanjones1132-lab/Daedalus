@@ -1,0 +1,577 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { defaultConfig } from "../config";
+import type { HarnessSensorBatch } from "./controller";
+import { runEngine, type EngineInput } from "./engine";
+import { parsePythonUnittest, getHarnessCommand } from "./commands";
+import { requestHarnessChoice } from "./selector-model";
+import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
+import {
+  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isAuditTurn, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
+} from "./selector-gate";
+import { runSelectorLoop, type AttachmentEvidence } from "./selector-loop";
+import { runChatHarnessSelector } from "./chat-selector";
+import { createHarnessMakerTools } from "./maker-tools";
+import { deriveContract } from "./selector-contract";
+import { HarnessStore } from "./store";
+
+const ROOT = "/workspace/project";
+
+function files(paths: Record<string, string>): WorkspaceFiles {
+  return {
+    has: (relativePath) => Object.prototype.hasOwnProperty.call(paths, relativePath),
+    read: (relativePath) => paths[relativePath],
+    files: () => Object.keys(paths),
+  };
+}
+
+function passed(id: string, stdout = "Ran 2 tests in 0.01s\n\nOK"): HarnessSensorBatch["sensors"][number] {
+  return { sensor_id: id, status: "zero", counter: 0, exit_code: 0, stdout };
+}
+
+function failedUnit(): HarnessSensorBatch {
+  return {
+    counter_vector: { python_unittest: 1 },
+    sensors: [{
+      sensor_id: "python_unittest", status: "nonzero", counter: 1, exit_code: 1,
+      stdout: "FAILED (failures=1)",
+    }],
+  };
+}
+
+test("do not edit stays a read-only audit", () => {
+  const message = 'Audit "D:/lab/stock.py" and say which changes to make later. Do not edit it.';
+  expect(isReadOnlyTurn(message)).toBe(true);
+  expect(isAuditTurn(message)).toBe(true);
+  expect(isAuditTurn("Audit stock.py and fix the bug.")).toBe(false);
+});
+
+test("a denied write ends the turn with the finding and does not ask again", async () => {
+  let choices = 0;
+  const result = await runSelectorLoop({
+    request: "fix stock.py", readOnly: false, planning: false, gaps: [], requiredIds: ["python_unittest"],
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => { choices += 1; return JSON.stringify({ choice: "worker" }); },
+    runAttachment: async (): Promise<AttachmentEvidence> => ({
+      harnessId: "worker", run_id: "r", stop_reason: "write_denied", rounds: 1,
+      narrative: "receive overwrites and low uses the wrong comparison",
+      written_paths: ["note.txt"],
+      write_block: { code: "approval_required", path: "reorder.txt", reason: "this surface cannot prompt" },
+    }),
+  });
+  expect(choices).toBe(1);
+  expect(result.subtype).toBe("partial");
+  expect(result.code).toBe("write_denied");
+  expect(result.text).toContain("receive overwrites");
+  expect(result.text).toContain("note.txt");
+  expect(result.text).toContain("reorder.txt");
+  expect(result.text).toContain("cannot prompt");
+});
+
+test("a saved finding survives the cap and the deadline", async () => {
+  const evidence = (): AttachmentEvidence => ({
+    harnessId: "worker", run_id: "r", stop_reason: "harness_stop", rounds: 1,
+    narrative: "receive overwrites the quantity",
+  });
+  let calls = 0;
+  const capped = await runSelectorLoop({
+    request: "fix stock.py", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => { calls += 1; return JSON.stringify({ choice: "worker" }); },
+    runAttachment: async () => evidence(),
+  });
+  expect(capped.code).toBe("attachment_cap");
+  expect(capped.text).toContain("receive overwrites the quantity");
+  expect(calls).toBe(5);
+
+  let clock = 0;
+  const expired = await runSelectorLoop({
+    request: "fix stock.py", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    deadlineAt: 120_000, now: () => clock, signal: new AbortController().signal,
+    choose: async () => JSON.stringify({ choice: "worker" }),
+    runAttachment: async () => { clock = 120_000; return evidence(); },
+  });
+  expect(expired.code).toBe("turn_deadline");
+  expect(expired.text).toContain("receive overwrites the quantity");
+});
+
+test("an audit finishes on findings and a missed read stays open", async () => {
+  const request = "Audit stock.py and say which changes to make later. Do not edit it.";
+  let choices = 0;
+  const done = await runSelectorLoop({
+    request, readOnly: true, audit: true, planning: false, gaps: [], requiredIds: [],
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => { choices += 1; return JSON.stringify({ choice: "planner" }); },
+    runAttachment: async (): Promise<AttachmentEvidence> => ({
+      harnessId: "planner", run_id: "r", stop_reason: "harness_stop", rounds: 1,
+      narrative: "Defect: receive overwrites. Recommendation: accumulate on the next edit.",
+      reads: ["stock.py"],
+    }),
+  });
+  expect(choices).toBe(1);
+  expect(done.subtype).toBe("success");
+  expect(done.text).toContain("receive overwrites");
+  expect(decideAuditCompletion({
+    report: "", reads: [], requested: ["stock.py"], wrote: false, requiredChecks: false, fullPass: false,
+  }).ok).toBe(false);
+});
+
+test("a question and a bare path stay out of the selector", () => {
+  expect(isSelectorWork("What does foo.py do?")).toBe(false);
+  expect(isSelectorWork("How do I write a test?")).toBe(false);
+  expect(isSelectorWork("test")).toBe(false);
+  expect(isSelectorWork("look at src/foo.py")).toBe(false);
+  expect(isSelectorWork("fix the tests")).toBe(true);
+  expect(isSelectorWork("audit this diff")).toBe(true);
+  expect(isSelectorWork("run the tests")).toBe(true);
+  expect(isSelectorWork("Write `reorder.txt` for items at 5 or under.")).toBe(true);
+  expect(isSelectorWork("Write a short poem.")).toBe(false);
+});
+
+test("a Python audit runs discovered unittest and leads with the actual failing result", async () => {
+  let choices = 0;
+  let batches = 0;
+  const result = await runChatHarnessSelector({
+    workspace: ROOT, message: "Audit stock.py. Do not edit it.", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    files: files({ "stock.py": "", "test_stock.py": "" }),
+    fetch: (async () => {
+      if (++choices > 1) throw new Error("Audit should finish");
+      return Response.json({ choices: [{ message: { content: '{"choice":"planner"}' } }] });
+    }) as typeof fetch,
+    runMaker: async ({ onFileEvidence, briefValues, read_only }) => {
+      expect(read_only).toBe(true);
+      expect(briefValues?.task).toContain("one sentence");
+      expect(briefValues?.task).toContain("AssertionError: expected 12, got 7");
+      onFileEvidence?.("read", { path: ROOT + "/stock.py", exists: true, bytes: 1, sha256: "fixture" });
+      return { narrative: "Defect: receive overwrites. Later change: add the received quantity." };
+    },
+    sensors: async ({ manifest }) => {
+      batches += 1;
+      expect(manifest.sensors.map((sensor) => sensor.id)).toEqual(["python_unittest"]);
+      const result = failedUnit();
+      result.sensors[0]!.stdout = "FAIL: test_receive\nAssertionError: expected 12, got 7\nRan 3 tests in 0.001s\nFAILED (failures=1)";
+      return result;
+    },
+  });
+  expect(batches).toBe(1);
+  expect(result.subtype).toBe("success");
+  expect(result.text.split("\n")[0]).toContain("python_unittest: failed (3 tests");
+  expect(result.text).toContain("receive overwrites");
+});
+
+test("an audit that forbids commands does not attach a discovered suite", () => {
+  const plan = buildCheckPlan(ROOT, "Audit stock.py without running tests.", files({ "stock.py": "", "test_stock.py": "" }), true, true);
+  expect(plan.manifest.sensors).toEqual([]);
+});
+
+test("chat stops at the first complete worker batch without another model choice", async () => {
+  let choices = 0;
+  let makers = 0;
+  let batches = 0;
+  const result = await runChatHarnessSelector({
+    workspace: ROOT, message: "Fix stock.py", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    files: files({ "pyproject.toml": "", "stock.py": "" }),
+    fetch: (async () => {
+      if (++choices > 1) throw new Error("Completed work should not need another choice");
+      return Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] });
+    }) as typeof fetch,
+    runMaker: async () => {
+      makers += 1;
+      return { narrative: "Done: receive accumulates\nDone: low includes the threshold", written_paths: ["stock.py"] };
+    },
+    sensors: async () => {
+      batches += 1;
+      return { sensors: [passed("python_unittest", "Ran 3 tests in 0.01s\n\nOK")], counter_vector: { python_unittest: 0 } };
+    },
+  });
+  expect([makers, batches, choices]).toEqual([1, 1, 1]);
+  expect(result.subtype).toBe("success");
+  expect(result.text).toContain("low includes the threshold");
+});
+
+test("a slow approval that crosses the snapshot deadline still delivers the edit", async () => {
+  let clock = 0;
+  let deadline = 120_000;
+  let pausedAt: number | undefined;
+  let choices = 0;
+  const result = await runChatHarnessSelector({
+    workspace: ROOT, message: "Fix stock.py", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: deadline, now: () => clock,
+    liveDeadlineAt: () => pausedAt === undefined ? deadline : deadline + (clock - pausedAt),
+    signal: new AbortController().signal,
+    files: files({ "pyproject.toml": "", "stock.py": "" }),
+    fetch: (async () => {
+      if (++choices > 1) throw new Error("Completed work should not need another choice");
+      return Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] });
+    }) as typeof fetch,
+    runMaker: async () => {
+      pausedAt = clock;
+      clock = 200_000;
+      deadline += clock - pausedAt;
+      pausedAt = undefined;
+      return { narrative: "Done: receive accumulates\nDone: low includes the threshold", written_paths: ["stock.py"] };
+    },
+    sensors: async () => ({ sensors: [passed("python_unittest", "Ran 3 tests in 0.01s\n\nOK")], counter_vector: { python_unittest: 0 } }),
+  });
+  expect(choices).toBe(1);
+  expect(result.subtype).toBe("success");
+  expect(result.text).toContain("receive accumulates");
+});
+
+test("a green batch completes when the deliverable is prose rather than a Done line", async () => {
+  let choices = 0;
+  const prose = "Both defects fixed in stock.py. Done D1: receive() now accumulates. Done D2: low() includes the threshold.";
+  const result = await runChatHarnessSelector({
+    workspace: ROOT, message: "Fix stock.py", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    files: files({ "pyproject.toml": "", "stock.py": "" }),
+    fetch: (async () => {
+      if (++choices > 1) throw new Error("A full pass should not ask for another role");
+      return Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] });
+    }) as typeof fetch,
+    runMaker: async () => ({ narrative: prose, written_paths: ["stock.py"] }),
+    sensors: async () => ({ sensors: [passed("python_unittest", "Ran 3 tests in 0.01s\n\nOK")], counter_vector: { python_unittest: 0 } }),
+  });
+  expect(choices).toBe(1);
+  expect(result.subtype).toBe("success");
+  expect(result.text).toContain("receive() now accumulates");
+  expect(applyReport([], prose).map((item) => item.id)).toEqual(["D1", "D2"]);
+});
+
+test("a later report cannot erase an unresolved deliverable", () => {
+  const first = applyReport([], "Done: wrote the note\nOpen: confirm vendor names");
+  const later = applyReport(first, "Done: read the note back");
+  expect(later.some((item) => item.status === "open" && item.text === "confirm vendor names")).toBe(true);
+});
+
+test("an empty length-limited role reply reaches the correction path", async () => {
+  const raw = await requestHarnessChoice({
+    url: "http://127.0.0.1:1/v1/chat/completions", model: "fixture", system: "pick", snapshot: "state", allowed: ["worker"],
+    signal: new AbortController().signal,
+    fetch: (async () => Response.json({ choices: [{ finish_reason: "length", message: { content: "" } }] })) as typeof fetch,
+  });
+  expect(parseChoice(raw, ["worker"])).toBeUndefined();
+});
+
+test.each(["current", "stale", "missing"] as const)("artifact completion with %s read-back evidence", async (readBack) => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-selector-"));
+  const note = "printer ribbon — Inkline\ngloves large — MediWear\n";
+  const config = defaultConfig(workspace);
+  config.tools.enabled = true;
+  let choices = 0;
+  let checks = 0;
+  try {
+    await writeFile(path.join(workspace, "stock.py"), "# unrelated Python workspace marker\n");
+    await writeFile(path.join(workspace, "note.txt"), "leave intact\n");
+    const result = await runChatHarnessSelector({
+      workspace, message: "Write `reorder.txt` for items at 5 or under.", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      requestApproval: async () => true,
+      fetch: (async () => {
+        const choice = ["worker", "verify", "request_complete", "request_complete"][choices++];
+        if (!choice) throw new Error("unexpected choice");
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ choice }) } }] });
+      }) as typeof fetch,
+      runMaker: async ({ signal, read_only, onFileEvidence, chat_authority, requestApproval }) => {
+        const tools = createHarnessMakerTools({ config, projectRoot: workspace, signal, read_only, onFileEvidence, chat_authority, requestApproval,
+          runSensors: async () => { throw new Error("not applicable"); } });
+        if (!read_only) {
+          const write = tools.find(({ definition }) => definition.name === "write_file")!;
+          expect((await write.execute({ path: "reorder.txt", content: note })).ok).toBe(true);
+          return { narrative: "Wrote reorder.txt with both eligible items and vendors.", written_paths: ["reorder.txt"] };
+        }
+        if (readBack !== "missing") {
+          const read = tools.find(({ definition }) => definition.name === "read_file")!;
+          expect((await read.execute({ path: "reorder.txt" })).ok).toBe(true);
+          if (readBack === "stale") await writeFile(path.join(workspace, "reorder.txt"), "changed externally\n");
+        }
+        return { narrative: "Done: checked both requested lines against stock" };
+      },
+      sensors: async () => { checks += 1; return failedUnit(); },
+    });
+    expect(checks).toBe(0);
+    expect(await readFile(path.join(workspace, "note.txt"), "utf8")).toBe("leave intact\n");
+    if (readBack === "current") {
+      expect(choices).toBe(2);
+      expect(result.subtype).toBe("success");
+      expect(result.text).toContain("Verified read-back: reorder.txt");
+      expect(await readFile(path.join(workspace, "reorder.txt"), "utf8")).toBe(note);
+    } else {
+      expect(result.subtype).toBe("partial");
+    }
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("unittest parser requires a real run", () => {
+  expect(parsePythonUnittest("Ran 2 tests in 0.01s\n\nOK\n", "", 0)).toEqual({ ok: true, counter: 0 });
+  expect(parsePythonUnittest("FAILED (failures=1)\n", "", 1).ok).toBe(true);
+  if (parsePythonUnittest("FAILED (failures=1)\n", "", 1).ok) {
+    expect(parsePythonUnittest("FAILED (failures=1)\n", "", 1)).toEqual({ ok: true, counter: 1 });
+  }
+  expect(parsePythonUnittest("Ran 0 tests in 0.00s\n\nOK\n", "", 0).ok).toBe(false);
+  expect(parsePythonUnittest("Ran 2 tests in 0.01s\n\nOK (skipped=2)\n", "", 0).ok).toBe(false);
+  expect(parsePythonUnittest("Ran 2 tests in 0.01s\n\nOK\n", "", 1).ok).toBe(false);
+  expect(parsePythonUnittest("", "command timed out", 0).ok).toBe(false);
+  const command = getHarnessCommand("python_unittest");
+  expect(command?.fixed_args).toContain("unittest");
+  expect(command?.fixed_args).toContain("discover");
+  expect(command?.executable).toBe(process.platform === "win32" ? "py" : "python3");
+});
+
+test("a failing unittest refuses completion and a later full pass accepts it", () => {
+  const open = applyReport([], "Done D1: receive accumulates\nOpen D2: low stock still uses the wrong comparison");
+  expect(decideCompletion({
+    deliverables: open, readOnly: false, planning: false, wrote: true, gaps: [],
+    fullPass: false, failedSensor: "python_unittest",
+  }).ok).toBe(false);
+  const done = applyReport(open, "Done D2: low stock uses <=");
+  const certified = batchCertifies({
+    counter_vector: { python_unittest: 0 },
+    sensors: [passed("python_unittest")],
+  }, ["python_unittest"]);
+  expect(certified.fullPass).toBe(true);
+  expect(decideCompletion({
+    deliverables: done, readOnly: false, planning: false, wrote: true, gaps: [],
+    fullPass: true,
+  }).ok).toBe(true);
+});
+
+test("a zero-test or focused result cannot certify", () => {
+  expect(sensorPassed(passed("bun_test", " 0 pass\n 0 fail"))).toBe(false);
+  expect(batchCertifies(failedUnit(), ["python_unittest"]).fullPass).toBe(false);
+  expect(decideCompletion({
+    deliverables: applyReport([], "Done: the plan"), readOnly: true, planning: true, wrote: false, gaps: [],
+    fullPass: false,
+  }).ok).toBe(true);
+  expect(decideCompletion({
+    deliverables: applyReport([], "Done: edited loader"), readOnly: false, planning: false, wrote: true, gaps: [],
+    fullPass: false, failedSensor: "focused check",
+  }).ok).toBe(false);
+});
+
+test("the selector keeps a large transcript out of the next choice", async () => {
+  const secret = `SECRET-TRANSCRIPT ${"x".repeat(8000)}`;
+  const prompts: string[] = [];
+  const result = await runSelectorLoop({
+    request: "fix the tests in stock.py",
+    readOnly: false,
+    planning: false,
+    gaps: [],
+    requiredIds: ["python_unittest"],
+    deadlineAt: Date.now() + 60_000 * 10,
+    signal: new AbortController().signal,
+    choose: async (snapshot, allowed) => {
+      prompts.push(snapshot);
+      if (prompts.length === 1) return JSON.stringify({ choice: "worker" });
+      expect(allowed).toContain("request_complete");
+      return JSON.stringify({ choice: "request_complete" });
+    },
+    runAttachment: async (harnessId): Promise<AttachmentEvidence> => ({
+      harnessId, run_id: "r", stop_reason: "passed", rounds: 1,
+      narrative: `Done: receive accumulates\nOpen: verify the threshold\n${secret}`,
+      written_paths: ["stock.py"],
+      sensors: { counter_vector: { python_unittest: 0 }, sensors: [passed("python_unittest")] },
+    }),
+  });
+  expect(result.code).toBe("completion_refused");
+  expect(prompts[1]).not.toContain("SECRET-TRANSCRIPT");
+  expect(prompts[1]).toContain("receive accumulates");
+});
+
+test("the first answer choice starts no harness and a bad choice gets one correction", async () => {
+  let attachments = 0;
+  const direct = await runSelectorLoop({
+    request: "fix the tests", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    deadlineAt: Date.now() + 60_000 * 10, signal: new AbortController().signal,
+    choose: async () => JSON.stringify({ choice: "answer" }),
+    runAttachment: async () => { attachments += 1; throw new Error("no harness"); },
+  });
+  expect(direct.kind).toBe("direct");
+  expect(attachments).toBe(0);
+
+  let calls = 0;
+  const invalid = await runSelectorLoop({
+    request: "fix the tests", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    deadlineAt: Date.now() + 60_000 * 10, signal: new AbortController().signal,
+    choose: async () => { calls += 1; return "not json"; },
+    runAttachment: async () => { throw new Error("no harness"); },
+  });
+  expect(calls).toBe(2);
+  expect(invalid.code).toBe("invalid_choice");
+  expect(parseChoice('{"choice":"worker","extra":1}', ["worker"])).toBeUndefined();
+});
+
+test("a role choice turns thinking off and does not send a reasoning effort", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    bodies.push(body);
+    const kwargs = body.chat_template_kwargs as { enable_thinking?: boolean } | undefined;
+    if (kwargs?.enable_thinking === false && ("reasoning_effort" in body || "reasoning_budget_tokens" in body || "reasoning_effort" in (kwargs ?? {}))) {
+      return new Response("Conflicting thinking settings", { status: 500 });
+    }
+    return Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] });
+  }) as typeof fetch;
+  const content = await requestHarnessChoice({
+    url: "http://127.0.0.1:8080/v1/chat/completions",
+    model: "qwen", system: "pick", snapshot: "state", allowed: ["worker"],
+    signal: new AbortController().signal, fetch: fetchImpl,
+  });
+  expect(bodies).toHaveLength(1);
+  expect(content).toContain("worker");
+  expect(bodies[0]?.chat_template_kwargs).toEqual({ enable_thinking: false });
+  expect(JSON.stringify(bodies[0])).not.toContain("reasoning_effort");
+});
+
+test("a template error is reported once and is not retried", async () => {
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    return new Response("Conflicting thinking settings: enable_thinking=false with reasoning_effort=low", { status: 500 });
+  }) as typeof fetch;
+  await expect(requestHarnessChoice({
+    url: "http://127.0.0.1:8080/v1/chat/completions",
+    model: "qwen", system: "pick", snapshot: "state", allowed: ["worker"],
+    signal: new AbortController().signal, fetch: fetchImpl,
+  })).rejects.toThrow(/HTTP 500: Conflicting thinking settings/);
+  expect(calls).toBe(1);
+});
+
+test("python, rust, and typescript plans name the catalog checks", () => {
+  const python = buildCheckPlan(ROOT, "fix stock.py", files({ "pyproject.toml": "", "stock.py": "" }), false);
+  expect(python.requiredIds).toContain("python_unittest");
+  const rust = buildCheckPlan(ROOT, "fix the build", files({ "Cargo.toml": "" }), false);
+  expect(rust.requiredIds).toEqual(["cargo_fmt_check", "cargo_check", "cargo_test"]);
+  const ts = buildCheckPlan(ROOT, "fix the tests", files({
+    "package.json": JSON.stringify({ scripts: { typecheck: "tsc", test: "vitest" }, devDependencies: { vitest: "1.0.0" } }),
+  }), false);
+  expect(ts.requiredIds).toContain("bun_typecheck");
+  expect(ts.requiredIds).toContain("vitest_run");
+  const scriptOnly = buildCheckPlan(ROOT, "fix the tests", files({
+    "package.json": JSON.stringify({ scripts: { typecheck: "tsc", test: "vitest" } }),
+  }), false);
+  expect(scriptOnly.requiredIds).not.toContain("vitest_run");
+  expect(scriptOnly.requiredIds).not.toContain("bun_test");
+});
+
+test("a selector attachment holds the planner switch and skips the command batch", async () => {
+  let sensorCalls = 0;
+  const store = new HarnessStore({ dbPath: ":memory:" });
+  const input: EngineInput = {
+    manifest: {
+      schema_version: 1, id: "chat-selector", project_root: ROOT, project_kind: "python",
+      purpose: "bug_fix", template_family: "generic_audit",
+      guides: { rules: [], brief_template: "{{task}}", skills: [], references: [], banned_defaults: [] },
+      maker_agent_id: "maker", checker: { enabled: false, agent_id: "checker", rubric: "sensors" },
+      sensors: [{ id: "python_unittest", kind: "command", command_id: "python_unittest", args: [], timeout_ms: 1000,
+        zero_threshold: 0, failure_message: "unittest must pass", required: true }],
+      loop: { max_rounds: 5, abort_on_no_progress: false },
+      approval: { required_for_new_commands: false },
+    },
+    store,
+    admission: { acquire: async () => ({ release() {} }) },
+    sensors: async () => { sensorCalls += 1; return failedUnit(); },
+    runMaker: async () => ({ narrative: "Done: look at stock.py" }),
+    runChecker: async () => { throw new Error("checker must not run"); },
+    initial: { id: "planner" },
+    singleAttachment: true,
+    onControl: () => {},
+    briefValues: { task: "fix the tests" },
+  };
+  const result = await runEngine(input);
+  expect(sensorCalls).toBe(0);
+  expect(result.stop_reason).toBe("harness_stop");
+  expect(result.rounds).toBe(1);
+  expect(result.suggestion?.id).toBe("worker");
+  expect(result.skipped_sensors).toBe(true);
+  const run = store.getRun(result.run_id);
+  expect(run?.events.some((event) => event.event_type === "switch")).toBe(false);
+});
+
+test("a green pricing suite does not close a missing README", async () => {
+  let choices = 0;
+  const result = await runSelectorLoop({
+    request: "Update the pricing module, the CLI, and the README.",
+    readOnly: false, planning: false, gaps: [], requiredIds: ["python_unittest"],
+    contract: deriveContract({
+      request: "Update the pricing module, the CLI, and the README.",
+      audit: false, readOnly: false, requiredVerifierIds: ["python_unittest"],
+    }),
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => {
+      choices += 1;
+      return JSON.stringify({ choice: choices === 1 ? "worker" : "request_complete" });
+    },
+    runAttachment: async (): Promise<AttachmentEvidence> => ({
+      harnessId: "worker", run_id: "r", stop_reason: "passed", rounds: 1,
+      narrative: "Done: pricing rounds half up",
+      written_paths: ["pricing.py", "cli.py"],
+      sensors: { sensors: [passed("python_unittest")], counter_vector: { python_unittest: 0 } },
+    }),
+  });
+  expect(result.subtype).toBe("partial");
+  expect(result.text.toLowerCase()).toContain("readme");
+  expect(choices).toBe(3);
+});
+
+test("the finalization window checks settled work instead of starting another harness", async () => {
+  let clock = 0;
+  let started = 0;
+  const result = await runSelectorLoop({
+    request: "fix stock.py", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    deadlineAt: 120_000, now: () => clock, finalizationReserveMs: 30_000,
+    signal: new AbortController().signal,
+    choose: async () => JSON.stringify({ choice: "worker" }),
+    runAttachment: async (): Promise<AttachmentEvidence> => {
+      started += 1;
+      clock = 100_000;
+      return {
+        harnessId: "worker", run_id: "r", stop_reason: "harness_stop", rounds: 1,
+        narrative: "receive overwrites the quantity",
+      };
+    },
+  });
+  expect(started).toBe(1);
+  expect(result.code).toBe("finalization");
+  expect(result.text).toContain("receive overwrites the quantity");
+});
+
+test("a combined read is used once and a write proposal falls back", async () => {
+  expect(parseFusedChoice('{"choice":"planner","read":{"path":"stock.py"}}', ["planner"])).toEqual({
+    choice: "planner", readPath: "stock.py",
+  });
+  expect(parseFusedChoice('{"choice":"worker","tool":"write_file"}', ["worker"])).toBeUndefined();
+  let reads = 0;
+  let attachments = 0;
+  let choices = 0;
+  const result = await runSelectorLoop({
+    request: "Audit stock.py. Do not edit it.",
+    readOnly: true, audit: true, planning: false, gaps: [], requiredIds: [],
+    fusedFirstAction: true,
+    readFile: async (filePath) => { reads += 1; return `contents of ${filePath}`; },
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => {
+      choices += 1;
+      if (choices === 1) return JSON.stringify({ choice: "worker", tool: "write_file" });
+      return JSON.stringify({ choice: "planner", read: { path: "stock.py" } });
+    },
+    runAttachment: async (_id, brief): Promise<AttachmentEvidence> => {
+      attachments += 1;
+      expect(brief).toContain("contents of stock.py");
+      return {
+        harnessId: "planner", run_id: "r", stop_reason: "harness_stop", rounds: 1,
+        narrative: "Defect: receive overwrites the stored quantity.",
+        reads: ["stock.py"],
+      };
+    },
+  });
+  expect(reads).toBe(1);
+  expect(attachments).toBe(1);
+  expect(result.subtype).toBe("success");
+});

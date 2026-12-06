@@ -7,6 +7,7 @@ import { isToolCallEchoOnly, sanitizeAssistantDisplay } from '../../domain/chat-
 import { errorDisplayForCode } from '../../domain/error-display';
 import MarkdownView from './MarkdownView';
 import { clockTime } from './outcome';
+import { formatTurnReason } from './route-plan';
 
 /*
  * One Session turn message, typeset as a document:
@@ -180,7 +181,9 @@ export function TurnMessage({ message, index, streamStatus }: { message: JarvisM
               <Badge tone="warn" dot>partial</Badge>
               {message.errorCode
                 ? <span className="text-warn">{message.errorCode}</span>
-                : <span className="text-ink-3">reason not reported</span>}
+                : message.terminalReason
+                  ? <span className="text-warn">{formatTurnReason(message.terminalReason)}</span>
+                  : <span className="text-ink-3">reason not reported</span>}
             </span>
           )}
           {isTimedOutBubble && (

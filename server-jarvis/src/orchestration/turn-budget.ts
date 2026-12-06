@@ -174,6 +174,62 @@ export function requestTimeoutMessage(timeoutMs: number): string {
   return `Request timed out after ${timeoutMs / 1000}s. The model may be loading or overloaded.`;
 }
 
+/** The local direct prefill window starts at dispatch, before headers arrive. */
+export function directLocalPrefillRemainingMs(startedAt: number, requestMs: number, deadlineAt: number, now: number): number {
+  return Math.max(0, Math.min(startedAt + requestMs, deadlineAt) - now);
+}
+
+export interface LocalGenerationClock {
+  startedAt: number;
+  now: number;
+  prefillBudgetMs: number;
+  turnDeadlineAt: number;
+  reserveMs: number;
+  idleMs: number;
+  headersAt?: number;
+  /** Last growing tool-argument or visible-token time. Keepalives do not update it. */
+  lastSemanticAt?: number;
+  keepaliveAt?: number;
+  cancelled?: boolean;
+  reasoningLimited?: boolean;
+  /** An approval wait is not silence and is not turn expiry. */
+  paused?: boolean;
+}
+
+export type LocalGenerationStatus =
+  | { state: "connecting" | "prefill" | "generating" }
+  | { state: "stopped"; cause: "stalled" | "turn_budget" | "cancelled" | "reasoning_limit" };
+
+/**
+ * Separate connection, prefill, semantic progress, and the absolute turn
+ * deadline. A keepalive cannot extend generation. The reserve is left after
+ * the turn budget stops the body so the outcome can be recorded.
+ */
+export function localGenerationStatus(input: LocalGenerationClock): LocalGenerationStatus {
+  if (input.cancelled) return { state: "stopped", cause: "cancelled" };
+  if (input.reasoningLimited) return { state: "stopped", cause: "reasoning_limit" };
+  if (input.paused) {
+    if (input.lastSemanticAt !== undefined) return { state: "generating" };
+    if (input.headersAt !== undefined) return { state: "prefill" };
+    return { state: "connecting" };
+  }
+  const workDeadline = input.turnDeadlineAt - Math.max(0, input.reserveMs);
+  if (input.now >= workDeadline) return { state: "stopped", cause: "turn_budget" };
+  const prefillDeadline = input.startedAt + input.prefillBudgetMs;
+  if (input.headersAt === undefined) {
+    return input.now >= prefillDeadline
+      ? { state: "stopped", cause: "stalled" }
+      : { state: "connecting" };
+  }
+  if (input.lastSemanticAt === undefined) {
+    return input.now >= prefillDeadline
+      ? { state: "stopped", cause: "stalled" }
+      : { state: "prefill" };
+  }
+  if (input.now - input.lastSemanticAt >= input.idleMs) return { state: "stopped", cause: "stalled" };
+  return { state: "generating" };
+}
+
 /**
  * W6: when the turn still has headroom, allow a stage more than its flat
  * configured ceiling so it is not killed while the turn has >2× the stage

@@ -27,6 +27,10 @@ describe("selfLogDir", () => {
     expect(dir).toContain(join(".openclaw", "jarvis", "logs"));
   });
 
+  test("normal test runtime logs stay under the suite state root", () => {
+    expect(selfLogDir()).toBe(join(process.env.JARVIS_TEST_STATE_ROOT!, "logs"));
+  });
+
   test("selfLogPath appends the dedicated self-log filename", () => {
     expect(selfLogPath("win32", { LOCALAPPDATA: "C:\\x" })).toContain("server-jarvis.self.log");
   });

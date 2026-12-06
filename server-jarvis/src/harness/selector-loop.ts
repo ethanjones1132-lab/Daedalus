@@ -1,0 +1,332 @@
+import type { HarnessRunResult } from "./controller";
+import { catalogue } from "./module";
+import {
+  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, parseChoice, parseFusedChoice, requestedScope, selectableHarnesses,
+  type Deliverable,
+} from "./selector-gate";
+import { renderMakerHandoff, renderSelectorSnapshot, renderSensorEvidence, type HandoffInput } from "./selector-handoff";
+import { evaluateContract, receiptsFromSensors, type TaskContract } from "./selector-contract";
+
+export const MAX_ATTACHMENTS = 4;
+export const MIN_ATTACHMENT_MS = 60_000;
+
+const ROLE_GUIDES: Record<string, string> = {
+  planner: "Read relevant instructions and code, then return an ordered plan with concrete paths and acceptance checks.",
+  worker: "Implement every requested behavior through its normal entry point. Inspect and batch known hunks in one multi_edit per file. Preserve regression coverage.",
+  retry: "Use the actual failure excerpt. Fix the cause narrowly and preserve the intended assertion and test coverage.",
+  verify: "Read back the changed paths and check them against every requested requirement. Report missing behavior or weakened tests.",
+};
+const REPORT_GUIDE = "Report each delivered item as 'Done D1: <concrete evidence>' and unfinished items as 'Open D2: <remaining work>'. Reuse IDs when updating prior items.";
+
+export interface AttachmentEvidence extends HarnessRunResult {
+  harnessId: string;
+}
+
+export interface SelectorLoopInput {
+  request: string;
+  readOnly: boolean;
+  planning: boolean;
+  audit?: boolean;
+  gaps: string[];
+  requiredIds: readonly string[];
+  artifact?: { path: string; verified(): Promise<boolean> };
+  deadlineAt: number;
+  /** Moves forward while an approval is paused. Falls back to `deadlineAt`. */
+  liveDeadlineAt?: () => number;
+  now?: () => number;
+  signal: AbortSignal;
+  choose(snapshot: string, allowed: readonly string[]): Promise<string>;
+  runAttachment(harnessId: string, brief: string): Promise<AttachmentEvidence>;
+  onProgress?(line: string): Promise<void> | void;
+  contract?: TaskContract;
+  provenBasenames?: () => string[];
+  /** Remaining time kept for checks. A new harness is not started inside this window. */
+  finalizationReserveMs?: number;
+  /** When set, the role reply may include one read path. Invalid replies use the normal correction. */
+  fusedFirstAction?: boolean;
+  readFile?(filePath: string): Promise<string>;
+}
+
+export interface SelectorLoopResult {
+  kind: "direct" | "done";
+  subtype: "success" | "partial";
+  text: string;
+  code?: string;
+  reason?: string;
+}
+
+export async function runSelectorLoop(input: SelectorLoopInput): Promise<SelectorLoopResult> {
+  const now = input.now ?? Date.now;
+  let deliverables: Deliverable[] = [];
+  let plan: string | undefined;
+  let paths: string[] = [];
+  let generation = 0;
+  let certifiedGeneration = -1;
+  let fullPass = false;
+  let failedSensor: string | undefined;
+  let sensors: AttachmentEvidence["sensors"];
+  let harnessId: string | undefined;
+  let suggestion: AttachmentEvidence["suggestion"];
+  let attachments = 0;
+  let attachedSinceRefusal = true;
+  let refusal: string | undefined;
+  let choiceCorrected = false;
+  let attachmentFinished = false;
+  let lastReport = "";
+  let reads: string[] = [];
+  let primedRead = "";
+  const requested = input.audit ? requestedScope(input.request) : [];
+
+  const finish = (subtype: "success" | "partial", text: string, code?: string): SelectorLoopResult => ({
+    kind: "done",
+    subtype,
+    text,
+    ...(code ? { code, reason: code } : {}),
+  });
+
+  const deadline = (): number => {
+    const live = input.liveDeadlineAt?.();
+    return typeof live === "number" && Number.isFinite(live) ? live : input.deadlineAt;
+  };
+
+  try {
+    for (;;) {
+      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
+      if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "turn_deadline", lastReport), "turn_deadline");
+      if (input.finalizationReserveMs !== undefined && deadline() - now() <= input.finalizationReserveMs) {
+        const decision = attachments > 0
+          ? await completion()
+          : { ok: false as const, refusal: "The finalization window left no time for another harness." };
+        if (decision.ok) return delivered();
+        return finish("partial", finalText(input, deliverables, paths, sensors, decision.refusal, "finalization", lastReport), "finalization");
+      }
+
+      const actionable = Boolean(failedSensor);
+      const entries = selectableHarnesses({ modules: catalogue(), readOnly: input.readOnly, actionableFailure: actionable });
+      const allowed = [
+        ...entries.map((entry) => entry.id),
+        ...(attachments === 0 ? ["answer"] : ["request_complete"]),
+      ];
+      const snapshot = [
+        `Request: ${input.request}`,
+        renderSelectorSnapshot(handoff()),
+        `Eligible choices: ${allowed.join(", ")}.`,
+        choiceCorrected ? `The previous reply was not one of: ${allowed.join(", ")}.` : "",
+      ].filter(Boolean).join("\n\n");
+      const raw = await input.choose(snapshot, allowed);
+      if (input.signal.aborted || now() >= deadline()) continue;
+      const fused = input.fusedFirstAction ? parseFusedChoice(raw, allowed) : undefined;
+      const choice = input.fusedFirstAction ? fused?.choice : parseChoice(raw, allowed);
+      if (!choice) {
+        if (choiceCorrected) return finish("partial", finalText(input, deliverables, paths, sensors, "The harness choice was not valid.", "invalid_choice", lastReport), "invalid_choice");
+        choiceCorrected = true;
+        continue;
+      }
+      primedRead = "";
+      if (fused?.readPath) {
+        if (!input.readFile) {
+          if (choiceCorrected) return finish("partial", finalText(input, deliverables, paths, sensors, "The harness choice was not valid.", "invalid_choice", lastReport), "invalid_choice");
+          choiceCorrected = true;
+          continue;
+        }
+        try {
+          primedRead = await input.readFile(fused.readPath);
+        } catch {
+          if (choiceCorrected) return finish("partial", finalText(input, deliverables, paths, sensors, "The harness choice was not valid.", "invalid_choice", lastReport), "invalid_choice");
+          choiceCorrected = true;
+          continue;
+        }
+      }
+      choiceCorrected = false;
+      if (choice === "answer") return { kind: "direct", subtype: "success", text: "" };
+      if (choice === "request_complete") {
+        const decision = await completion();
+        if (input.signal.aborted || now() >= deadline()) continue;
+        if (decision.ok) return delivered();
+        if (!attachedSinceRefusal) {
+          return finish("partial", finalText(input, deliverables, paths, sensors, decision.refusal, "completion_refused", lastReport), "completion_refused");
+        }
+        attachedSinceRefusal = false;
+        refusal = decision.refusal;
+        await input.onProgress?.(decision.refusal);
+        continue;
+      }
+      if (attachments >= MAX_ATTACHMENTS) {
+        return finish("partial", finalText(input, deliverables, paths, sensors, "The attachment cap was reached.", "attachment_cap", lastReport), "attachment_cap");
+      }
+      if (deadline() - now() < MIN_ATTACHMENT_MS) {
+        return finish("partial", finalText(input, deliverables, paths, sensors, "Less than a minute remains, so another harness was not started.", "turn_deadline", lastReport), "turn_deadline");
+      }
+      const guide = input.audit
+        ? "Return grounded findings now. For each defect, give its location and failure in one sentence, then give the later change in one sentence. Quote the exact replacement expression for a localized fix. Use supplied check evidence. Do not edit."
+        : ROLE_GUIDES[choice] ?? "";
+      const artifactGuide = input.artifact
+        ? `Read back ${input.artifact.path} after writing it, and compare the content with the source data and the request.`
+        : "";
+      const brief = renderMakerHandoff(handoff(), [guide, artifactGuide, primedRead ? `Already read:\n${primedRead}` : "", !input.audit && REPORT_GUIDE, `Request: ${input.request}`].filter(Boolean).join("\n\n"));
+      await input.onProgress?.(`Harness: ${choice}`);
+      const evidence = await input.runAttachment(choice, brief);
+      attachments += 1;
+      attachedSinceRefusal = true;
+      refusal = undefined;
+      harnessId = evidence.harnessId;
+      suggestion = evidence.suggestion;
+      if (evidence.written_paths && evidence.written_paths.length > 0) {
+        paths = [...new Set([...paths, ...evidence.written_paths])];
+        generation += 1;
+        fullPass = false;
+        certifiedGeneration = -1;
+        if (!evidence.sensors) sensors = undefined;
+      }
+      attachmentFinished = !evidence.abandoned && Boolean(evidence.narrative?.trim()) &&
+        (evidence.stop_reason === "passed" || evidence.stop_reason === "harness_stop" ||
+          evidence.stop_reason === "max_rounds" || evidence.stop_reason === "no_progress") &&
+        (choice !== "planner" || input.planning);
+      if (choice === "planner" && !input.planning) {
+        if (evidence.narrative?.trim()) plan = evidence.narrative.trim().slice(0, 1_500);
+      } else {
+        deliverables = applyReport(deliverables, evidence.narrative);
+      }
+      if (evidence.sensors) sensors = evidence.sensors;
+      if (!evidence.focused && !evidence.skipped_sensors) {
+        const certified = batchCertifies(evidence.sensors, input.requiredIds);
+        fullPass = input.requiredIds.length > 0 && certified.fullPass;
+        failedSensor = certified.failedSensor;
+        if (fullPass) certifiedGeneration = generation;
+      } else if (evidence.focused) {
+        fullPass = false;
+        failedSensor = "focused check";
+      }
+      if (evidence.narrative?.trim()) lastReport = evidence.narrative.trim().slice(0, input.audit ? 8_000 : 1_500);
+      if (evidence.reads) reads = [...new Set([...reads, ...evidence.reads])];
+      const sensorSummary = renderSensorEvidence(evidence.sensors);
+      await input.onProgress?.([`Finished ${choice}.`, sensorSummary].filter(Boolean).join(" "));
+      if (evidence.write_block) {
+        return finish("partial", finalText(input, deliverables, paths, sensors, evidence.write_block.reason, evidence.stop_reason, lastReport, evidence.write_block.path), "write_denied");
+      }
+      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
+      if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "turn_deadline", lastReport), "turn_deadline");
+      if (evidence.abandoned) return finish("partial", finalText(input, deliverables, paths, sensors, "An attachment did not stop cleanly.", evidence.stop_reason, lastReport), "attachment_abandoned");
+      const decision = await completion();
+      if (input.signal.aborted || now() >= deadline()) continue;
+      if (decision.ok) return delivered();
+      refusal = decision.refusal;
+    }
+  } catch (error) {
+    if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
+    if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "turn_deadline", lastReport), "turn_deadline");
+    const message = error instanceof Error ? error.message : String(error);
+    return finish("partial", finalText(input, deliverables, paths, sensors, message, "selector_failed", lastReport), "selector_failed");
+  }
+
+  async function completion() {
+    const contractDecision = input.contract
+      ? evaluateContract(input.contract, {
+          writes: paths,
+          reads,
+          findings: lastReport,
+          provenBasenames: [
+            ...(input.provenBasenames?.() ?? []),
+            ...(input.artifact && paths.length === 1 && await input.artifact.verified() ? [baseName(input.artifact.path)] : []),
+          ],
+        }, receiptsFromSensors(input.contract, sensors))
+      : undefined;
+    if (contractDecision && contractDecision.terminal !== "success") {
+      const visible = contractDecision.visible.length > 0 ? ` Visible: ${contractDecision.visible.join("; ")}.` : "";
+      return { ok: false as const, refusal: `${contractDecision.gaps.join("; ") || "A requirement is still unverified"}.${visible} Request complete was refused.` };
+    }
+    if (input.audit) {
+      return decideAuditCompletion({
+        report: lastReport, reads, requested, wrote: paths.length > 0,
+        requiredChecks: input.requiredIds.length > 0,
+        fullPass: fullPass && certifiedGeneration === generation, failedSensor,
+        checksRan: input.requiredIds.every((id) => sensors?.sensors.some((sensor) =>
+          sensor.sensor_id === id && typeof sensor.exit_code === "number" &&
+          (sensor.status === "zero" || sensor.status === "nonzero"))),
+      });
+    }
+    if (!attachmentFinished) return { ok: false as const, refusal: "The attachment did not finish with a deliverable report." };
+    const artifact = input.artifact;
+    const artifactStatus = artifact && {
+      path: artifact.path,
+      verified: paths.length === 1 && await artifact.verified(),
+    };
+    return decideCompletion({
+      deliverables, readOnly: input.readOnly, planning: input.planning, wrote: paths.length > 0,
+      gaps: input.gaps, requiredChecks: input.requiredIds.length > 0,
+      fullPass: fullPass && certifiedGeneration === generation, failedSensor,
+      ...(artifactStatus ? { artifact: artifactStatus } : {}),
+      ...(contractDecision ? { contract: contractDecision } : {}),
+    });
+  }
+
+  function delivered(): SelectorLoopResult {
+    const report = finalText(input, deliverables, paths, sensors, undefined, undefined, lastReport);
+    return finish("success", input.artifact
+      ? `${report.replace("Checks: none ran.", "Command checks: none required.")}\nVerified read-back: ${input.artifact.path}.`
+      : report);
+  }
+
+  function handoff(): HandoffInput {
+    const openRequirements = input.contract
+      ? evaluateContract(input.contract, {
+          writes: paths,
+          reads,
+          findings: lastReport,
+          provenBasenames: input.provenBasenames?.() ?? [],
+        }, receiptsFromSensors(input.contract, sensors)).gaps
+      : undefined;
+    return {
+      request: input.request,
+      deliverables,
+      plan,
+      paths,
+      sensors,
+      harnessId,
+      suggestion,
+      gaps: input.gaps,
+      attachmentsLeft: MAX_ATTACHMENTS - attachments,
+      refusal,
+      ...(openRequirements && openRequirements.length > 0 ? { openRequirements } : {}),
+    };
+  }
+}
+
+function baseName(file: string): string {
+  return file.replace(/\\/g, "/").split("/").pop() || file;
+}
+
+function finalText(
+  input: SelectorLoopInput,
+  deliverables: Deliverable[],
+  paths: string[],
+  sensors: AttachmentEvidence["sensors"],
+  blocker?: string,
+  stop?: string,
+  report?: string,
+  blockedPath?: string,
+): string {
+  const done = deliverables.filter((item) => item.status === "done").map((item) => item.text);
+  const open = input.audit ? [] : deliverables.filter((item) => item.status === "open").map((item) => item.text);
+  const checks = renderSensorEvidence(sensors);
+  const reportText = report?.trim();
+  const coveredByDeliverables = !input.audit && !blocker && done.length > 0 &&
+    reportText?.split(/\r?\n/).filter((line) => line.trim()).every((line) =>
+      /^[ \t]*(?:[-*][ \t]+)?Done(?:[ \t]+D\d+)?:/i.test(line));
+  const findings = reportText && !coveredByDeliverables
+    ? `Findings: ${reportText}`
+    : blocker && !reportText ? "Findings: none reported." : "";
+  const blocked = blocker
+    ? `Blocked: ${blockedPath ? `${blockedPath} — ` : ""}${blocker}`
+    : "";
+  return [
+    checks ? `Checks: ${checks.split("\n").join("; ")}.` : "",
+    findings,
+    done.length > 0 ? `Delivered: ${done.join("; ")}.` : "",
+    paths.length > 0 ? `Changed: ${[...new Set(paths)].join(", ")}.` : "",
+    !checks && (blocker || report) ? "Checks: none ran." : "",
+    open.length > 0 ? `Open: ${open.join("; ")}.` : "",
+    blocked,
+    stop ? `Stop: ${stop}.` : "",
+  ].filter((line) => line.length > 0).join("\n");
+}

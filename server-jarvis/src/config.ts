@@ -7,6 +7,8 @@
 import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { homedir } from "os";
+import { normalizeLlamaOutputTokens } from "./local-generation";
+import { isolatedTestStateRoot } from "./state-root";
 import jarvisPackage from "../package.json";
 import { DEFAULT_ORCHESTRATOR_AGENTS, type OrchestratorAgent } from "./orchestration/agent-pool";
 import { validateOrchestratorAgents } from "./orchestration/agent-validation";
@@ -740,6 +742,8 @@ export function locateConfigDir(
   home: string = homedir(),
   exists: (path: string) => boolean = existsSync,
 ): string {
+  const testRoot = env === undefined ? isolatedTestStateRoot() : undefined;
+  if (testRoot) return testRoot;
   const winHome = env === undefined ? getWindowsHome() : resolveWindowsHome(env);
   if (winHome) {
     const winDir = join(winHome, ".openclaw", "jarvis");
@@ -758,7 +762,7 @@ export const LOGS_DIR = join(CONFIG_DIR, "logs");
 
 // ── Defaults ──
 
-export function defaultConfig(home: string = homedir()): JarvisConfig {
+export function defaultConfig(home: string = isolatedTestStateRoot() ?? homedir()): JarvisConfig {
   return {
     // Schema marker for the persisted config, not the app version. It
     // tracks the app version so a config file names the build that wrote
@@ -1220,9 +1224,10 @@ function applyLegacyLlamaCppFields(stored: unknown, merged: LlamaCppConfig): voi
 }
 
 export function normalizeConfig(raw: any, options: NormalizeConfigOptions = {}): JarvisConfig {
-  const home = options.home ?? homedir();
+  const home = options.home ?? isolatedTestStateRoot() ?? homedir();
   const merged = deepMerge(defaultConfig(home), raw);
   applyLegacyLlamaCppFields(raw?.llama_cpp, merged.llama_cpp);
+  if (merged.active_backend === "llama_cpp") merged.max_tokens = normalizeLlamaOutputTokens(merged.max_tokens);
   // deepMerge treats null/undefined as non-overriding for ordinary config.
   // Preserve explicit comparison-policy presence so malformed values remain
   // visible to validation and fail closed at request construction.
@@ -1306,7 +1311,7 @@ export interface LoadConfigOptions {
 
 export function loadConfig(options: LoadConfigOptions = {}): JarvisConfig {
   const configFile = options.configFile ?? CONFIG_FILE;
-  const home = options.home ?? homedir();
+  const home = options.home ?? isolatedTestStateRoot() ?? homedir();
   const usingDefaults = options.configFile !== undefined || options.home !== undefined;
   const now = Date.now();
   if (!usingDefaults && configCache && (now - configCacheTime) < CONFIG_CACHE_TTL) {
@@ -1568,7 +1573,7 @@ export function validateConfig(cfg: JarvisConfig): ConfigValidation {
 export function resolveAgentsRoot(cfg: JarvisConfig): string {
   const root = cfg.agents_root?.trim();
   if (!root) {
-    return join(homedir(), ".openclaw", "jarvis", "agents");
+    return join(isolatedTestStateRoot() ?? join(homedir(), ".openclaw", "jarvis"), "agents");
   }
   return root;
 }

@@ -14,7 +14,7 @@ const failing: HarnessSensorBatch = {
   sensors: [{ sensor_id: "tests", status: "nonzero", counter: 3, exit_code: 1 }],
 };
 
-function setup(overrides: Partial<HarnessControllerInput> = {}) {
+function setup(overrides: Partial<EngineInput> = {}) {
   const store = new HarnessStore({ dbPath: ":memory:" });
   const input: EngineInput = {
     manifest: {
@@ -41,6 +41,29 @@ function registerTestHarness(id: string, overrides: Partial<HarnessModule> = {})
     afterSensors: () => ({ kind: "continue" }), ...overrides,
   });
 }
+
+test("a slow approval past the snapshot deadline does not abort the tool call", async () => {
+  let clock = 0;
+  let deadline = 40;
+  let pausedAt: number | undefined;
+  const { input } = setup({
+    now: () => clock,
+    deadline_ms: deadline,
+    liveDeadlineAt: () => pausedAt === undefined ? deadline : deadline + (clock - pausedAt),
+    runMaker: async ({ signal }) => {
+      pausedAt = clock;
+      clock = 80;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      deadline += clock - pausedAt;
+      pausedAt = undefined;
+      if (signal.aborted) throw new Error("approval wait aborted the tool");
+      return { narrative: "edited stock.py" };
+    },
+  });
+  const result = await runEngine(input);
+  expect(result.stop_reason).toBe("passed");
+  expect(result.narrative).toContain("edited stock.py");
+});
 
 test("worker reproduces today's loop", async () => {
   let checks = 0;

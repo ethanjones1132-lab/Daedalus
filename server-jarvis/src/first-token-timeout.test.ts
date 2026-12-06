@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { StreamSession } from "./stream-emitter";
+import { directLocalPrefillRemainingMs } from "./orchestration/turn-budget";
+
+test("local direct prefill can reach 52 seconds, within the original request and turn deadlines", () => {
+  expect(directLocalPrefillRemainingMs(0, 90_000, 110_000, 52_000)).toBe(38_000);
+  expect(directLocalPrefillRemainingMs(0, 90_000, 55_000, 52_000)).toBe(3_000);
+  expect(directLocalPrefillRemainingMs(0, 90_000, 55_000, 56_000)).toBe(0);
+});
 
 /**
  * P0-B (2026-07-02): a model first-token timeout is a HUNG MODEL, not a user

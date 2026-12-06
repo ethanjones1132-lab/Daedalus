@@ -18,6 +18,7 @@ import { resolveSkillsForConductor } from "../intelligence/skill-resolver";
 import { SelfTuningStore, type ConductorOutcomeSummary } from "../self-tuning/store";
 import { getPolicyVersionStore } from "../self-tuning/policy-staging";
 import { applyComparisonGeneration } from "./comparison-generation";
+import { localSlotBusy } from "./local-slot";
 import {
   getActivePlanItem,
   type TaskPlanGradingMode,
@@ -892,6 +893,45 @@ export class PersistentConductor {
     };
   }
 
+  /**
+   * Confirm the llama.cpp model is resident without prefilling the coordinator
+   * prompt. A chat warm-up occupies the one slot and does not help a selector
+   * turn. A real conductor route still prefills when it sends its own request.
+   */
+  async ensureModelLoaded(timeoutMs = 90_000): Promise<{ model: string; latencyMs: number }> {
+    if (this.config().kv_backend !== "llama_cpp") return this.warmUp(timeoutMs);
+    const startedAt = Date.now();
+    this.readinessState = "warming";
+    this.readinessStartedAt = startedAt;
+    this.readinessCompletedAt = null;
+    this.readinessLatencyMs = null;
+    this.readinessError = null;
+    let target: ResolvedConductorTarget | undefined;
+    try {
+      target = await this.resolveTarget();
+      const loaded = await this.loadedModels(target.baseUrl, Math.min(timeoutMs, 10_000));
+      if (loaded === null || !modelAvailable(loaded, target.model)) {
+        throw new PersistentConductorError("llama.cpp model is not loaded");
+      }
+      const latencyMs = Date.now() - startedAt;
+      this.readinessState = "ready";
+      this.readinessCompletedAt = Date.now();
+      this.readinessLatencyMs = latencyMs;
+      this.readinessError = null;
+      this.clearRuntimeFailure();
+      return { model: target.model, latencyMs };
+    } catch (error) {
+      this.readinessState = "degraded";
+      this.readinessCompletedAt = Date.now();
+      this.readinessLatencyMs = Date.now() - startedAt;
+      this.readinessError = errorText(error).slice(0, 240);
+      this.recordRuntimeFailure(error);
+      if (target) this.quarantineTarget(target);
+      if (error instanceof PersistentConductorError) throw error;
+      throw new PersistentConductorError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   /** Load and retain the configured conductor model before the first user turn. */
   async warmUp(timeoutMs = 90_000): Promise<{ model: string; latencyMs: number }> {
     if (!this.config().enabled) {
@@ -1189,10 +1229,16 @@ export class PersistentConductor {
   private async keepWarmIfDue(intervalMs = this.keepWarmIntervalMs()): Promise<void> {
     const conductor = this.config();
     if (!conductor.enabled || !conductor.keep_warm) return;
+    // One llama.cpp slot. A warm-up during a chat turn evicts the prompt cache
+    // and the abort comes back as a connection reset after a long prefill.
+    if (localSlotBusy()) return;
     if (Date.now() - this.lastWarmRenewedAt < intervalMs) return;
     if (this.keepWarmInFlight) return;
 
-    this.keepWarmInFlight = this.warmUp()
+    // llama.cpp keeps the model loaded in its own process. The coordinator
+    // prompt is prefilled by the route that needs it, not by this timer.
+    const retain = conductor.kv_backend === "llama_cpp" ? this.ensureModelLoaded() : this.warmUp();
+    this.keepWarmInFlight = retain
       .then(() => undefined)
       .catch((error) => {
         if (!(error instanceof PersistentConductorError && error.code === "no_usable_local_model")) {

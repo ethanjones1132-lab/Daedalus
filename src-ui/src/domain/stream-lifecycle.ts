@@ -18,6 +18,8 @@ export interface DecodedStreamTerminal {
   frame: Exclude<StreamTerminalFrame, null>;
   outcome: StreamTerminalOutcome;
   code?: string;
+  /** Completion-policy reason, separate from `code`. Shown when `code` is absent. */
+  reason?: string;
   text: string;
   hardError: boolean;
 }
@@ -52,10 +54,12 @@ export function decodeResultFrame(frame: unknown): DecodedStreamTerminal {
     return { frame: 'result', outcome: 'success', text, hardError: false };
   }
   if (subtype === 'partial') {
-    // Audit item 2: never invent a reason. A partial result that reported no
-    // code keeps its partial outcome and its absence of a recorded reason, so
-    // the surface cannot present a fabricated code as server evidence.
-    return { frame: 'result', outcome: 'partial', code, text, hardError: false };
+    // Audit item 2: never invent a code. A partial result that reported no
+    // code keeps that absence. The server's separate `reason` (for example
+    // `write_unverified`) is forwarded as its own field so the badge can
+    // show it instead of "reason not reported".
+    const reason = stringValue(value.reason);
+    return { frame: 'result', outcome: 'partial', code, ...(reason ? { reason } : {}), text, hardError: false };
   }
   if (subtype === 'error') {
     return { frame: 'result', outcome: 'failed', code: code ?? 'inference_failed', text, hardError: true };

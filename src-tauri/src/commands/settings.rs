@@ -85,6 +85,15 @@ pub fn set_setting_value(db: &AppDb, key: &str, value: &str) -> Result<(), Strin
     }
     {
         let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if key == "max_tokens"
+            && load_jarvis_config_conn(&conn)?.active_backend
+                == crate::jarvis::types::JarvisBackend::LlamaCpp
+            && !value.parse::<u32>().is_ok_and(valid_llama_output_tokens)
+        {
+            return Err(format!(
+                "max_tokens must be from 1 to {LLAMA_MAX_OUTPUT_TOKENS} for llama.cpp"
+            ));
+        }
         conn.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -175,7 +184,18 @@ pub fn get_backend_readiness(db: State<AppDb>) -> Result<BackendReadiness, Strin
     Ok(readiness)
 }
 
+const LLAMA_MAX_OUTPUT_TOKENS: u32 = 32_768;
+
+fn valid_llama_output_tokens(value: u32) -> bool {
+    (1..=LLAMA_MAX_OUTPUT_TOKENS).contains(&value)
+}
+
 pub(crate) fn normalize_jarvis_config(config: &mut JarvisConfig) {
+    if config.active_backend == crate::jarvis::types::JarvisBackend::LlamaCpp
+        && !valid_llama_output_tokens(config.max_tokens)
+    {
+        config.max_tokens = JarvisConfig::default().max_tokens;
+    }
     if config.ollama.model == "qwen3.6:9b" {
         config.ollama.model = "qwen3.5-9b:latest".to_string();
     }
@@ -831,6 +851,18 @@ mod tests {
             migrate_file_config_into_sqlite_if_needed(&db).expect("migrate"),
             false
         );
+    }
+
+    #[test]
+    fn local_output_budget_repairs_old_rows_and_rejects_new_invalid_writes() {
+        let db = mem_db();
+        put(&db, "active_backend", "llama_cpp");
+        put(&db, "max_tokens", "200000");
+        assert_eq!(load_jarvis_config(&db).unwrap().max_tokens, 4096);
+        assert!(set_setting_value(&db, "max_tokens", "200000").is_err());
+        assert!(set_setting_value(&db, "max_tokens", "0").is_err());
+        set_setting_value(&db, "max_tokens", "256").unwrap();
+        assert_eq!(load_jarvis_config(&db).unwrap().max_tokens, 256);
     }
 
     #[test]

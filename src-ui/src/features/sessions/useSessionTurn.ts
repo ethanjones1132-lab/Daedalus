@@ -403,7 +403,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
   const draftStoreRef = useRef<SessionDraftStore>(draftStore);
   const input = getSessionDraft(draftStore, activeSession).text;
   const [isStreaming, setIsStreaming] = useState(false);
-  const [isWarmingLocalModel, setIsWarmingLocalModel] = useState(false);
+  const [localModelPhase, setLocalModelPhase] = useState<"warming" | "reasoning" | null>(null);
   const [sessionId, setSessionId] = useState<string>('');
   const selectedSessionId = activeSession ?? '';
   const [error, setError] = useState<string | null>(null);
@@ -1055,7 +1055,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     // batching cannot drop the last ~16ms of streamed text.
     const pending = takePendingTokens();
     setIsStreaming(false);
-    setIsWarmingLocalModel(false);
+    setLocalModelPhase(null);
     resetStopRequest();
     setPipelineStage('');
     setRecursionDepth(null);
@@ -1069,7 +1069,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
         && terminal.outcome !== 'cancelled'
         ? terminal.outcome
         : undefined;
-      return finalizeStreamingMessages(withTokens, messageOutcome, terminal?.code);
+      return finalizeStreamingMessages(withTokens, messageOutcome, terminal?.code, terminal?.reason);
     });
     onSessionCreatedRef.current();
   }, [applyTokenChunk, clearPendingApproval, takePendingTokens]);
@@ -1159,7 +1159,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       discardPendingTokens();
       setMessages([]);
       setIsStreaming(false);
-      setIsWarmingLocalModel(false);
+      setLocalModelPhase(null);
       setPipelineStage('');
       setRecursionDepth(null);
       setReasoningText('');
@@ -1429,7 +1429,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
         : null;
       const pending = takePendingTokens();
       setIsStreaming(false);
-      setIsWarmingLocalModel(false);
+      setLocalModelPhase(null);
       setPipelineStage('');
       dispatchActivity({ kind: 'terminal', outcome: 'failed' });
       setRecursionDepth(null);
@@ -1477,7 +1477,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       relayAssistantAggregateRef.current = '';
       const pending = takePendingTokens();
       setIsStreaming(false);
-      setIsWarmingLocalModel(false);
+      setLocalModelPhase(null);
       setPipelineStage('');
       dispatchActivity({ kind: 'terminal', outcome: 'cancelled' });
       setRecursionDepth(null);
@@ -2265,11 +2265,15 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       if (!requestIsCurrent()) return;
       if (!frame || typeof frame !== 'object') return;
       if (frame.type === 'model_warming') {
-        setIsWarmingLocalModel(true);
+        setLocalModelPhase('warming');
+        return;
+      }
+      if (frame.type === 'agent_activity' && frame.stage === 'local_reasoning' && frame.text === 'Local model is reasoning') {
+        setLocalModelPhase('reasoning');
         return;
       }
       if (frame.type === 'stream_event' || frame.type === 'orchestrator_stage' || frame.type === 'tool_use' || frame.type === 'result' || frame.type === 'error' || frame.type === 'cancelled') {
-        setIsWarmingLocalModel(false);
+        setLocalModelPhase(null);
       }
       // Phase 2.4 — transient memory diagnostics. Never authority: the native
       // diagnostic read-back after terminal sync is. Stale turn/Session frames
@@ -2978,7 +2982,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     const includeUserScopeForTurn = includeUserScope;
     setIncludeUserScope(false);
     setIsStreaming(true);
-    setIsWarmingLocalModel(false);
+    setLocalModelPhase(null);
     turnStartedAtRef.current = Date.now();
     setTurnElapsedMs(0);
     setPipelineStage('');
@@ -3115,7 +3119,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       clearPendingApproval();
       const pending = takePendingTokens();
       setIsStreaming(false);
-      setIsWarmingLocalModel(false);
+      setLocalModelPhase(null);
       if (stopRequestedRef.current) {
         stopRequestedRef.current = false;
     resetStopRequest();
@@ -3203,7 +3207,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       discardPendingTokens();
       clearPendingApproval();
       setIsStreaming(false);
-      setIsWarmingLocalModel(false);
+      setLocalModelPhase(null);
       setMessages(prev => prev.filter(message => message.id !== submission.optimisticUserId && !(message.role === 'assistant' && message.isStreaming && !message.content)));
       setError('Turn stopped before it was sent. Your draft was kept.');
       return;
@@ -3316,7 +3320,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     resetStopRequest();
     discardPendingTokens();
     setIsStreaming(false);
-    setIsWarmingLocalModel(false);
+    setLocalModelPhase(null);
     setMessages([]);
     setSessionId('');
     setActiveSession(null);
@@ -3370,7 +3374,10 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     hasResponseText: turnHadResponseTextRef.current,
     approvalName: pendingApproval?.name,
   });
-  const streamStatusText = isWarmingLocalModel ? 'Warming up the local model…' : turnProgress?.text;
+  const localModelStatus = localModelPhase === 'warming'
+    ? 'Warming up the local model'
+    : localModelPhase === 'reasoning' ? 'Local model is reasoning' : undefined;
+  const streamStatusText = localModelStatus ? `${localModelStatus}…` : turnProgress?.text;
   // One fixed sentence per run-record phase, derived only from what Native's
   // read-back reported (see `runRecordView`).
   const runRecordSummary = runRecordView(runRecord);
@@ -3481,7 +3488,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     retryHistory: () => setHistoryRetry(value => value + 1),
     showSkeleton,
     streamStatusText,
-    isWarmingLocalModel,
+    localModelStatus,
     lastAssistantFinished,
     error,
     // scroll

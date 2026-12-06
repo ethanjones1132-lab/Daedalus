@@ -1,3 +1,4 @@
+import { isolatedTestStateRoot } from "./state-root";
 // Task 4.3: guaranteed server log, independent of spawn method.
 //
 // The 2026-07-12 incident window (13:39-13:42Z) has ZERO lines in
@@ -41,6 +42,8 @@ export function selfLogDir(
   platform: NodeJS.Platform = process.platform,
   env: Record<string, string | undefined> = process.env,
 ): string {
+  const testRoot = env === process.env ? isolatedTestStateRoot() : undefined;
+  if (testRoot) return join(testRoot, "logs");
   if (platform === "win32") {
     const base = env.LOCALAPPDATA && env.LOCALAPPDATA.trim() ? env.LOCALAPPDATA : tmpdir();
     return join(base, "com.jarvis.desktop", "logs");

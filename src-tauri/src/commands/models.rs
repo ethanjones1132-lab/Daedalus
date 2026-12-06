@@ -124,7 +124,7 @@ pub struct EffectiveRuntimeConfig {
 fn apply_profile_to_config(config: &mut JarvisConfig, profile: &ModelProfile) {
     config.active_profile = profile.name.clone();
     config.temperature = profile.temperature;
-    config.max_tokens = profile.max_tokens.max(0) as u32;
+    config.max_tokens = u32::try_from(profile.max_tokens).unwrap_or(0);
     config.top_p = profile.top_p;
     if !profile.system_prompt.is_empty() {
         config.system_prompt = profile.system_prompt.clone();
@@ -248,6 +248,7 @@ pub fn set_active_profile_and_reconcile(
     let mut config = load_jarvis_config_conn(&tx)
         .map_err(|e| format!("failed to load canonical config: {e}"))?;
     apply_profile_to_config(&mut config, &profile);
+    crate::commands::settings::normalize_jarvis_config(&mut config);
     persist_jarvis_config_conn(&tx, &config)
         .map_err(|e| format!("failed to persist reconciled config: {e}"))?;
 

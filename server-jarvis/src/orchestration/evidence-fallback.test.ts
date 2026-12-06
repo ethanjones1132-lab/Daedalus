@@ -78,6 +78,15 @@ describe("limit answers and verified completion", () => {
     );
     expect(answer).toContain("turn deadline expired");
     expect(answer).toContain("**Last check:** none recorded");
+    const python = composeLimitAnswer(
+      stateWith([
+        call({ name: "bash", arguments: { command: "python -m unittest 2>&1" }, output: "FAIL", is_error: true }),
+        call({ name: "edit_file", arguments: { path: "stock.py" }, output: "edited" }),
+      ]),
+      "turn_deadline",
+    );
+    expect(python).toContain("**Last check:** unittest — failed, before a later edit");
+    expect(python).not.toContain("`-m`");
     expect(answer).toContain("Not completed:");
   });
 

@@ -1,0 +1,147 @@
+import { expect, test } from "bun:test";
+import { decideCompletion } from "./selector-gate";
+import {
+  deriveContract, evaluateContract, proposeRequirements,
+  type CheckReceipt, type TaskContract,
+} from "./selector-contract";
+
+const pricingRequest = "Update the pricing module, the CLI, and the README. Half a cent rounds up.";
+
+function pricingContract(): TaskContract {
+  return deriveContract({
+    request: pricingRequest,
+    audit: false,
+    readOnly: false,
+    requiredVerifierIds: ["python_unittest"],
+  });
+}
+
+function pass(verifierId: string, requirementIds: string[], fingerprint = "manifest-a"): CheckReceipt {
+  return {
+    verifierId,
+    requirementIds,
+    inputFingerprint: fingerprint,
+    outcome: "pass",
+    fresh: true,
+    evidenceRef: verifierId,
+  };
+}
+
+test("a green pricing suite leaves a missing README partial", () => {
+  const contract = pricingContract();
+  const decision = evaluateContract(contract, {
+    writes: ["pricing.py", "cli.py"],
+    reads: ["pricing.py"],
+    findings: "pricing tests passed",
+  }, [pass("python_unittest", ["R-python_unittest"])]);
+  expect(decision.states["R-python_unittest"]).toBe("verified");
+  expect(decision.states["R-readme"]).toBe("open");
+  expect(decision.terminal).toBe("partial");
+  expect(decideCompletion({
+    deliverables: [{ id: "D1", text: "pricing rounds half up", status: "done" }],
+    readOnly: false, planning: false, wrote: true, gaps: [], fullPass: true,
+    contract: decision,
+  }).ok).toBe(false);
+});
+
+test("the same suite without a contract is the recorded false success", () => {
+  expect(decideCompletion({
+    deliverables: [{ id: "D1", text: "pricing rounds half up", status: "done" }],
+    readOnly: false, planning: false, wrote: true, gaps: [], fullPass: true,
+  }).ok).toBe(true);
+});
+
+test("a fabricated verifier or a rewritten id cannot close an item", () => {
+  const contract = pricingContract();
+  const fabricated = evaluateContract(contract, { writes: [], reads: [], findings: "" }, [
+    pass("invented_suite", ["R-python_unittest", "R-readme", "R-cli"]),
+  ]);
+  expect(fabricated.states["R-python_unittest"]).not.toBe("verified");
+  expect(fabricated.states["R-readme"]).not.toBe("verified");
+  const rewritten = evaluateContract(contract, { writes: [], reads: [], findings: "" }, [
+    pass("python_unittest", ["R-python_unittest-renamed"]),
+  ]);
+  expect(rewritten.states["R-python_unittest"]).toBe("open");
+  const proposed = proposeRequirements(contract, [{
+    id: "R-python_unittest",
+    source: "model",
+    mode: "implementation",
+    verifierIds: ["invented_suite"],
+  }]);
+  expect(proposed.requirements.find((item) => item.id === "R-python_unittest")?.verifierIds).toEqual(["python_unittest"]);
+  expect(proposed.revision).toBe(contract.revision);
+});
+
+test("a CLI failure and a valid README are reported separately", () => {
+  const contract = pricingContract();
+  const decision = evaluateContract(contract, {
+    writes: ["README.md"],
+    reads: ["README.md"],
+    findings: "README names the rounding rule",
+    provenBasenames: ["README.md"],
+  }, [
+    { ...pass("cli_behavior", ["R-cli"]), outcome: "fail", fresh: true },
+  ]);
+  expect(decision.states["R-cli"]).toBe("unverified");
+  expect(decision.states["R-readme"]).toBe("verified");
+  expect(decision.visible.join(" ")).toContain("fail");
+  expect(decision.terminal).toBe("partial");
+});
+
+test("a read-only audit can succeed while a failing check stays visible", () => {
+  const contract = deriveContract({
+    request: "Audit stock.py. Do not edit it.",
+    audit: true,
+    readOnly: true,
+    requiredVerifierIds: ["python_unittest"],
+  });
+  const decision = evaluateContract(contract, {
+    writes: [],
+    reads: ["stock.py"],
+    findings: "receive overwrites the stored quantity",
+  }, [{
+    verifierId: "read_coverage",
+    requirementIds: ["R-audit"],
+    inputFingerprint: "",
+    outcome: "fail",
+    fresh: true,
+    evidenceRef: "python_unittest",
+  }]);
+  expect(decision.terminal).toBe("success");
+  expect(decision.visible.join(" ")).toContain("fail");
+});
+
+test("a denied check stays blocked and a missing check stays visible", () => {
+  const contract = pricingContract();
+  const decision = evaluateContract(contract, { writes: ["pricing.py"], reads: [], findings: "" }, [
+    { ...pass("python_unittest", ["R-python_unittest"]), outcome: "denied", fresh: true },
+    { ...pass("cli_behavior", ["R-cli"]), outcome: "missing", fresh: false },
+  ]);
+  expect(decision.states["R-python_unittest"]).toBe("blocked");
+  expect(decision.states["R-cli"]).toBe("unverified");
+  expect(decision.visible.join(" ")).toContain("denied");
+  expect(decision.visible.join(" ")).toContain("missing");
+  expect(decision.terminal).toBe("partial");
+});
+
+test("a current artifact proof satisfies the requirement and a stale pass does not", () => {
+  const contract = deriveContract({
+    request: "Write README with the rounding rule.",
+    audit: false,
+    readOnly: false,
+    artifactPath: "README.md",
+    requiredVerifierIds: [],
+  });
+  const current = evaluateContract(contract, {
+    writes: ["README.md"], reads: ["README.md"], findings: "wrote the rule", provenBasenames: ["README.md"],
+  });
+  expect(current.terminal).toBe("success");
+  const stale = evaluateContract(pricingContract(), {
+    writes: ["pricing.py"], reads: [], findings: "", fingerprint: "after-edit",
+  }, [pass("python_unittest", ["R-python_unittest"], "before-edit")]);
+  expect(stale.states["R-python_unittest"]).toBe("open");
+  const empty = evaluateContract(pricingContract(), { writes: [], reads: [], findings: "" }, [
+    { ...pass("python_unittest", ["R-python_unittest"]), outcome: "zero_tests", fresh: false },
+  ]);
+  expect(empty.states["R-python_unittest"]).toBe("unverified");
+});

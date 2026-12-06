@@ -37,7 +37,9 @@ import { resolveHarnessAgent, agentFamily, modelFamily, type HarnessAgentRef } f
 import { getHarnessCommand } from "./commands";
 import { registerHarnessControl, type HarnessAdmission, type HarnessCheckerModel, type HarnessControllerInput, type HarnessMakerFailure, type HarnessMakerUsage, type HarnessSensorBatch } from "./controller";
 import { INKLING_MAKER_ID, recordHarnessMakerEvent, runInklingMaker, type HarnessMakerRequest } from "./inkling-maker";
+import { stableMakerProfile } from "./maker-profile";
 import { createHarnessMakerTools } from "./maker-tools";
+import { renderSensorEvidence } from "./selector-handoff";
 import type { HarnessManifest } from "./manifest";
 import type { HarnessExecution } from "./routes";
 import { runSensors, type SensorSpawn, type SensorSpawnResult } from "./sensors";
@@ -787,7 +789,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
   const diffMaxChars = deps.diffMaxChars ?? HARNESS_DIFF_MAX_CHARS;
   // The controller passes the same manifest object to both hooks for a run, so
   // each run's last sensor failures follow the run rather than a global key.
-  const latestFailures = new WeakMap<HarnessManifest, string[]>();
+  const latestChecks = new WeakMap<HarnessManifest, HarnessSensorBatch>();
   // Same keying for the commit the run started from. The first maker turn is the
   // earliest execution hook the run reaches, so HEAD is sampled there (before the
   // maker changes anything) and the checker diffs that range on top of HEAD.
@@ -826,14 +828,20 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
       spawn,
       ...(deps.now ? { now: deps.now } : {}),
     });
-    latestFailures.set(manifest, failureLines(batch, manifest));
+    latestChecks.set(manifest, batch);
     return batch;
   };
 
-  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, read_only, budget_left }) => {
+  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, stableCache, readBundle, workDeadlineAt }) => {
     const readOnly = read_only === true;
     const local = localMakerFor(manifest, signal);
-    const prompt = makerPrompt(manifest, round, latestFailures.get(manifest) ?? [], briefValues ?? defaultBriefValues, instructions);
+    const batch = latestChecks.get(manifest);
+    const failures = !batch ? [] : chat_authority
+      ? renderSensorEvidence({ ...batch, sensors: batch.sensors.filter((sensor) =>
+        sensor.status !== "zero" && sensor.status !== "not_applicable") }, true).split("\n").filter(Boolean)
+      : failureLines(batch, manifest);
+    const prompt = makerPrompt(manifest, round, failures, briefValues ?? defaultBriefValues, instructions);
+    const writtenPaths: string[] = [];
     // Every round tries the local maker again: one unavailable backend must not
     // pin the rest of the run to the delegate after it recovers.
     if (local) {
@@ -842,16 +850,34 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
       }
       const { config } = local;
       recordHarnessMakerEvent({ event_type: "maker_selected", payload: { round, provider: "llama_cpp", model_id: config.llama_cpp.model } });
+      const profile = chat_authority && stableCache !== false ? stableMakerProfile(config.llama_cpp.model) : undefined;
       const turn = await runInklingMaker({
         backend: config.llama_cpp, prompt, round, signal,
+        ...(chat_authority ? { appRunsChecks: true, stopOnWriteDenial: true } : {}),
+        ...(readOnly && audit ? { audit: true } : {}),
+        ...(profile ? { profile } : {}),
+        ...(workDeadlineAt !== undefined ? { workDeadlineAt } : {}),
         tools: createHarnessMakerTools({
           config, projectRoot: manifest.project_root, signal, read_only: readOnly,
+          ...(requestApproval ? { requestApproval } : {}),
+          ...(chat_authority ? { chat_authority } : {}),
+          ...(onFileEvidence ? { onFileEvidence } : {}),
+          ...(onWriteIntent ? { onWriteIntent } : {}),
+          ...(onWriteSettled ? { onWriteSettled } : {}),
+          ...(readBundle ? { readBundle: true } : {}),
+          onMutation: (written) => { writtenPaths.push(written); },
           runSensors: () => runSensorBatch({ manifest, signal, store: deps.store, spawn, now: deps.now }),
         }),
         request: deps.requestMaker,
         recordEvent: recordHarnessMakerEvent,
       });
-      if (turn.ok) return { cost_usd: 0 };
+      const makerReport = {
+        cost_usd: 0,
+        ...(turn.narrative ? { narrative: turn.narrative } : {}),
+        ...(writtenPaths.length > 0 ? { written_paths: [...writtenPaths] } : {}),
+        ...(!turn.ok && turn.writeBlock ? { write_block: turn.writeBlock } : {}),
+      };
+      if (turn.ok) return makerReport;
       if (!turn.unavailable || !config.orchestrator.allow_cloud_helpers || signal.aborted) {
         // A local maker that ran and failed carries its own code and detail; an
         // unavailable backend with no fallback still names the outage. Neither
@@ -862,7 +888,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
               failureDetail: "the local llama.cpp maker was unavailable and cloud helpers are disabled",
             }
           : makerFailureOf(turn);
-        return { failed: true, ...failure, cost_usd: 0 };
+        return { failed: true, ...failure, ...makerReport };
       }
     }
     // The delegate launches the full-profile CLI, which can edit the workspace.
@@ -979,7 +1005,8 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     }
     const cost = typeof turn.cost_usd === "number" ? { cost_usd: turn.cost_usd } : {};
     const usage = makerUsageOf(turn);
-    return turn.ok ? { ...usage, ...cost } : { failed: true, ...makerFailureOf(turn), ...usage, ...cost };
+    const report = turn.narrative ? { narrative: turn.narrative } : {};
+    return turn.ok ? { ...usage, ...cost, ...report } : { failed: true, ...makerFailureOf(turn), ...usage, ...cost, ...report };
   };
 
   // The controller and manifest validation already refuse a checker equal to the

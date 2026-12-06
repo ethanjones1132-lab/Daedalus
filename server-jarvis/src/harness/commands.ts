@@ -103,6 +103,29 @@ const optionalFilter = {
   item_pattern: /^[A-Za-z0-9_./:@-]+$/,
 } as const;
 
+/** Unittest's own terminal summary. Exit 0 plus an OK line is not enough. */
+export function parsePythonUnittest(stdout: string, stderr: string, exitCode: number): CounterParseResult {
+  const combined = `${stdout}\n${stderr}`;
+  if (/\b(?:TIMEOUT|timed out|timeout)\b/i.test(combined)) {
+    return { ok: false, error: "command output indicates timeout" };
+  }
+  const failed = combined.match(/^FAILED\s*\(([^)]*)\)/m);
+  if (failed) {
+    const field = (name: string) => Number(failed[1].match(new RegExp(`${name}=(\\d+)`))?.[1] ?? 0);
+    const count = field("failures") + field("errors") + field("unexpected successes");
+    return { ok: true, counter: Math.max(1, count) };
+  }
+  if (!/^OK(?:\s*\(.*\))?$/m.test(combined)) {
+    return { ok: false, error: "unittest output did not contain a terminal OK or FAILED summary" };
+  }
+  if (exitCode !== 0) return { ok: false, error: `unittest printed OK but exited ${exitCode}` };
+  const ran = Number(combined.match(/^Ran (\d+) tests?\b/m)?.[1] ?? 0);
+  if (ran < 1) return { ok: false, error: "unittest executed no tests" };
+  const skipped = Number(combined.match(/\bskipped=(\d+)/)?.[1] ?? 0);
+  if (skipped >= ran) return { ok: false, error: "unittest skipped every test" };
+  return { ok: true, counter: 0 };
+}
+
 export const HARNESS_COMMANDS: readonly HarnessCommand[] = [
   { command_id: "bun_typecheck", executable: "bun", fixed_args: ["run", "typecheck"], args_schema: noArgs, default_timeout_ms: 120_000, parse: parseZeroOnCleanExit },
   { command_id: "bun_test", executable: "bun", fixed_args: ["test"], args_schema: optionalFilter, default_timeout_ms: 180_000, parse: parseCounter },
@@ -114,6 +137,16 @@ export const HARNESS_COMMANDS: readonly HarnessCommand[] = [
   { command_id: "cargo_fmt_check", executable: "cargo", fixed_args: ["fmt", "--check"], args_schema: noArgs, default_timeout_ms: 120_000, parse: parseZeroOnCleanExit },
   { command_id: "cargo_check", executable: "cargo", fixed_args: ["check"], args_schema: noArgs, default_timeout_ms: 300_000, parse: parseZeroOnCleanExit },
   { command_id: "cargo_test", executable: "cargo", fixed_args: ["test"], args_schema: optionalFilter, default_timeout_ms: 600_000, parse: parseCounter },
+  {
+    command_id: "python_unittest",
+    executable: process.platform === "win32" ? "py" : "python3",
+    fixed_args: process.platform === "win32"
+      ? ["-3", "-B", "-m", "unittest", "discover"]
+      : ["-B", "-m", "unittest", "discover"],
+    args_schema: noArgs,
+    default_timeout_ms: 180_000,
+    parse: parsePythonUnittest,
+  },
 ];
 
 export function getHarnessCommand(commandId: string): HarnessCommand | undefined {

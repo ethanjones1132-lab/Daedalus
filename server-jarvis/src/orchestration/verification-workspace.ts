@@ -1,3 +1,4 @@
+import { jarvisStateRoot } from "../state-root";
 /**
  * Bounded CMake verification workspace preparation — runs outside model loops.
  *
@@ -10,7 +11,6 @@
 import { execFile } from "child_process";
 import { createHash } from "crypto";
 import { existsSync, mkdirSync } from "fs";
-import { homedir } from "os";
 import { join, resolve } from "path";
 
 /** Candidate build dirs under the workspace root (same order as build-check). */
@@ -62,7 +62,7 @@ export interface EnsureVerificationWorkspaceInput {
 
 /** Default jarvis state directory; build-cache is a child. */
 export function defaultVerificationStateRoot(): string {
-  return join(homedir(), ".openclaw", "jarvis");
+  return jarvisStateRoot();
 }
 
 /** Normalized absolute workspace root used for hashing and cmake -S. */

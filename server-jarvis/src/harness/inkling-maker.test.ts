@@ -1,10 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { defaultConfig } from "../config";
 import { runInklingMaker, type HarnessMakerEvent, type HarnessMakerTool } from "./inkling-maker";
+import { stableMakerProfile } from "./maker-profile";
+import { createHarnessMakerTools, isScratchProbePath } from "./maker-tools";
 
 const read = (path: unknown) => ({ action: "tool_call", tool: "read_file", arguments: { path } });
 const finish = { action: "finish", summary: "Done" };
 
-function fakeMaker(replies: unknown[], fails: string[] = [], intercept?: (call: number) => Response | Error | undefined) {
+function fakeMaker(replies: unknown[], fails: string[] = [], intercept?: (call: number) => Response | Error | undefined, model = "Inkling-2-Mini-UD-IQ3_XXS.gguf") {
   const calls: Array<[string, Record<string, unknown>]> = [];
   const events: HarnessMakerEvent[] = [];
   const requests: Array<Record<string, any>> = [];
@@ -19,8 +25,9 @@ function fakeMaker(replies: unknown[], fails: string[] = [], intercept?: (call: 
     },
   }));
   const signal = new AbortController().signal;
-  const run = (round = 1) => runInklingMaker({
-    prompt: "Fix the scratch project", backend: { base_url: "http://127.0.0.1:8080/v1", model: "Inkling-2-Mini-UD-IQ3_XXS.gguf" },
+  const run = (round = 1, audit = false) => runInklingMaker({
+    audit,
+    prompt: "Fix the scratch project", backend: { base_url: "http://127.0.0.1:8080/v1", model },
     signal, round, tools,
     recordEvent: (event) => { events.push(event); },
     request: async (_url, init) => {
@@ -68,13 +75,32 @@ describe("Inkling maker tool loop", () => {
     expect(maker.refusals()).toEqual([]);
     expect(maker.requests.map(({ max_tokens }) => max_tokens)).toEqual([3072, 1024, 1024]);
     expect(maker.requests.map(({ reasoning_budget_tokens }) => reasoning_budget_tokens)).toEqual([2560, 768, 768]);
-    expect(maker.requests.map(({ chat_template_kwargs }) => chat_template_kwargs.reasoning_effort)).toEqual(["medium", "low", "low"]);
+    expect(maker.requests.map(({ reasoning_effort }) => reasoning_effort)).toEqual(["high", "low", "low"]);
+    expect(maker.requests.map(({ chat_template_kwargs }) => chat_template_kwargs.reasoning_effort)).toEqual(["high", "low", "low"]);
     const format = maker.requests[0]?.response_format;
     expect(format.type).toBe("json_schema");
     expect(format.json_schema.strict).toBe(true);
     expect(format.json_schema.schema.anyOf[1].properties).toMatchObject({
       tool: { const: "read_file" }, arguments: { required: ["path"], additionalProperties: false },
     });
+  });
+
+  test("an audit finish names each defect and its proposed change", async () => {
+    const maker = fakeMaker([
+      { action: "finish", summary: "Found two issues." },
+      { action: "finish", summary: "Read both requested files.", findings: [
+        { location: "stock.py receive", defect: "Quantity is overwritten.", change: "Use the old quantity plus the increment." },
+        { location: "stock.py low", defect: "The cutoff excludes low stock.", change: "Compare with <=." },
+      ] },
+    ]);
+    const result = await maker.run(1, true);
+    expect(result).toEqual({ ok: true, narrative:
+      "- **stock.py receive** · Quantity is overwritten. Use the old quantity plus the increment.\n" +
+      "- **stock.py low** · The cutoff excludes low stock. Compare with <=.\n\nRead both requested files." });
+    expect(maker.requests).toHaveLength(2);
+    expect(maker.requests[0]?.response_format.json_schema.schema.anyOf[0].required)
+      .toEqual(["action", "summary", "findings"]);
+    expect(JSON.stringify(maker.requests[1]?.messages)).toContain("findings report is incomplete");
   });
 
   test("stores the bounded final answer on the maker_round event", async () => {
@@ -91,6 +117,71 @@ describe("Inkling maker tool loop", () => {
     const emptyMaker = fakeMaker([{ action: "finish", summary: "" }]);
     await emptyMaker.run();
     expect(emptyMaker.events.find((event) => event.event_type === "maker_round")?.payload).not.toHaveProperty("report");
+  });
+
+  test("chat Qwen starts at high with a smaller reasoning budget and keeps output room", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    await runInklingMaker({
+      prompt: "Inspect the project", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, tools: [], appRunsChecks: true, recordEvent: () => {},
+      request: async (_url, init) => {
+        bodies.push(JSON.parse(String(init.body)));
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(finish) } }] });
+      },
+    });
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({ reasoning_effort: "high", reasoning_budget_tokens: 1024, cache_prompt: true });
+    expect(bodies[0]?.max_tokens).toBe(3072);
+  });
+
+  test("chat Qwen gets one larger first-action budget only after truncation", async () => {
+    const budgets: unknown[] = [];
+    const result = await runInklingMaker({
+      prompt: "Inspect a multi-file project", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, tools: [], appRunsChecks: true, recordEvent: () => {},
+      request: async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        budgets.push(body.reasoning_budget_tokens);
+        expect(body.reasoning_effort).toBe("high");
+        return budgets.length === 1
+          ? Response.json({ choices: [{ finish_reason: "length", message: { content: "" } }] })
+          : Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(finish) } }] });
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(budgets).toEqual([1024, 2560]);
+  });
+
+  test("same-file hunks use one approval and an invalid hunk leaves the batch untouched", async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-multi-"));
+    const file = path.join(workspace, "stock.py");
+    const initial = "receive = qty\nlow = qty > threshold\n";
+    const config = defaultConfig(workspace);
+    config.tools.enabled = true;
+    const requests: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+    const tools = createHarnessMakerTools({
+      config, projectRoot: workspace, signal: new AbortController().signal, chat_authority: true,
+      requestApproval: async (request) => { requests.push(request); return true; },
+      runSensors: async () => { throw new Error("sensors must not run"); },
+    });
+    const edits = [
+      { old_string: "receive = qty", new_string: "receive += qty" },
+      { old_string: "qty > threshold", new_string: "qty <= threshold" },
+    ];
+    try {
+      await writeFile(file, initial);
+      await tools.find(({ definition }) => definition.name === "read_file")!.execute({ path: "stock.py" });
+      const batch = tools.find(({ definition }) => definition.name === "multi_edit")!;
+      expect(batch).toBeDefined();
+      expect((await batch.execute({ path: "stock.py", edits: [edits[0], { ...edits[1], old_string: "does not exist" }] })).ok).toBe(false);
+      expect(await readFile(file, "utf8")).toBe(initial);
+      requests.length = 0;
+      expect((await batch.execute({ path: "stock.py", edits })).ok).toBe(true);
+      expect(requests).toMatchObject([{ name: "multi_edit", arguments: { path: "stock.py", edits } }]);
+      expect(await readFile(file, "utf8")).toBe("receive += qty\nlow = qty <= threshold\n");
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
   });
 
   test("rejects invalid argument shapes before dispatch if a backend violates the schema", async () => {
@@ -174,5 +265,207 @@ describe("Inkling maker tool loop", () => {
         event_type: "maker_round", payload: expect.objectContaining({ round, outcome: "request_limit" }),
       }));
     }
+  });
+
+  test("the last request is told to finish instead of spending it on another tool", async () => {
+    const maker = fakeMaker(Array.from({ length: 12 }, (_, index) => read(`f${index}.ts`)));
+    await maker.run(1);
+    const messages = maker.requests[11]?.messages as Array<{ content: string }>;
+    expect(messages.at(-1)?.content).toContain("last reply");
+    expect(maker.requests[0]?.messages[0]?.content).toContain("run_sensors");
+  });
+
+  test("retries reasoning effort medium as high when the server rejects it", async () => {
+    const maker = fakeMaker([finish], [], (index) =>
+      index === 0 ? new Response("reasoning effort medium is not supported", { status: 500 }) : undefined, "gemma-test");
+    const result = await maker.run(1);
+    expect(result).toMatchObject({ ok: true, narrative: "Done" });
+    expect(maker.requests[0]?.chat_template_kwargs).toEqual({ reasoning_effort: "medium" });
+    expect(maker.requests[1]?.chat_template_kwargs).toEqual({ reasoning_effort: "high" });
+  });
+
+  test("a headless chat write stops on the real denial and keeps the finding", async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-deny-"));
+    const original = "value = 1\n";
+    await writeFile(path.join(workspace, "stock.py"), original);
+    const config = defaultConfig(workspace);
+    config.tools.enabled = true;
+    const signal = new AbortController().signal;
+    let prompts = 0;
+    const tools = createHarnessMakerTools({
+      config, projectRoot: workspace, signal, chat_authority: true,
+      runSensors: async () => { throw new Error("sensors must not run"); },
+    });
+    const edit = {
+      action: "tool_call", tool: "edit_file", findings: "receive overwrites the quantity",
+      arguments: { path: "stock.py", old_string: "value = 1", new_string: "value = 2" },
+    };
+    const result = await runInklingMaker({
+      prompt: "Fix stock.py", backend: { base_url: "http://127.0.0.1:8080/v1", model: "qwen" },
+      signal, round: 1, tools, stopOnWriteDenial: true,
+      recordEvent: () => {},
+      request: async () => {
+        prompts += 1;
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(edit) } }] });
+      },
+    });
+    expect(prompts).toBe(1);
+    expect(result).toMatchObject({
+      ok: false, errorCode: "write_denied", narrative: "receive overwrites the quantity",
+      writeBlock: { code: "approval_required", path: "stock.py" },
+    });
+    expect(await readFile(path.join(workspace, "stock.py"), "utf8")).toBe(original);
+  });
+
+  test("an approval hook prompts once and a rejection ends the write", async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-approve-"));
+    await writeFile(path.join(workspace, "stock.py"), "value = 1\n");
+    const config = defaultConfig(workspace);
+    config.tools.enabled = true;
+    const signal = new AbortController().signal;
+    let asked = 0;
+    const tools = createHarnessMakerTools({
+      config, projectRoot: workspace, signal, chat_authority: true,
+      requestApproval: async () => { asked += 1; return false; },
+      runSensors: async () => { throw new Error("sensors must not run"); },
+    });
+    const result = await runInklingMaker({
+      prompt: "Fix stock.py", backend: { base_url: "http://127.0.0.1:8080/v1", model: "qwen" },
+      signal, round: 1, tools, stopOnWriteDenial: true, recordEvent: () => {},
+      request: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({
+        action: "tool_call", tool: "edit_file",
+        arguments: { path: "stock.py", old_string: "missing", new_string: "value = 2" },
+      }) } }] }),
+    });
+    expect(asked).toBe(1);
+    expect(result).toMatchObject({ ok: false, writeBlock: { code: "approval_rejected", path: "stock.py" } });
+  });
+
+  test("an approved edit that misses the file goes back to the maker", async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-miss-"));
+    await writeFile(path.join(workspace, "stock.py"), "value = 1\n");
+    const config = defaultConfig(workspace);
+    config.tools.enabled = true;
+    const signal = new AbortController().signal;
+    let asked = 0;
+    const replies = [
+      { action: "tool_call", tool: "edit_file", arguments: { path: "stock.py", old_string: "missing", new_string: "value = 2" } },
+      { action: "finish", summary: "the edit did not match" },
+    ];
+    const tools = createHarnessMakerTools({
+      config, projectRoot: workspace, signal, chat_authority: true,
+      requestApproval: async () => { asked += 1; return true; },
+      runSensors: async () => { throw new Error("sensors must not run"); },
+    });
+    const result = await runInklingMaker({
+      prompt: "Fix stock.py", backend: { base_url: "http://127.0.0.1:8080/v1", model: "qwen" },
+      signal, round: 1, tools, stopOnWriteDenial: true, recordEvent: () => {},
+      request: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(replies.shift()) } }] }),
+    });
+    expect(asked).toBe(1);
+    expect(result).toMatchObject({ ok: true, narrative: "the edit did not match" });
+    expect(await readFile(path.join(workspace, "stock.py"), "utf8")).toBe("value = 1\n");
+  });
+
+  test("names the scratch files the maker left behind on 2026-12-05", () => {
+    expect(isScratchProbePath({ path: "src/_check.ts" })).toBe(true);
+    expect(isScratchProbePath({ path: "src/_verify.ts" })).toBe(true);
+    expect(isScratchProbePath({ path: "/tmp/cart-check.ts" })).toBe(true);
+    expect(isScratchProbePath({ path: "src/cart.ts" })).toBe(false);
+  });
+
+  test("a stable profile holds high effort and varies only the numerical budget", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const events: HarnessMakerEvent[] = [];
+    const profile = stableMakerProfile("Inkling-2-Mini-UD-IQ3_XXS.gguf")!;
+    expect(stableMakerProfile("gemma-other")).toBeUndefined();
+    const replies = [
+      { action: "tool_call", tool: "read_file", arguments: { path: "a.ts" } },
+      { action: "finish", summary: "Done" },
+    ];
+    const signal = new AbortController().signal;
+    await runInklingMaker({
+      prompt: "Fix", backend: { base_url: "http://127.0.0.1:9/v1", model: "Inkling-2-Mini-UD-IQ3_XXS.gguf" },
+      signal, round: 1, profile, appRunsChecks: true,
+      tools: [{
+        definition: {
+          name: "read_file", description: "read",
+          parameters: { type: "object", properties: { path: { type: "string", description: "path" } }, required: ["path"] },
+        },
+        execute: async () => ({ ok: true, output: "ok" }),
+      }],
+      recordEvent: (event) => { events.push(event); },
+      request: async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        requests.push(body);
+        if (requests.length === 1) return Response.json({ choices: [{ finish_reason: "length", message: { content: "" } }] });
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(replies.shift()) } }] });
+      },
+    });
+    expect(requests.map((body) => body.reasoning_effort)).toEqual(["high", "high", "high"]);
+    expect(requests.map((body) => body.chat_template_kwargs.reasoning_effort)).toEqual(["high", "high", "high"]);
+    expect(requests.map((body) => body.reasoning_budget_tokens)).toEqual([768, 2560, 768]);
+    expect(requests.map((body) => body.max_tokens)).toEqual([1024, 3072, 1024]);
+    expect(events.find((event) => event.event_type === "maker_round")?.payload).toMatchObject({ profile_id: "qwen4-high-stable", effort: "high" });
+  });
+
+  test("a compatibility error retries once before any tool and a landed write stops the next reply", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const events: HarnessMakerEvent[] = [];
+    const signal = new AbortController().signal;
+    const profile = {
+      id: "qwen4-high-stable" as const,
+      effort: "high" as const,
+      output: 1024,
+      reasoning: 768,
+      fallbackOutput: 3072,
+      fallbackReasoning: 2560,
+    };
+    const tool = {
+      definition: {
+        name: "write_file", description: "write",
+        parameters: {
+          type: "object" as const,
+          properties: {
+            path: { type: "string" as const, description: "path" },
+            content: { type: "string" as const, description: "content" },
+          },
+          required: ["path", "content"],
+        },
+      },
+      execute: async () => ({ ok: true, output: "wrote" }),
+    };
+    const compatible = await runInklingMaker({
+      prompt: "Fix", backend: { base_url: "http://127.0.0.1:9/v1", model: "gemma-test" },
+      signal, round: 1, profile,
+      tools: [tool],
+      recordEvent: (event) => { events.push(event); },
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        if (requests.length === 1) return new Response("template reasoning conflict", { status: 500 });
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ action: "finish", summary: "Done" }) } }] });
+      },
+    });
+    expect(compatible).toMatchObject({ ok: true, narrative: "Done" });
+    expect(requests.map((body) => body.reasoning_effort)).toEqual(["high", "medium"]);
+    expect(events.find((event) => event.event_type === "maker_round")?.payload.profile_transition).toBe("qwen4-high-stable->legacy");
+
+    let writes = 0;
+    const stopped = await runInklingMaker({
+      prompt: "Fix", backend: { base_url: "http://127.0.0.1:9/v1", model: "gemma-test" },
+      signal, round: 1, workDeadlineAt: 0, now: () => 1,
+      tools: [{ ...tool, execute: async () => { writes += 1; return { ok: true, output: "wrote" }; } }],
+      recordEvent: () => {},
+      request: async () => {
+        if (writes > 0) throw new Error("the final reply was requested after the write");
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({
+          action: "tool_call", tool: "write_file", findings: "landed the pricing change",
+          arguments: { path: "pricing.py", content: "price = 1" },
+        }) } }] });
+      },
+    });
+    expect(writes).toBe(1);
+    expect(stopped).toMatchObject({ ok: true });
+    expect(stopped.ok && stopped.narrative).toContain("landed the pricing change");
   });
 });

@@ -109,13 +109,18 @@ export function finalizeStreamingMessages(
   messages: JarvisMessage[],
   terminalOutcome?: JarvisTerminalOutcome,
   errorCode?: string,
+  terminalReason?: string,
 ): JarvisMessage[] {
   const last = messages[messages.length - 1];
   if (!last || last.role !== 'assistant' || !last.isStreaming) return messages;
   const content = sanitizeAssistantDisplay(last.content);
   if (!content && !terminalOutcome) return messages.slice(0, -1);
   const terminalMetadata = terminalOutcome
-    ? { terminalOutcome, ...(errorCode ? { errorCode } : {}) }
+    ? {
+        terminalOutcome,
+        ...(errorCode ? { errorCode } : {}),
+        ...(terminalReason ? { terminalReason } : {}),
+      }
     : {};
   return [...messages.slice(0, -1), { ...last, content, isStreaming: false, ...terminalMetadata }];
 }

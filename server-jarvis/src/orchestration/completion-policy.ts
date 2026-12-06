@@ -26,6 +26,12 @@ export interface CompletionDecisionInput {
    * closed rather than reporting success unverified.
    */
   requirement?: string;
+  /**
+   * Every successful write this turn was a data file (.txt/.csv/.tsv)
+   * and each of those paths was read back afterwards. A text report does not
+   * need a compiler. Source writes never qualify.
+   */
+  readBackVerified?: boolean;
 }
 
 /**
@@ -49,10 +55,45 @@ export interface CompletionDecision {
     | "repetition_detected"
     | "task_plan_open"
     | "write_unverified"
+    | "readback_verified"
     | "verification_failed"
     | "verified_complete"
     | "non_write_complete"
     | "answer_delivered";
+}
+
+const DATA_FILE = /\.(?:txt|csv|tsv)$/i;
+const SOURCE_FILE = /\.(?:c|cc|cpp|cs|css|go|h|hpp|html|java|js|jsx|kt|kts|lua|mjs|php|ps1|py|rb|rs|scala|sh|svelte|swift|ts|tsx|vue)$/i;
+const WRITE_NAMES = new Set(["write_file", "edit_file", "multi_edit", "apply_patch"]);
+
+function callPath(call: { arguments?: Record<string, unknown> }): string {
+  const args = call.arguments ?? {};
+  for (const key of ["path", "file_path", "target_path", "target"]) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return value.trim().replace(/\\/g, "/").toLowerCase();
+  }
+  return "";
+}
+
+/**
+ * True when the turn's writes are data files and each one was read back
+ * after it was written. Used so a correct `reorder.txt` is not marked
+ * unverified for lack of a test runner.
+ */
+export function dataFileReadBackVerified(
+  calls: readonly { name: string; is_error?: boolean; arguments?: Record<string, unknown> }[],
+): boolean {
+  const writeIndexes = calls.flatMap((call, index) =>
+    !call.is_error && WRITE_NAMES.has(call.name) ? [index] : []);
+  if (writeIndexes.length === 0) return false;
+  for (const index of writeIndexes) {
+    const target = callPath(calls[index]!);
+    if (!target || !DATA_FILE.test(target) || SOURCE_FILE.test(target)) return false;
+    const readBack = calls.slice(index + 1).some((call) =>
+      !call.is_error && call.name === "read_file" && callPath(call) === target);
+    if (!readBack) return false;
+  }
+  return true;
 }
 
 export function isAuthoritativelyGreen(check: CheckResult | undefined): boolean {
@@ -115,6 +156,9 @@ export function decideCompletion(input: CompletionDecisionInput): CompletionDeci
   const mustVerify = requiresVerification(input);
   if (mustVerify && input.checkResult?.passed === false) {
     return { taskStatus: "paused", runOutcome: "partial", reason: "verification_failed" };
+  }
+  if (mustVerify && input.readBackVerified === true && !isAuthoritativelyGreen(input.checkResult)) {
+    return { taskStatus: "completed", runOutcome: "success", reason: "readback_verified" };
   }
   if (mustVerify && !isAuthoritativelyGreen(input.checkResult)) {
     return { taskStatus: "paused", runOutcome: "partial", reason: "write_unverified" };

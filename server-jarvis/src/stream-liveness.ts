@@ -134,6 +134,7 @@ export class StageBudgetExhaustedError extends Error {
 export function createStreamLivenessTracker(opts: {
   interTokenMs: number;
   visibleMs: number;
+  watchVisible?: boolean;
   onTransportStall: () => void;
   onVisibleStall: () => void;
   scheduler?: TimeoutScheduler;
@@ -153,7 +154,7 @@ export function createStreamLivenessTracker(opts: {
     if (!started) {
       started = true;
       transport.start();
-      visible.start();
+      if (opts.watchVisible !== false) visible.start();
       return;
     }
     transport.touch();
@@ -161,6 +162,10 @@ export function createStreamLivenessTracker(opts: {
   return {
     onTransportProgress,
     onVisibleProgress() {
+      onTransportProgress();
+      visible.touch();
+    },
+    onBoundedReasoningProgress() {
       onTransportProgress();
       visible.touch();
     },

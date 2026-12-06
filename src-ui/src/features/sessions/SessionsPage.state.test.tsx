@@ -113,6 +113,11 @@ describe('ChatPanel state machine', () => {
     });
     expect(await screen.findByRole('status', { name: 'Warming up the local model' })).toHaveTextContent('Warming up the local model…');
     await act(async () => {
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'agent_activity', stage: 'local_reasoning', text: 'Local model is reasoning' })}\n\n`));
+    });
+    expect(await screen.findByRole('status', { name: 'Local model is reasoning' })).toHaveTextContent('Local model is reasoning…');
+    expect(screen.queryByRole('status', { name: 'Warming up the local model' })).toBeNull();
+    await act(async () => {
       controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'result', result: 'ready' })}\n\n`));
     });
     await act(async () => { controller.close(); });

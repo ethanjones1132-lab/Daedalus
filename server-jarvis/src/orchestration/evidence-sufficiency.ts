@@ -77,6 +77,19 @@ export interface WorkspaceReadScope {
 
 const PATH_TOKEN = /(?:[a-zA-Z]:[\\/][^,;\n]*?\.[a-zA-Z0-9_-]+|(?:[\w.-]+[\\/])*[\w.-]+\.[a-zA-Z0-9_-]+)/g;
 
+/**
+ * "read README.md only" is a file allowlist. "read config.json and follow it,
+ * and write only the number" is not: the first "only" belongs to the write.
+ * A clause that contains a later instruction verb is the same false match.
+ */
+function trailingReadOnlyClause(request: string): RegExpExecArray | undefined {
+  const match = /\bread\s+([^\n]+?)\s+only\b/i.exec(request);
+  if (!match) return undefined;
+  if (/\b(?:write|print|output|save|emit|put|return)\s+only\b/i.test(match[0])) return undefined;
+  if (/\b(?:write|follow|sum|create|edit|run|save|print|output)\b/i.test(match[1] ?? "")) return undefined;
+  return match;
+}
+
 function cleanScopedPathToken(value: string): string {
   return value
     .replace(/^[`'"(\[]+|[`'")\],;:]+$/g, "")
@@ -98,7 +111,7 @@ export function resolveWorkspaceReadScope(
   const onlyMatch =
     new RegExp(`\\bread\\s+only\\s+([^\\n]+?)${clauseEnd}`, "i").exec(request) ??
     new RegExp(`\\bonly\\s+read\\s+([^\\n]+?)${clauseEnd}`, "i").exec(request) ??
-    /\bread\s+([^\n]+?)\s+only\b/i.exec(request);
+    trailingReadOnlyClause(request);
   if (!onlyMatch) return undefined;
 
   const rawClause = onlyMatch[1]

@@ -1,3 +1,4 @@
+import { isolatedTestStateRoot, jarvisStateRoot } from "../state-root";
 import { Database, SQLQueryBindings } from "bun:sqlite";
 import { existsSync, mkdirSync } from "fs";
 import { dirname, join } from "path";
@@ -397,6 +398,7 @@ function getWindowsHome(): string | null {
 export function locateJarvisDb(): string | null {
   const winHome = getWindowsHome();
   const candidates: string[] = [];
+  if (isolatedTestStateRoot()) return null;
   const user = homedir().split("/").pop() || "ethan";
 
   if (winHome) {
@@ -809,7 +811,7 @@ class RunFinalizationAbort extends Error {
 
 /** Dedicated, WSL-native self-tuning DB path (parent dir created lazily). */
 export function selfTuningDbPath(): string {
-  const p = join(homedir(), ".openclaw", "jarvis", "self-tuning.db");
+  const p = join(jarvisStateRoot(), "self-tuning.db");
   try { mkdirSync(dirname(p), { recursive: true }); } catch { /* best effort */ }
   return p;
 }

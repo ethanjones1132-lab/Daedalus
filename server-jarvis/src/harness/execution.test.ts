@@ -1733,9 +1733,9 @@ describe("harness execution", () => {
         manifest, round: 1, signal: new AbortController().signal, budget_left: budget(0.25),
       });
 
-      // A launched turn reports what it did; this fake reports no spend, so the
-      // empty result is the "no refusal, nothing invented" shape.
-      expect(result).toEqual({});
+      // A launched turn reports what it did. This fake reports no spend, so the
+      // result carries the narrative and invents no cost.
+      expect(result).toEqual({ narrative: "maker narrative" });
       expect(state.makerTurns).toHaveLength(1);
     });
 
@@ -1745,7 +1745,7 @@ describe("harness execution", () => {
 
       const result = await execution.runMaker({ manifest, round: 1, signal: new AbortController().signal });
 
-      expect(result).toEqual({});
+      expect(result).toEqual({ narrative: "maker narrative" });
       expect(state.makerTurns).toHaveLength(1);
     });
 

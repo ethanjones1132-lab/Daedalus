@@ -1,3 +1,4 @@
+import { jarvisStateRoot } from "../state-root";
 /**
  * Operational inference-feedback loader.
  *
@@ -34,7 +35,7 @@ export interface FeedbackApplyResult {
 }
 
 export function inferenceFeedbackPath(): string {
-  return join(homedir(), ".openclaw", "jarvis", "inference-feedback.json");
+  return join(jarvisStateRoot(), "inference-feedback.json");
 }
 
 function finiteClamped(value: unknown, low: number, high: number): number | undefined {

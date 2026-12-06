@@ -1,3 +1,4 @@
+import { jarvisStateRoot } from "../state-root";
 /** Discord delivery vertical.
  *
  * The bot token is injected by the native secret boundary at construction
@@ -6,7 +7,6 @@
  */
 
 import { Database } from "bun:sqlite";
-import { homedir } from "os";
 import { dirname, join } from "path";
 import { mkdirSync } from "fs";
 
@@ -33,7 +33,7 @@ export interface DiscordReceiptStore {
 export class SqliteDeliveryReceiptStore implements DiscordReceiptStore {
   private readonly dbPath: string;
   private memoryDb: Database | null = null;
-  constructor(dbPath = join(homedir(), ".openclaw", "jarvis", "server-state.db")) {
+  constructor(dbPath = join(jarvisStateRoot(), "server-state.db")) {
     this.dbPath = dbPath;
     if (dbPath !== ":memory:") {
       try { mkdirSync(dirname(dbPath), { recursive: true }); } catch { /* best effort */ }

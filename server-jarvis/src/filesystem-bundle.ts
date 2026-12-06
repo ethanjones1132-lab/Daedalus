@@ -20,7 +20,7 @@ import type { ToolDefinition } from "./tool-types";
 import { resolveSafePath } from "./fs-scope";
 import { markFileRead, hasFileBeenRead } from "./fs-read-cache";
 import { applyUnifiedPatch, buildUnifiedDiff } from "./diff";
-import { fingerprintBytes, fingerprintFile, recordWriteEffect } from "./orchestration/content-fingerprint";
+import { fingerprintBytes, fingerprintFile, noteWriteIntent, recordWriteEffect } from "./orchestration/content-fingerprint";
 import {
   applyRepairedEdit,
   repairEditPair,
@@ -298,6 +298,69 @@ function capLineChars(line: string): string {
   return `${line.slice(0, READ_FILE_MAX_LINE_CHARS)} …[+${dropped} chars truncated on this line]`;
 }
 
+/** Matches the direct-loop tool result budget so a page is not split after it is built. */
+const READ_PAGE_BUDGET_CHARS = 2000;
+
+/**
+ * Return a contiguous line page that fits the context budget, with the next
+ * offset pointing at the first line that was not included.
+ */
+export function fitReadPage(
+  lines: string[],
+  offset: number,
+  budgetChars: number,
+  limit = lines.length,
+  totalLabel = `${lines.length} total`,
+): { text: string; nextOffset: number | null } {
+  const start = Math.max(0, offset - 1);
+  const last = Math.min(lines.length, start + Math.max(0, limit));
+  const footerReserve = 180;
+  const rows: string[] = [];
+  let used = 0;
+  for (let i = start; i < last; i++) {
+    const row = `${(i + 1).toString().padStart(6)} | ${capLineChars(lines[i] ?? "")}`;
+    const extra = row.length + (rows.length > 0 ? 1 : 0);
+    if (rows.length > 0 && used + extra + footerReserve > budgetChars) break;
+    if (rows.length === 0 && row.length + footerReserve > budgetChars) {
+      rows.push(row);
+      used = row.length;
+      break;
+    }
+    rows.push(row);
+    used += extra;
+  }
+  const end = start + rows.length;
+  const nextOffset = end < lines.length ? end + 1 : null;
+  const footer = rows.length === 0
+    ? ""
+    : nextOffset !== null
+      ? `\n[showing lines ${start + 1}-${end} of ${totalLabel} — call read_file with offset=${nextOffset} to continue]`
+      : (start > 0
+        ? `\n[showing lines ${start + 1}-${end} of ${totalLabel} — earlier lines were not included in this call]`
+        : "");
+  return { text: rows.join("\n") + footer, nextOffset };
+}
+
+/** Model context for a read_file result: contiguous lines and the offset of the first line left out. */
+export function readFileContext(output: string, budgetChars = READ_PAGE_BUDGET_CHARS): string {
+  const rows = [...output.matchAll(/^ *(\d+) \| (.*)$/gm)];
+  if (rows.length === 0) return output.length <= budgetChars ? output : output.slice(0, budgetChars);
+  const first = Number(rows[0]![1]);
+  const lines: string[] = [];
+  for (const row of rows) lines[Number(row[1]) - 1] = row[2] ?? "";
+  const total = output.match(/of (?:at least )?(\d+)/);
+  const totalLabel = output.includes("at least") && total
+    ? `at least ${total[1]}`
+    : total
+      ? `${total[1]} total`
+      : `${lines.length} total`;
+  const notes = output.split("\n").filter((line) => line.startsWith("[read_file"));
+  const noteText = notes.length > 0 ? `\n${notes.join("\n")}` : "";
+  const fitted = fitReadPage(lines.map((line) => line ?? ""), first, Math.max(1, budgetChars - noteText.length), lines.length, totalLabel);
+  const combined = fitted.text + noteText;
+  return combined.length <= budgetChars ? combined : fitted.text;
+}
+
 async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionContext): Promise<string> {
   const resolution = resolveFilesystemPath(args.path, ctx);
   const path = resolution.canonicalPath;
@@ -337,15 +400,12 @@ async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionConte
     }
 
     const numbered = lines.slice(start, end).map((line, i) => `${(start + i + 1).toString().padStart(6)} | ${capLineChars(line)}`);
-    // A cut-off read must SAY so, with the exact call that continues it —
-    // silence here previously read as "that was the whole file". When the byte
-    // cap stopped the read we do NOT know the file's line count, so the count
-    // must not claim to be the total.
+    if (coversWholeFile && ctx.onWholeFileRead && lines.every((line) => line.length <= READ_FILE_MAX_LINE_CHARS)) {
+      ctx.onWholeFileRead(fingerprintBytes(text, path));
+    }
     const lineTotal = byteTruncated ? `at least ${lines.length}` : `${lines.length} total`;
     const emptyPage = end <= start;
     const continuation = emptyPage
-      // Offset past what the byte cap makes readable: say so instead of
-      // printing an empty page that looks like "no content there".
       ? (byteTruncated
         ? `\n[read_file: offset=${start + 1} is past the readable prefix of this file — read_file serves the first ${bytesRead} of ${totalBytes} bytes (its first ${lines.length} lines); deeper content is beyond the byte cap]`
         : (start > 0
@@ -356,8 +416,6 @@ async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionConte
         : (start > 0
           ? `\n[showing lines ${start + 1}-${end} of ${lineTotal} — earlier lines were not included in this call]`
           : ""));
-    // DD-112: the byte cap needs its own note, stating exactly how much of the
-    // file is missing. The model must never take a prefix for the whole file.
     const percent = totalBytes > 0 ? Math.round((bytesRead / totalBytes) * 100) : 100;
     const byteNote = byteTruncated && !emptyPage && end >= lines.length
       ? (text.includes("\n")
@@ -392,6 +450,7 @@ async function handleWriteFile(args: Record<string, unknown>, ctx: ExecutionCont
   }
 
   const dir = dirname(path);
+  noteWriteIntent(ctx, { toolName: "write_file", path: resolution.path, beforeSha256: before.sha256, afterSha256: requested.sha256 });
   resolution.revalidate();
   await fs.mkdir(dir, { recursive: true });
   resolution.revalidate();
@@ -438,6 +497,10 @@ async function handleEditFile(args: Record<string, unknown>, ctx: ExecutionConte
   const updated = applyRepairedEdit(content, repair);
   resolution.revalidate();
   const before = await fingerprintFile(path);
+  noteWriteIntent(ctx, {
+    toolName: "edit_file", path: resolution.path, beforeSha256: before.sha256,
+    afterSha256: fingerprintBytes(updated, path).sha256,
+  });
   resolution.revalidate();
   await fs.writeFile(path, updated, "utf-8");
   resolution.revalidate();
@@ -474,6 +537,10 @@ async function handleMultiEdit(args: Record<string, unknown>, ctx: ExecutionCont
   const before = await fingerprintFile(path);
   // Phase A2: rolling tolerant/gutter repair for each edit.
   const { content: next, items, applied } = repairMultiEditPairs(content, edits);
+  if (ctx.atomicMultiEdit && (applied !== edits.length || items.some((item) => item.matchKind !== "exact"))) {
+    const invalid = items.flatMap((item, index) => item.matchKind === "exact" ? [] : [index + 1]);
+    throw new Error(`No edits were applied to ${args.path}. Hunks ${invalid.join(", ")} need a unique exact match. Read the file and rebuild the batch.`);
+  }
   const results = items.map((item) => {
     if (item.skipped === "not_found" || item.skipped === "empty_old") {
       return `SKIP: "${item.old_string.slice(0, 40)}..." not found`;
@@ -498,6 +565,14 @@ async function handleMultiEdit(args: Record<string, unknown>, ctx: ExecutionCont
   }
 
   resolution.revalidate();
+  if (ctx.atomicMultiEdit && before.sha256 !== fingerprintBytes(content, path).sha256) {
+    throw new Error(`No edits were applied to ${args.path}. The file changed while the batch was being prepared.`);
+  }
+  if (ctx.atomicMultiEdit) ctx.signal?.throwIfAborted();
+  noteWriteIntent(ctx, {
+    toolName: "multi_edit", path: resolution.path, beforeSha256: before.sha256,
+    afterSha256: fingerprintBytes(next, path).sha256,
+  });
   await fs.writeFile(path, next, "utf-8");
   resolution.revalidate();
   const after = await fingerprintFile(path);
@@ -530,6 +605,10 @@ async function handleApplyPatch(args: Record<string, unknown>, ctx: ExecutionCon
 
   resolution.revalidate();
   const before = await fingerprintFile(path);
+  noteWriteIntent(ctx, {
+    toolName: "apply_patch", path: resolution.path, beforeSha256: before.sha256,
+    afterSha256: fingerprintBytes(result.content, path).sha256,
+  });
   resolution.revalidate();
   await fs.writeFile(path, result.content, "utf-8");
   resolution.revalidate();

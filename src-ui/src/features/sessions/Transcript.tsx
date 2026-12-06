@@ -61,14 +61,14 @@ function EmptySession({ config, onPick }: { config: JarvisConfig | null; onPick:
 }
 
 /** First-token skeleton: the answer's place, before any visible text lands. */
-function AnswerSkeleton({ warming }: { warming: boolean }) {
+function AnswerSkeleton({ status }: { status?: string }) {
   return (
-    <div role={warming ? 'status' : undefined} aria-label={warming ? 'Warming up the local model' : undefined} aria-hidden={warming ? undefined : true} className="relative pl-10">
+    <div role={status ? 'status' : undefined} aria-label={status} aria-hidden={status ? undefined : true} className="relative pl-10">
       <span className="absolute left-0 top-[3px] flex size-6 items-center justify-center">
         <Mark size={18} live draw={false} />
       </span>
-      {warming
-        ? <p className="pt-1.5 text-[13px] text-ink-2">Warming up the local model…</p>
+      {status
+        ? <p className="pt-1.5 text-[13px] text-ink-2">{status}…</p>
         : <div className="space-y-2.5 pt-1.5"><div className="d-skeleton h-3 w-[78%]" /><div className="d-skeleton h-3 w-[92%]" /><div className="d-skeleton h-3 w-[54%]" /></div>}
     </div>
   );
@@ -118,7 +118,7 @@ export function Transcript({ turn, config }: { turn: SessionTurn; config: Jarvis
     historyError,
     retryHistory,
     showSkeleton,
-    isWarmingLocalModel,
+    localModelStatus,
     streamStatusText,
     lastAssistantFinished,
     error,
@@ -178,7 +178,7 @@ export function Transcript({ turn, config }: { turn: SessionTurn; config: Jarvis
 
           {showSkeleton && (
             <div className="mt-9">
-              <AnswerSkeleton warming={isWarmingLocalModel} />
+              <AnswerSkeleton status={localModelStatus} />
             </div>
           )}
 

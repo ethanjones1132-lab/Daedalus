@@ -74,6 +74,24 @@ describe("stream liveness tracker", () => {
     expect(scheduler.pending).toBe(2);
   });
 
+  test("bounded local reasoning postpones the visible watchdog but can still stall", () => {
+    const scheduler = new FakeTimeoutScheduler();
+    const onTransportStall = mock(() => {});
+    const onVisibleStall = mock(() => {});
+    const tracker = createStreamLivenessTracker({
+      interTokenMs: 60_000, visibleMs: 180_000, onTransportStall, onVisibleStall, scheduler,
+    });
+
+    tracker.onTransportProgress();
+    tracker.onBoundedReasoningProgress();
+    scheduler.runNext();
+
+    expect(onTransportStall).toHaveBeenCalledTimes(1);
+    expect(onVisibleStall).not.toHaveBeenCalled();
+    tracker.stop();
+    expect(scheduler.pending).toBe(0);
+  });
+
   test("tool-call deltas count as visible progress", () => {
     const scheduler = new FakeTimeoutScheduler();
     const onVisibleStall = mock(() => {});
