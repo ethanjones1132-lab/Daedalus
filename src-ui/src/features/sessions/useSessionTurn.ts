@@ -3525,11 +3525,16 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
   // observed runtime telemetry only. Rendered as a plain status row, so stage
   // progress stays readable before the first token and after the collapsible
   // Activity feed is collapsed — never a bare unexplained spinner.
+  const hasModelOutput = activityLedger.items.some(item => item.kind === 'model_output');
+  const selectorUpdate = isStreaming && hasSelectorActivity(activityLedger)
+    ? [...activityLedger.items].reverse().find(item => item.kind === 'plan' && item.stage !== 'Usage')
+    : undefined;
   const turnProgress = buildTurnProgress({
     isStreaming,
     pipelineStage,
     agentSteps,
     hasResponseText: turnHadResponseTextRef.current,
+    workerUpdate: selectorUpdate?.kind === 'plan' ? selectorUpdate.text : undefined,
     approvalName: pendingApproval?.name,
   });
   const localModelStatus = localModelPhase === 'warming'
@@ -3541,7 +3546,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
   const runRecordSummary = runRecordView(runRecord);
   const runRecordInFlight = runRecord?.phase === 'writing' || runRecord?.phase === 'confirming';
   const showSkeleton =
-    isStreaming &&
+    isStreaming && !hasModelOutput &&
     !loadingHistory &&
     (messages.length === 0 ||
       !lastAssistant ||

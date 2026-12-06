@@ -410,6 +410,8 @@ export interface TurnProgressInput {
   agentSteps: Array<{ stage: string; text: string }>;
   /** True once any response text frame has been received this turn. */
   hasResponseText?: boolean;
+  /** Latest public status from the selected workspace harness. */
+  workerUpdate?: string;
   /** Tool awaiting the operator's approval decision, if one is pending. */
   approvalName?: string;
 }
@@ -426,6 +428,8 @@ export function buildTurnProgress(input: TurnProgressInput): TurnProgress | null
   if (input.approvalName) {
     return { kind: 'approval', text: `Waiting for approval to run ${input.approvalName}.` };
   }
+
+  if (input.workerUpdate) return { kind: 'activity', text: input.workerUpdate };
 
   const stage = input.pipelineStage.trim();
   if (stage) {

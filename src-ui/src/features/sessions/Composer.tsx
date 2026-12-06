@@ -146,7 +146,7 @@ export function Composer({
               blockedReason
                 ? 'Chat is blocked until the inference backend can answer…'
                 : isStreaming
-                  ? 'Jarvis is thinking… (Esc to stop)'
+                  ? 'Turn in progress… (Esc to stop)'
                   : 'Ask Jarvis anything…'
             }
             className="block max-h-80 min-h-[52px] w-full resize-none bg-transparent px-4 pb-1 pt-3.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-4 focus:outline-none focus-visible:outline-none"

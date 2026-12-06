@@ -193,7 +193,7 @@ export function Transcript({ turn, config }: { turn: SessionTurn; config: Jarvis
                     <TurnMessage
                       message={msg}
                       index={messageIndex}
-                      streamStatus={msg.isStreaming && !msg.content.trim() && !showSkeleton ? streamStatusText : undefined}
+                      streamStatus={msg.isStreaming && !msg.content.trim() && !showSkeleton && !modelOutputItems.length ? streamStatusText : undefined}
                       artifactPath={messageIndex === assistantIndex && artifactEntry?.kind === 'plan' ? artifactEntry.text : undefined}
                       sessionId={messageIndex === assistantIndex ? turn.selectedSessionId : undefined}
                       modelOutputItems={modelOutputItems}
