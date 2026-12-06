@@ -200,6 +200,7 @@ describe('Session activity ledger', () => {
       type: 'agent_activity', stage: 'generating', text: 'Generating response 1442 · 312 tokens',
       source: 'selector_runtime', event_id: 'generation-1', occurred_at: '2026-12-06T14:30:02.000Z',
     });
+    await emit({ type: 'cost_info', source: 'selector_runtime', total_tokens: 110 });
     await emit({ type: 'tool_use', id: 'write-1', name: 'write_file', arguments: { path: 'game/index.html' }, event_id: 'tool-1' });
     await emit({ type: 'tool_result', call_id: 'write-1', name: 'write_file', output: 'wrote game/index.html', is_error: false, event_id: 'tool-result-1' });
     await emit({
@@ -228,6 +229,7 @@ describe('Session activity ledger', () => {
     expect(within(activity).getByText('Harness: worker')).toBeInTheDocument();
     expect(within(activity).getByText('Generating response 1442 · 312 tokens')).toBeInTheDocument();
     expect(within(activity).getByText('wrote game/index.html')).toBeInTheDocument();
+    expect(within(activity).queryByText('110 tokens measured')).not.toBeInTheDocument();
     expect(within(activity).getByText('312 tokens generated · 18.3 tok/s')).toBeInTheDocument();
     expect(within(activity).queryByText(/private chain of thought/)).not.toBeInTheDocument();
     expect(within(activity).getAllByText('Harness: worker')).toHaveLength(1);

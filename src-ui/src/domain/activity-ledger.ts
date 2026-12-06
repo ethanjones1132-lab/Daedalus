@@ -518,7 +518,7 @@ export function reduceActivityLedger(
   );
 }
 
-/** Serialize only the bounded visible ledger; reasoning chunks never enter it. */
+/** Serialize the bounded visible ledger, including the local model output panels. */
 export function encodeActivityEnvelope(
   state: ActivityLedgerState,
   terminalOutcome?: ActivityTerminalOutcome,

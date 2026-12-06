@@ -2567,7 +2567,9 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
           tokens,
           costUsd: Number(frame.cost_usd ?? 0),
         });
-        if (tokens > 0) dispatchActivity({
+        // Selector requests already emit a final per-request usage receipt. Their
+        // cumulative estimates belong in the live counter above the composer.
+        if (tokens > 0 && frame.source !== 'selector_runtime') dispatchActivity({
           kind: 'agent_activity',
           stage: 'Usage',
           text: `${tokens.toLocaleString()} tokens measured${Number(frame.cost_usd) > 0 ? ` · $${Number(frame.cost_usd).toFixed(4)}` : ''}`,
