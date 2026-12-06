@@ -482,6 +482,67 @@ describe("Inkling maker tool loop", () => {
     expect(JSON.stringify(attempts)).not.toContain('"summary":"Done"');
   });
 
+  test("bounds an in-flight model read by the work deadline and returns for final checks", async () => {
+    let deadlineAbortObserved = false;
+    const startedAt = Date.now();
+    const result = await runInklingMaker({
+      prompt: "Inspect the browser game",
+      backend: { base_url: "http://127.0.0.1:9/v1", model: "work-deadline-test" },
+      round: 1,
+      signal: new AbortController().signal,
+      workDeadlineAt: startedAt + 40,
+      tools: [],
+      recordEvent: () => {},
+      request: async (_url, init) => new Promise<Response>((_resolve, reject) => {
+        const requestSignal = init.signal as AbortSignal;
+        const guard = setTimeout(() => reject(new Error("work deadline did not abort the request")), 400);
+        requestSignal.addEventListener("abort", () => {
+          deadlineAbortObserved = true;
+          clearTimeout(guard);
+          reject(requestSignal.reason);
+        }, { once: true });
+      }),
+    });
+
+    expect(deadlineAbortObserved).toBe(true);
+    expect(Date.now() - startedAt).toBeLessThan(300);
+    expect(result).toMatchObject({
+      ok: true,
+      narrative: "Work time ended; the app is checking the current workspace now.",
+    });
+  });
+
+  test("rechecks an extended live work deadline before aborting an in-flight request", async () => {
+    let deadlineAbortAt: number | undefined;
+    const startedAt = Date.now();
+    let deadlineAt = startedAt + 60;
+    setTimeout(() => { deadlineAt = startedAt + 240; }, 20);
+    const result = await runInklingMaker({
+      prompt: "Inspect the browser game",
+      backend: { base_url: "http://127.0.0.1:9/v1", model: "work-deadline-extension-test" },
+      round: 1,
+      signal: new AbortController().signal,
+      workDeadlineAt: () => deadlineAt,
+      tools: [],
+      recordEvent: () => {},
+      request: async (_url, init) => new Promise<Response>((_resolve, reject) => {
+        const requestSignal = init.signal as AbortSignal;
+        const guard = setTimeout(() => reject(new Error("extended work deadline did not abort the request")), 800);
+        requestSignal.addEventListener("abort", () => {
+          deadlineAbortAt = Date.now();
+          clearTimeout(guard);
+          reject(requestSignal.reason);
+        }, { once: true });
+      }),
+    });
+
+    expect(deadlineAbortAt).toBeGreaterThanOrEqual(startedAt + 190);
+    expect(result).toMatchObject({
+      ok: true,
+      narrative: "Work time ended; the app is checking the current workspace now.",
+    });
+  });
+
   test("reports a request timeout with its own code, never an outage", async () => {
     const maker = fakeMaker([], [], (call) => (call === 0
       ? Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })
@@ -696,7 +757,7 @@ describe("Inkling maker tool loop", () => {
     let writes = 0;
     const stopped = await runInklingMaker({
       prompt: "Fix", backend: { base_url: "http://127.0.0.1:9/v1", model: "gemma-test" },
-      signal, round: 1, workDeadlineAt: 0, now: () => 1,
+      signal, round: 1, workDeadlineAt: () => writes > 0 ? 0 : 10, now: () => 1,
       tools: [{ ...tool, execute: async () => { writes += 1; return { ok: true, output: "wrote" }; } }],
       recordEvent: () => {},
       request: async () => {
@@ -709,6 +770,6 @@ describe("Inkling maker tool loop", () => {
     });
     expect(writes).toBe(1);
     expect(stopped).toMatchObject({ ok: true });
-    expect(stopped.ok && stopped.narrative).toContain("landed the pricing change");
+    expect(stopped.ok && stopped.narrative).toContain("Work time ended");
   });
 });

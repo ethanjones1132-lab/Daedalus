@@ -88,6 +88,18 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         return typeof text === "string" && text.length <= 200_000 ? [{ path: file, text }] : [];
       }) : diskBrowserFiles(input.workspace)
     : undefined;
+  let latestBrowserVerification: {
+    fingerprint: string;
+    dependencies: CheckReceipt;
+    runtime: BrowserRuntimeReceipts;
+  } | undefined;
+  const verifyBrowserAndCapture = async (request: BrowserRuntimeInput): Promise<BrowserRuntimeReceipts> => {
+    const dependencies = browserDependencyReceipt(request.files, request.fingerprint);
+    const verify = input.browserVerifier ?? runBrowserInteractionVerifier;
+    const runtime = await verify(request);
+    latestBrowserVerification = { fingerprint: request.fingerprint, dependencies, runtime };
+    return runtime;
+  };
   const reserve = input.finalizationReserveMs;
   try {
     const selected = await runSelectorLoop({
@@ -100,7 +112,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     ...(artifact ? { artifact } : {}),
     ...(contract ? { contract } : {}),
     ...(browserFiles ? { browserFiles } : {}),
-    ...(input.browserVerifier ? { browserVerifier: input.browserVerifier } : {}),
+    ...(browserFiles ? { browserVerifier: verifyBrowserAndCapture } : {}),
     provenBasenames: () => [...proven],
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
@@ -177,8 +189,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               const dependencies = browserDependencyReceipt(currentFiles, fingerprint);
               await recordCheck("Browser interaction · running after " + entryPath + " settled in an isolated local Chromium session.");
               await recordCheck(`Browser dependencies · ${dependencies.outcome} · ${dependencies.evidenceRef}`);
-              const verify = input.browserVerifier ?? runBrowserInteractionVerifier;
-              const runtime = await verify({ files: currentFiles, fingerprint, signal: input.signal, budgetMs });
+              const runtime = await verifyBrowserAndCapture({ files: currentFiles, fingerprint, signal: input.signal, budgetMs });
               await recordCheck(`Browser entry · ${runtime.entry.outcome} · ${runtime.entry.evidenceRef}`);
               await recordCheck(`Browser interaction · ${runtime.interaction.outcome} · ${runtime.interaction.evidenceRef}`);
               if (!browserRepairRequested && input.onBrowserRepairRequested &&
@@ -258,7 +269,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         briefValues: { task: newWorkspaceBuild && attachment === 1
           ? [brief, "This is an empty workspace. Write the usable entry point first. Put implementation and presentation into that first runnable slice; add supporting files only when the deliverable needs them.",
             contract?.requirements.some(item => item.id === "R-entry")
-              ? "The workspace is empty. First use write_file to create a compact, self-contained index.html. Get the requested core behavior running first: build a short body, the interaction code and its initialization, then close the script and document in the same call. Budget around 1,500–2,500 tokens for this first playable version. Use a small, cohesive base style. After the first live browser check, enrich the visual presentation and any remaining requested features with focused edits. Keep optional modes, audio, animation systems and decorative panels for later only if needed. Use classic local scripts or inline code for offline opening." : ""].filter(Boolean).join("\n")
+              ? "The workspace is empty. First use write_file to create a compact, self-contained index.html. Put the requested core behavior and its controls in the first playable version: build a short body, the interaction code and its initialization, then close the script and document in the same call. Budget around 1,500–2,500 tokens. Use a small, cohesive base style. After the first live browser check, compare the result with the original request. If every requested behavior is present and the real interaction passes, finish now with a concise report and how to play. Continue only for a specific requested behavior that is still missing or a concrete check failure; do not add optional polish. Keep optional modes, audio, animation systems and decorative panels out unless the request requires them. Use classic local scripts or inline code for offline opening." : ""].filter(Boolean).join("\n")
           : brief },
         initial: { id: harnessId },
         singleAttachment: true,
@@ -291,15 +302,31 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       text = text.replace("Checks: none ran.", "No command checks ran.");
       text += "\n\n" + [...browserChecks.values()].map(line => "- " + line).join("\n");
     }
-    if (selected.subtype === "success" && contract?.requirements.some(item => item.verifierIds.includes("browser_interaction"))) {
-      const entries = (input.files?.files() ?? walk(input.workspace, input.workspace, [])).filter(file => /(?:^|\/)index\.html$/i.test(file));
-      if (entries.length === 1) {
-        const entry = entries[0]!;
-        await input.onArtifact?.(entry);
-        text += "\nOpen in browser: " + entry;
-      }
+    const currentBrowserFiles = browserFiles?.();
+    const currentBrowserFingerprint = currentBrowserFiles ? fingerprintTextFiles(currentBrowserFiles) : undefined;
+    const browserProof = latestBrowserVerification;
+    const browserProofCurrent = browserProof !== undefined && browserProof.fingerprint === currentBrowserFingerprint &&
+      browserProof.dependencies.verifierId === "browser_dependencies" &&
+      browserProof.dependencies.requirementIds.includes("R-deps") &&
+      browserProof.dependencies.inputFingerprint === browserProof.fingerprint &&
+      browserProof.dependencies.outcome === "pass" && browserProof.dependencies.fresh &&
+      browserProof.runtime.entry.verifierId === "browser_entry" &&
+      browserProof.runtime.entry.requirementIds.includes("R-entry") &&
+      browserProof.runtime.entry.inputFingerprint === browserProof.fingerprint &&
+      browserProof.runtime.entry.outcome === "pass" && browserProof.runtime.entry.fresh &&
+      browserProof.runtime.interaction.verifierId === "browser_interaction" &&
+      browserProof.runtime.interaction.requirementIds.includes("R-interaction") &&
+      browserProof.runtime.interaction.inputFingerprint === browserProof.fingerprint &&
+      browserProof.runtime.interaction.outcome === "pass" && browserProof.runtime.interaction.fresh;
+    const entries = (currentBrowserFiles ?? []).filter(file => /(?:^|\/)index\.html$/i.test(file.path));
+    const verifiedEntry = browserProofCurrent && entries.length === 1 ? entries[0]!.path : undefined;
+    if (verifiedEntry) {
+      await input.onArtifact?.(verifiedEntry);
+      text += "\nOpen in browser: " + verifiedEntry;
     }
-    const persisted = input.handoff ? persistSelectorHandoff(input, journal, selected, text) : text;
+    const persisted = input.handoff
+      ? persistSelectorHandoff(input, journal, selected, text, verifiedEntry)
+      : text;
     return { ...selected, text: persisted };
   } finally {
     journal?.close();
@@ -454,7 +481,7 @@ function renderBrowserWriteFeedback(
   const summary = checks.map(([label, receipt]) => `${label}: ${receipt.outcome} (${receipt.evidenceRef || "no evidence"})`).join("; ");
   const passed = checks.every(([, receipt]) => receipt.outcome === "pass" && receipt.fresh);
   const guidance = passed
-    ? "If every requested behavior is already present, finish with a concise report; otherwise continue only with remaining brief items. Final browser verification still runs before completion."
+    ? "Compare the current app with the original request. If each requested behavior is present, finish now with a concise report and how to play; do not read or polish further. Continue only to implement a specific named requested behavior that is missing. A final browser check on the current files still gates completion."
     : "Repair the concrete issue in this evidence with a focused edit. Read only a relevant range if needed; do not reread the full HTML by default. Final browser verification still decides completion.";
   return Array.from(`Browser check after ${entryPath}: ${summary}. ${guidance}`).slice(0, 1_400).join("");
 }
