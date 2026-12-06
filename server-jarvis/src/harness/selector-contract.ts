@@ -214,11 +214,12 @@ function stateFor(
 }
 
 const BROWSER_ARTIFACT = /\b(?:build|remake|make|create)\b[\s\S]{0,160}\b(?:game|browser)\b/i;
+const BROWSER_REPAIR = /\b(?:repair|fix|update|polish|improve)\b[\s\S]{0,160}\b(?:browser[- ](?:game|app(?:lication)?|puzzle)|web[- ]game|index\.html)\b/i;
 const HTML_ENTRY = /(?:^|\/)index\.html$/i;
 
 /** A browser deliverable has an entry, local dependencies, and an interaction that files alone cannot close. */
 export function deriveBrowserContract(request: string): TaskContract | undefined {
-  if (!BROWSER_ARTIFACT.test(request)) return undefined;
+  if (!BROWSER_ARTIFACT.test(request) && !BROWSER_REPAIR.test(request)) return undefined;
   return {
     revision: 1,
     request,
