@@ -1178,15 +1178,13 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     messagesEndRef.current?.scrollIntoView?.({ behavior });
   }, []);
 
-  // Throttled scroll during streaming: tokens arrive at 20-50 Hz, but
-  // smooth-scrolling on every character feels laggy and costs layout work.
-  // 100ms ≈ 10 fps — smooth enough to follow the cursor, cheap enough to not
-  // thrash the main thread.
+  // The worker transcript can grow for an entire turn before an assistant
+  // message changes. Follow both streams while the reader is at the bottom.
   useEffect(() => {
     if (!isStreaming || !userPinnedToBottom) return;
-    const t = setTimeout(() => scrollToBottom('smooth'), 100);
-    return () => clearTimeout(t);
-  }, [messages, isStreaming, userPinnedToBottom, scrollToBottom]);
+    const frame = requestAnimationFrame(() => scrollToBottom('auto'));
+    return () => cancelAnimationFrame(frame);
+  }, [activityLedger, messages, isStreaming, userPinnedToBottom, scrollToBottom]);
 
   // Non-streaming reflow: snap immediately when messages change (history load).
   useEffect(() => {

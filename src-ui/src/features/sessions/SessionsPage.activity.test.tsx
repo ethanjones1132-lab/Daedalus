@@ -181,6 +181,15 @@ describe('Session activity ledger', () => {
       type: 'agent_activity', stage: 'role', text: 'Harness: worker', source: 'selector_runtime',
       event_id: 'role-1', occurred_at: '2026-12-06T14:30:00.000Z',
     };
+    const snapshot = { type: 'selector_model_output', source: 'selector_runtime', model: 'Qwen4-local',
+      request_id: 'first-action', channel: 'reasoning' };
+    await emit({ ...snapshot, text: 'Checking the board', event_id: 'model-1' });
+    const thinking = await screen.findByRole('region', { name: 'Qwen · thinking' });
+    expect(thinking).toHaveTextContent('Checking the board');
+    await emit({ ...snapshot, text: 'Checking the board and controls.', event_id: 'model-2' });
+    expect(thinking).toHaveTextContent('Checking the board and controls.');
+    await emit({ ...snapshot, channel: 'response', text: '{"action":"tool_call"}', event_id: 'model-3' });
+    expect(screen.getByRole('region', { name: 'Qwen · response' })).toHaveTextContent('{"action":"tool_call"}');
     await emit(role);
     await emit(role);
     await emit({

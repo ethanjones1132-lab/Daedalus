@@ -157,7 +157,7 @@ export function Transcript({ turn, config }: { turn: SessionTurn; config: Jarvis
         aria-live="polite"
         aria-relevant="additions"
         aria-label="Jarvis chat transcript"
-        className="flex-1 min-h-0 overflow-y-auto scroll-smooth"
+        className="flex-1 min-h-0 overflow-y-auto"
       >
         <div className="mx-auto flex min-h-full w-full max-w-[760px] flex-col px-8 pb-10 pt-8">
           {loadingHistory && <HistorySkeleton />}
