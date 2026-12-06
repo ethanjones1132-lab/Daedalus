@@ -223,7 +223,7 @@ export function deriveBrowserContract(request: string): TaskContract | undefined
     revision: 1,
     request,
     requirements: [
-      { id: "R-entry", source: "request", mode: "artifact", verifierIds: ["browser_entry"], artifactToken: "index.html" },
+      { id: "R-entry", source: "request", mode: "artifact", verifierIds: ["browser_entry"] },
       { id: "R-deps", source: "request", mode: "artifact", verifierIds: ["browser_dependencies"] },
       { id: "R-interaction", source: "request", mode: "artifact", verifierIds: ["browser_interaction"] },
     ],

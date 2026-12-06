@@ -57,7 +57,6 @@ test("a fully verified browser contract can close without command sensors", () =
   });
   const complete = evaluateContract(contract, {
     writes: ["index.html", "game.js"], reads: [], findings: "Done D1: created the playable game.",
-    provenBasenames: ["index.html"],
   }, [
     pass("browser_entry", ["R-entry"]),
     pass("browser_dependencies", ["R-deps"]),
@@ -68,6 +67,21 @@ test("a fully verified browser contract can close without command sensors", () =
     readOnly: false, planning: false, wrote: true, gaps: ["this workspace has no supported check"],
     fullPass: false, requiredChecks: false, contract: complete,
   })).toEqual({ ok: true });
+});
+
+test("reading the HTML cannot substitute for the browser loading the entry", () => {
+  const contract = deriveContract({
+    request: "Create a browser game.", audit: false, readOnly: false, requiredVerifierIds: [],
+  });
+  const decision = evaluateContract(contract, {
+    writes: ["index.html"], reads: ["index.html"], provenBasenames: ["index.html"], findings: "",
+  }, [
+    { ...pass("browser_entry", ["R-entry"]), outcome: "fail" },
+    pass("browser_dependencies", ["R-deps"]),
+    pass("browser_interaction", ["R-interaction"]),
+  ]);
+  expect(decision.states["R-entry"]).not.toBe("verified");
+  expect(decision.terminal).toBe("partial");
 });
 
 test("a browser contract without an interaction receipt stays incomplete", () => {
