@@ -64,6 +64,14 @@ describe("isolated browser runtime verifier", () => {
     expect(broken.interaction.evidenceRef).toContain("No visible page state changed");
   }, 30_000);
 
+  test.skipIf(!hasInstalledBrowser())("an HTML entry truncated inside its script reports a repairable location", async () => {
+    const files = [{ path: "index.html", text: "<button>Play</button>\n<script>function start() {}" }];
+    const result = await runBrowserInteractionVerifier({ files, fingerprint: fingerprintTextFiles(files), budgetMs: 12_000 });
+    expect(result.entry.outcome).toBe("pass");
+    expect(result.interaction.outcome).toBe("fail");
+    expect(result.interaction.evidenceRef).toContain("unclosed <script> at line 2");
+  }, 20_000);
+
   test.skipIf(!hasInstalledBrowser())("page exceptions are captured in the runtime receipt", async () => {
     const files = [{ path: "index.html", text: errorPage }];
     const receipts = await runBrowserInteractionVerifier({

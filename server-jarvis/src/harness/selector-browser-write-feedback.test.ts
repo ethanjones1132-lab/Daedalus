@@ -39,7 +39,7 @@ test("a browser write gets immediate interaction feedback, but only the final re
       maker.onFileEvidence?.("read", proof);
       expect(maker.browserWriteFeedback).toBeDefined();
       const receipt = await maker.browserWriteFeedback!("index.html", 11_250);
-      feedback.push(receipt ?? "");
+      feedback.push(receipt?.text ?? "");
       return { narrative: "Done D1: added the complete browser interaction.", written_paths: ["index.html"] };
     },
     sensors: async () => ({ counter_vector: {}, sensors: [] }),

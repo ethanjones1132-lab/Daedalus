@@ -620,6 +620,19 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
       "browser_interaction", "R-interaction", input.fingerprint, "missing", "Browser entry did not load; interaction was not verified.",
     ) };
 
+    // Browsers can load an HTML page without executing an unterminated script
+    // and emit no exception. Report the source boundary to the repair worker.
+    const html = snapshot.files.get(snapshot.entry)!.text;
+    let openScripts = 0;
+    await new HTMLRewriter().on("script", { element(element) {
+      openScripts++;
+      element.onEndTag(() => { openScripts--; });
+    } }).transform(new Response(html)).text();
+    if (openScripts > 0) return { entry: entryReceipt, interaction: receipt(
+      "browser_interaction", "R-interaction", input.fingerprint, "fail",
+      `${snapshot.entry} ends inside an unclosed <script> at line ${html.split("\n").length}. Complete the missing code and initialization at the end of the file and close the script.`,
+    ) };
+
     const idleA = await readPageState(cdp);
     await delay(Math.min(180, Math.max(0, deadline - Date.now())));
     const idleB = await readPageState(cdp);

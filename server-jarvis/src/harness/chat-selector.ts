@@ -141,6 +141,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       const remaining = Math.max(1, deadlineAt - (input.now ?? Date.now)());
       const attachment = ++attachmentCount;
       const recordCheck = async (summary: string): Promise<void> => {
+        const browserCheck = summary.match(/^(Browser (?:entry|dependencies|interaction)) · (?:pass|fail|missing|stale) · /);
+        if (browserCheck) browserChecks.set(browserCheck[1]!, summary);
         journal?.record({ kind: "check", eventKey: `check:${attachment}:${summary}`, payload: { summary } });
         await input.onCheck?.(summary);
       };
@@ -174,7 +176,19 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               const runtime = await verify({ files: currentFiles, fingerprint, signal: input.signal, budgetMs });
               await recordCheck(`Browser entry · ${runtime.entry.outcome} · ${runtime.entry.evidenceRef}`);
               await recordCheck(`Browser interaction · ${runtime.interaction.outcome} · ${runtime.interaction.evidenceRef}`);
-              return renderBrowserWriteFeedback(entryPath, dependencies, runtime);
+              const feedback = renderBrowserWriteFeedback(entryPath, dependencies, runtime);
+              if (runtime.interaction.outcome === "fail") {
+                const entry = currentFiles.find(file => file.path === entryPath);
+                if (entry) {
+                  const names = [...entry.text.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)].map(match => match[1]);
+                  const ids = [...entry.text.matchAll(/\bid\s*=\s*["']([^"']+)["']/gi)].map(match => match[1]);
+                  return { repairNeeded: true, text: [feedback, "Saved file ends with " + JSON.stringify(entry.text.trimEnd().slice(-220)),
+                    "Existing function names: " + [...new Set(names)].join(", ").slice(0, 650),
+                    "Existing element IDs: " + [...new Set(ids)].join(", ").slice(0, 350),
+                  ].join("\n") };
+                }
+              }
+              return { text: feedback, repairNeeded: runtime.interaction.outcome === "fail" };
             },
           } : {}),
           onActivity: async (event) => {
@@ -218,7 +232,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         briefValues: { task: newWorkspaceBuild && attachment === 1
           ? [brief, "This is an empty workspace. Write the usable entry point first. Put implementation and presentation into that first runnable slice; add supporting files only when the deliverable needs them.",
             contract?.requirements.some(item => item.id === "R-entry")
-              ? "The harness has already checked that this workspace is empty. Start with write_file for index.html containing a complete usable interaction and its styling. Use local classic scripts or inline the behavior and styling so opening the file works offline. Aim for roughly 3,000 to 5,000 output tokens in this first action. Implement the requested behavior and controls end to end, with a coherent visual design. Every function and event handler in the file must be real code. End the complete HTML document in this action. Save optional effects and features for a later edit after the main interaction works. A package manifest, development server, and build step are unnecessary unless the user requested them." : ""].filter(Boolean).join("\n")
+              ? "The workspace is empty. First use write_file to create a compact, self-contained index.html. Get the requested core behavior running first: build a short body, the interaction code and its initialization, then close the script and document in the same call. Budget around 1,500–2,500 tokens for this first playable version. Use a small, cohesive base style. After the first live browser check, enrich the visual presentation and any remaining requested features with focused edits. Keep optional modes, audio, animation systems and decorative panels for later only if needed. Use classic local scripts or inline code for offline opening." : ""].filter(Boolean).join("\n")
           : brief },
         initial: { id: harnessId },
         singleAttachment: true,

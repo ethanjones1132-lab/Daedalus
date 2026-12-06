@@ -151,7 +151,7 @@ describe("Inkling maker tool loop", () => {
       signal: new AbortController().signal, round: 1, now: () => 0, workDeadlineAt: 12_000,
       browserWriteFeedback: async (path, budgetMs) => {
         feedbackCall = { path, budgetMs };
-        return "Browser check after index.html: Interaction: fail (No visible page state changed after real input). Repair with a focused edit.";
+        return { text: "Browser check after index.html: Interaction: fail (No visible page state changed after real input). Repair with a focused edit.", repairNeeded: true };
       },
       tools: [{
         definition: {
@@ -161,16 +161,28 @@ describe("Inkling maker tool loop", () => {
           }, required: ["path", "content"] },
         },
         execute: async () => ({ ok: true, changed: true, path: "index.html", output: "Wrote 1 line to index.html" }),
+      }, {
+        definition: { name: "read_file", description: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+        execute: async () => ({ ok: true, output: "source", changed: false }),
       }],
       recordEvent: () => {},
       request: async (_url, init) => {
         requests.push(JSON.parse(String(init.body)));
-        const reply = requests.length === 1 ? write : finish;
+        const replies = [write,
+          { action: "tool_call", tool: "read_file", arguments: { path: "index.html" } },
+          { action: "tool_call", tool: "read_file", arguments: { path: "ui.js" } }, finish];
+        const reply = replies[requests.length - 1];
         return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
       },
     });
 
     expect(maker.ok).toBe(true);
+    const choices = (index: number) => requests[index]!.response_format.json_schema.schema.anyOf.map(
+      (option: { properties: { tool?: { const: string } } }) => option.properties.tool?.const,
+    );
+    expect(choices(2)).toContain("read_file");
+    expect(choices(3)).not.toContain("read_file");
+    expect(choices(3)).toContain("write_file");
     expect(feedbackCall).toEqual({ path: "index.html", budgetMs: 11_250 });
     const history = requests[1]!.messages as Array<{ role: string; content: string }>;
     const assistant = history.find((message) => message.role === "assistant")!;

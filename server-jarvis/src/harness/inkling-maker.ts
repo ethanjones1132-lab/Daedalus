@@ -118,6 +118,8 @@ export function recordHarnessMakerEvent(event: HarnessMakerEvent): void {
 
 export type HarnessMakerRequest = (url: URL, init: RequestInit) => Promise<Response>;
 
+export type BrowserWriteFeedback = (path: string, budgetMs: number) => Promise<{ text: string; repairNeeded: boolean } | undefined>;
+
 interface InklingMakerInput {
   prompt: string;
   backend: Pick<LlamaCppConfig, "base_url" | "model">;
@@ -129,7 +131,7 @@ interface InklingMakerInput {
   onActivity?: HarnessMakerActivityCallback;
   onModelOutput?: (snapshot: LocalModelOutput) => Promise<void> | void;
   /** Browser-build feedback for a changed index.html, before the maker's next request. */
-  browserWriteFeedback?: (path: string, budgetMs: number) => Promise<string | undefined>;
+  browserWriteFeedback?: BrowserWriteFeedback;
   request?: HarnessMakerRequest;
   appRunsChecks?: boolean;
   audit?: boolean;
@@ -566,7 +568,8 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
 
   try {
     const endpoint = modelEndpoint(backend.base_url);
-    const format = responseFormat(tools, input.audit);
+    const normalFormat = responseFormat(tools, input.audit);
+    let inspectionsAfterBrowserFailure: number | undefined;
     const messages: Message[] = [
       { role: "system", content: [
         input.appRunsChecks ? LOCAL_HARNESS_PREFIX : "",
@@ -608,6 +611,14 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             : 'This is your last reply. Return {"action":"finish","summary":"what changed and what the sensors showed"}. Do not call a tool.',
         });
       }
+      // A diagnosed broken entry has concrete browser evidence and a file
+      // inventory. Allow two targeted inspections, then use the next request
+      // for a repair or an honest finish before the local budget expires.
+      const repairDue = inspectionsAfterBrowserFailure !== undefined && inspectionsAfterBrowserFailure >= 2;
+      const format = repairDue
+        ? responseFormat(tools.filter(tool => MUTATING_TOOLS.has(tool.definition.name)), input.audit)
+        : normalFormat;
+      if (repairDue) messages.push({ role: "user", content: "Act on the browser failure using the evidence already collected. Make a focused repair now, or finish with the exact blocker." });
       const compactFirstAction = input.appRunsChecks === true && round === 1 && step === 0;
       const phase = retryFirstAction ? PHASES.planning : round === 1 && step === 0
         ? input.appRunsChecks ? PHASES.selectorPlanning : PHASES.planning
@@ -819,8 +830,12 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           else if (MUTATING_TOOLS.has(name)) wroteThisRound = true;
         }
       }
+      if (inspectionsAfterBrowserFailure !== undefined) {
+        if (MUTATING_TOOLS.has(name)) inspectionsAfterBrowserFailure = undefined;
+        else inspectionsAfterBrowserFailure++;
+      }
       const resultTarget = safeActivityTarget(result.path) ?? requestedTarget;
-      if (name === "write_file" && result.ok && result.changed === true &&
+      if (MUTATING_TOOLS.has(name) && result.ok && result.changed === true &&
         resultTarget && /(?:^|\/)index\.html$/i.test(resultTarget) && input.browserWriteFeedback) {
         const clock = input.now ?? Date.now;
         const workDeadline = typeof input.workDeadlineAt === "function" ? input.workDeadlineAt() : input.workDeadlineAt;
@@ -829,7 +844,10 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         if (budgetMs >= 10_000) {
           try {
             const feedback = await input.browserWriteFeedback(resultTarget, budgetMs);
-            if (feedback?.trim()) result.output += "\n\n" + boundedActivityText(feedback, 1_500);
+            if (feedback?.text.trim()) {
+              result.output += "\n\n" + boundedActivityText(feedback.text, 2_700);
+              if (feedback.repairNeeded) inspectionsAfterBrowserFailure = 0;
+            }
           } catch {
             result.output += "\n\nBrowser feedback could not be completed. Continue from available evidence; final browser verification is still required.";
           }
