@@ -148,7 +148,10 @@ export type InferenceAttemptOutcome =
   | "visible_progress_timeout"
   | "degenerate_stream"
   | "empty_completion"
-  | "http_error";
+  | "http_error"
+  | "network_error"
+  | "request_timeout"
+  | "cancelled";
 
 export interface InferenceAttemptRecord {
   ts: number;
@@ -177,6 +180,41 @@ export function recordInference(rec: InferenceRecord): void {
 export function recordInferenceAttempt(rec: InferenceAttemptRecord): void {
   attemptRing[attemptRingHead % RING_SIZE] = rec;
   attemptRingHead += 1;
+}
+
+/** Start one request observation. The returned finisher is idempotent, so a
+ * response path that is handled by both a retry branch and an outer catch can
+ * never count the same HTTP request twice. The record contains attribution and
+ * timing only; prompts, completions, and tool output are never accepted here.
+ */
+export function startInferenceAttempt(input: {
+  session_id?: string;
+  run_id?: string;
+  stage: string;
+  provider: Backend;
+  model: string;
+  fallback_attempt?: number;
+}, now: () => number = Date.now): (outcome: InferenceAttemptOutcome, firstTokenMs?: number) => boolean {
+  const startedAt = now();
+  let recorded = false;
+  return (outcome, firstTokenMs) => {
+    if (recorded) return false;
+    recorded = true;
+    const completedAt = now();
+    recordInferenceAttempt({
+      ...(input.session_id ? { session_id: input.session_id } : {}),
+      ...(input.run_id ? { run_id: input.run_id } : {}),
+      ts: completedAt,
+      stage: input.stage,
+      provider: input.provider,
+      model: input.model,
+      outcome,
+      latency_ms: Math.max(0, completedAt - startedAt),
+      ...(firstTokenMs !== undefined ? { first_token_ms: firstTokenMs } : {}),
+      fallback_attempt: input.fallback_attempt ?? 0,
+    });
+    return true;
+  };
 }
 
 /** Ordered oldest→newest snapshot of up to RING_SIZE recent records. */

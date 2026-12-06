@@ -105,6 +105,7 @@ function inferenceLabel(view: ReturnType<typeof deriveSystemTelemetryView>): str
     return 'INF UNAVAILABLE';
   }
   if (!view.inference.hasAttempts) return `INF EMPTY${suffix}`;
+  if (!view.inference.hasLegacyWindow) return `INF ${view.inference.recentAttemptCount} CALLS${suffix}`;
   if (view.inference.errorRate !== null) return `ERR ${Math.round(view.inference.errorRate * 100)}%${suffix}`;
   return `INF OK${suffix}`;
 }
@@ -406,8 +407,10 @@ export default function SystemStatusBar() {
   const inferenceTone: Tone =
     inferenceStatus === 'unavailable' || inferenceStale
       ? 'warn'
-      : view.inference.errorRate !== null && view.inference.errorRate > 0.1
+      : view.inference.hasLegacyWindow && view.inference.errorRate !== null && view.inference.errorRate > 0.1
         ? 'error'
+        : !view.inference.hasLegacyWindow && view.inference.recentAttemptCount > 0
+          ? 'info'
         : 'ok';
   const hit = view.inference.conductorHitRate;
   const retry = (reader: () => void) => () => {
@@ -437,7 +440,11 @@ export default function SystemStatusBar() {
       <Chip name={view.health.memoryReading?.basis ?? undefined} tone={percentTone(view.health.memoryPercent)} label={percentLabel('MEM', view.health.memoryPercent, healthStale)} />
       <Chip tone={percentTone(view.health.diskPercent)} label={percentLabel('DSK', view.health.diskPercent, healthStale)} />
       <Chip
-        name={inferenceWaiting ? 'Inference telemetry is waiting for the Bun server to start.' : undefined}
+        name={inferenceWaiting
+          ? 'Inference telemetry is waiting for the Bun server to start.'
+          : !view.inference.hasLegacyWindow && view.inference.recentAttemptCount > 0
+            ? `${view.inference.recentAttemptCount} recent inference attempts are recorded.`
+            : undefined}
         tone={inferenceWaiting ? 'info' : inferenceTone}
         label={inferenceWaiting ? 'INF WAITING' : inferenceLabel(view)}
       />

@@ -108,6 +108,29 @@ describe('SystemStatusBar telemetry observation state', () => {
     expect(screen.getByText('INF …')).toBeInTheDocument();
   });
 
+  it('shows recent direct selector and worker calls without changing bridge or proxy health', async () => {
+    await mount();
+    await settleHealth(0, baseHealth);
+    // This is the deployed /health/inference shape: the legacy backend window
+    // can be empty while the per-request attempt ring contains local calls.
+    await settleInference(0, {
+      window_size: 0,
+      backends: [],
+      generated_at: 1000,
+      recent_attempts: [
+        { ts: 900, stage: 'selector', provider: 'llama_cpp', model: 'qwen-local', outcome: 'success', latency_ms: 400, fallback_attempt: 0 },
+        { ts: 950, stage: 'worker', provider: 'llama_cpp', model: 'qwen-local', outcome: 'success', latency_ms: 500, fallback_attempt: 0 },
+      ],
+      conductor_cache: null,
+    });
+
+    expect(screen.getByText('INF 2 CALLS')).toBeInTheDocument();
+    expect(screen.getByLabelText('2 recent inference attempts are recorded.')).toBeInTheDocument();
+    expect(screen.getByText('BRG UP')).toBeInTheDocument();
+    expect(screen.getByText('PRX UP · NR')).toBeInTheDocument();
+    expect(screen.queryByText(/ERR/)).not.toBeInTheDocument();
+  });
+
   it('recovers an initial native health failure without exposing detail or false service state', async () => {
     await mount();
     await failHealth(0);

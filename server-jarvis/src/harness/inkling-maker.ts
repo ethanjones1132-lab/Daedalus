@@ -10,6 +10,7 @@ import type { WriteBlock } from "./controller";
 import type { HarnessStore } from "./store";
 import { LOCAL_HARNESS_PREFIX } from "./selector-model";
 import type { MakerInferenceProfile } from "./maker-profile";
+import { startInferenceAttempt } from "../inference-metrics";
 
 export const INKLING_MAKER_ID = "maker";
 export const MAKER_TOOL_OUTPUT_MAX_CHARS = 6_000;
@@ -568,6 +569,26 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
 
   try {
     const endpoint = modelEndpoint(backend.base_url);
+    const sendModelRequest = async (init: RequestInit, fallbackAttempt = 0) => {
+      const finishAttempt = startInferenceAttempt({
+        stage: "worker",
+        provider: "llama_cpp",
+        model: backend.model,
+        fallback_attempt: fallbackAttempt,
+      });
+      try {
+        const response = await request(endpoint, init);
+        if (!response.ok) finishAttempt("http_error");
+        return { response, finishAttempt };
+      } catch (error) {
+        finishAttempt(signal.aborted
+          ? "cancelled"
+          : requestTimedOut(error)
+            ? "request_timeout"
+            : "network_error");
+        throw error;
+      }
+    };
     const normalFormat = responseFormat(tools, input.audit);
     let inspectionsAfterBrowserFailure: number | undefined;
     const messages: Message[] = [
@@ -639,8 +660,10 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       evidence.requests++;
       let activityRequest = await startActivityRequest(evidence.requests);
       let response: Response | undefined;
+      let finishAttempt: ReturnType<typeof startInferenceAttempt> | undefined;
+      let fallbackAttempt = 0;
       try {
-        response = await request(endpoint, {
+        const tracked = await sendModelRequest({
           method: "POST", headers: { "Content-Type": "application/json" }, signal, redirect: "error",
           body: JSON.stringify({
             model: backend.model, messages, response_format: format, stream: true, stream_options: { include_usage: true }, timings_per_token: true, cache_prompt: true,
@@ -649,6 +672,8 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             temperature: 1, top_p: 1, top_k: 0, min_p: 0,
           }),
         });
+        response = tracked.response;
+        finishAttempt = tracked.finishAttempt;
       } catch (error) {
         signal.throwIfAborted();
         // An unreachable backend is an outage on every round and step. Gating
@@ -683,8 +708,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           };
         }
         evidence.requests++;
+        fallbackAttempt++;
         activityRequest = await startActivityRequest(evidence.requests);
-        response = await request(endpoint, {
+        const tracked = await sendModelRequest({
           method: "POST", headers: { "Content-Type": "application/json" }, signal, redirect: "error",
           body: JSON.stringify({
             model: backend.model, messages, response_format: format, stream: true, stream_options: { include_usage: true }, timings_per_token: true, cache_prompt: true,
@@ -692,7 +718,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             chat_template_kwargs: { reasoning_effort: "high" },
             temperature: 1, top_p: 1, top_k: 0, min_p: 0,
           }),
-        });
+        }, fallbackAttempt);
+        response = tracked.response;
+        finishAttempt = tracked.finishAttempt;
       }
       if (response.status === 500 && input.profile && !profileRetried && evidence.tool_calls === 0) {
         const errText = await response.text().catch(() => "");
@@ -701,9 +729,10 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           evidence.profile_transition = `${input.profile.id}->legacy`;
           const legacyEffort = phase.effort === "medium" ? makerPlanningEffort(backend.model) : phase.effort;
           evidence.requests++;
+          fallbackAttempt++;
           evidence.effort = legacyEffort;
           activityRequest = await startActivityRequest(evidence.requests);
-          response = await request(endpoint, {
+          const tracked = await sendModelRequest({
             method: "POST", headers: { "Content-Type": "application/json" }, signal, redirect: "error",
             body: JSON.stringify({
               model: backend.model, messages, response_format: format, stream: true, stream_options: { include_usage: true }, timings_per_token: true, cache_prompt: true,
@@ -711,7 +740,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
               chat_template_kwargs: { reasoning_effort: legacyEffort },
               temperature: 1, top_p: 1, top_k: 0, min_p: 0,
             }),
-          });
+          }, fallbackAttempt);
+          response = tracked.response;
+          finishAttempt = tracked.finishAttempt;
         } else {
           evidence.outcome = "error";
           return { ok: false, errorCode: "http_500", failureDetail: "llama.cpp returned HTTP 500" };
@@ -728,7 +759,26 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         };
       }
 
-      const completion = await readCompletion(response, signal, activityRequest.onDelta).finally(activityRequest.flush);
+      let completion: Awaited<ReturnType<typeof readCompletion>>;
+      try {
+        completion = await readCompletion(response, signal, activityRequest.onDelta);
+      } catch (error) {
+        finishAttempt?.(signal.aborted
+          ? "cancelled"
+          : requestTimedOut(error)
+            ? "request_timeout"
+            : "degenerate_stream");
+        throw error;
+      } finally {
+        await activityRequest.flush();
+      }
+      const completedChoice = completion.choices?.[0];
+      const completedContent = completedChoice?.message?.content;
+      finishAttempt?.(completedChoice?.finish_reason === "length"
+        ? "truncated"
+        : typeof completedContent === "string" && completedContent.length > 0
+          ? "success"
+          : "empty_completion");
       signal.throwIfAborted();
       const cached = completion.timings?.cache_n ?? completion.usage?.prompt_tokens_details?.cached_tokens;
       const promptTokens = completion.usage?.prompt_tokens;

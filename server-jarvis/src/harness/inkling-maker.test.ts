@@ -6,6 +6,7 @@ import { defaultConfig } from "../config";
 import { runInklingMaker, type HarnessMakerActivityEvent, type HarnessMakerEvent, type HarnessMakerTool } from "./inkling-maker";
 import { stableMakerProfile } from "./maker-profile";
 import { createHarnessMakerTools, isScratchProbePath } from "./maker-tools";
+import { inferenceMetricsSnapshot } from "../inference-metrics";
 
 const read = (path: unknown) => ({ action: "tool_call", tool: "read_file", arguments: { path } });
 const finish = { action: "finish", summary: "Done" };
@@ -427,6 +428,57 @@ describe("Inkling maker tool loop", () => {
         event_type: "maker_round", payload: expect.objectContaining({ round, outcome: "error" }),
       }));
     }
+  });
+
+  test("records actual worker requests once without storing model text", async () => {
+    const model = "worker-metrics-success";
+    const maker = fakeMaker([{ action: "finish", summary: "private model response" }], [], undefined, model);
+    expect(await maker.run()).toMatchObject({ ok: true, narrative: "private model response" });
+
+    const attempts = inferenceMetricsSnapshot().recent_attempts.filter((entry) => {
+      const attempt = entry as Record<string, unknown>;
+      return attempt.stage === "worker" && attempt.model === model;
+    });
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ provider: "llama_cpp", outcome: "success", fallback_attempt: 0 });
+    expect(JSON.stringify(attempts[0])).not.toContain("private model response");
+  });
+
+  test("counts each profile retry as a separate worker request", async () => {
+    const model = "worker-metrics-profile-retry";
+    let calls = 0;
+    const maker = await runInklingMaker({
+      prompt: "Fix", backend: { base_url: "http://127.0.0.1:9/v1", model },
+      signal: new AbortController().signal,
+      round: 1,
+      profile: {
+        id: "qwen4-high-stable",
+        effort: "high",
+        output: 1024,
+        reasoning: 768,
+        fallbackOutput: 3072,
+        fallbackReasoning: 2560,
+      },
+      tools: [],
+      recordEvent: () => {},
+      request: async () => {
+        calls++;
+        if (calls === 1) return new Response("template reasoning conflict", { status: 500 });
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ action: "finish", summary: "Done" }) } }] });
+      },
+    });
+
+    expect(maker).toMatchObject({ ok: true, narrative: "Done" });
+    const attempts = inferenceMetricsSnapshot().recent_attempts.filter((entry) => {
+      const attempt = entry as Record<string, unknown>;
+      return attempt.stage === "worker" && attempt.model === model;
+    }) as Array<Record<string, unknown>>;
+    expect(calls).toBe(2);
+    expect(attempts).toHaveLength(2);
+    expect(attempts.map((attempt) => attempt.outcome)).toEqual(["http_error", "success"]);
+    expect(attempts.map((attempt) => attempt.fallback_attempt)).toEqual([0, 1]);
+    expect(JSON.stringify(attempts)).not.toContain("template reasoning conflict");
+    expect(JSON.stringify(attempts)).not.toContain('"summary":"Done"');
   });
 
   test("reports a request timeout with its own code, never an outage", async () => {

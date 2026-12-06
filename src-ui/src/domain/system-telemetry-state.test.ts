@@ -98,6 +98,53 @@ describe('system telemetry observation state', () => {
     expect(parseInferenceMetrics(inference)).toEqual(inference);
   });
 
+  it('counts direct request attempts without borrowing the legacy error rate', () => {
+    const directAttempts: InferenceMetrics = {
+      ...inference,
+      recent_attempts: [{
+        ts: 123,
+        stage: 'selector',
+        provider: 'llama_cpp',
+        model: 'qwen-local',
+        outcome: 'success',
+        latency_ms: 456,
+        fallback_attempt: 0,
+      }],
+    };
+    const directView = deriveSystemTelemetryView(
+      reduceSystemTelemetryState(loaded(health), { type: 'inference-success', requestId: 2, snapshot: directAttempts }),
+      'ollama',
+    );
+    expect(directView.inference).toMatchObject({
+      hasAttempts: true,
+      hasLegacyWindow: false,
+      recentAttemptCount: 1,
+      errorRate: null,
+    });
+
+    const legacyView = deriveSystemTelemetryView(
+      reduceSystemTelemetryState(loaded(health), {
+        type: 'inference-success',
+        requestId: 2,
+        snapshot: {
+          ...directAttempts,
+          window_size: 2,
+          backends: [{
+            backend: 'ollama', requests: 2, errors: 1, error_rate: 0.5,
+            p50_ms: 10, p95_ms: 20, total_tokens_in: 10, total_tokens_out: 10,
+          }],
+        },
+      }),
+      'ollama',
+    );
+    expect(legacyView.inference).toMatchObject({
+      hasAttempts: true,
+      hasLegacyWindow: true,
+      recentAttemptCount: 1,
+      errorRate: 0.5,
+    });
+  });
+
   it('derives healthy, degraded, stopped, and optional unavailable states from valid observations', () => {
     const healthy = reduceSystemTelemetryState(
       reduceSystemTelemetryState(initialSystemTelemetryState(), { type: 'pending', requestId: 1 }),

@@ -344,6 +344,8 @@ export interface SystemTelemetryView {
     awaiting: boolean;
     hasData: boolean;
     hasAttempts: boolean;
+    hasLegacyWindow: boolean;
+    recentAttemptCount: number;
     errorRate: number | null;
     conductorHitRate: number | null;
   };
@@ -511,7 +513,15 @@ export function deriveSystemTelemetryView(state: SystemTelemetryState, activeBac
       error: state.inference.error,
       awaiting: inferenceAwaiting,
       hasData: inferenceData !== null,
-      hasAttempts: inferenceData !== null && inferenceData.window_size > 0,
+      // The legacy backend window and the per-request attempt ring are two
+      // separate sources. Keep legacy observations visible while allowing
+      // direct selector/worker requests to make an otherwise empty window
+      // truthful without applying legacy error rates to those attempts.
+      hasAttempts: inferenceData !== null && (
+        inferenceData.window_size > 0 || inferenceData.recent_attempts.length > 0
+      ),
+      hasLegacyWindow: inferenceData !== null && inferenceData.window_size > 0,
+      recentAttemptCount: inferenceData?.recent_attempts.length ?? 0,
       errorRate,
       conductorHitRate: inferenceData?.conductor_cache?.cache_hit_rate ?? null,
     },

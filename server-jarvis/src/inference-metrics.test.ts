@@ -6,6 +6,7 @@ import {
   backendForProvider,
   observeFirstTokenProgress,
   resolveCascadeTelemetry,
+  startInferenceAttempt,
 } from "./inference-metrics";
 import {
   recordConductorCache,
@@ -193,6 +194,34 @@ describe("inferenceMetricsSnapshot", () => {
     const attempt = inferenceMetricsSnapshot().recent_attempts.at(-1);
     expect(attempt?.outcome).toBe("truncated");
     expect(attempt?.stage).toBe("synthesizer");
+  });
+
+  it("records a request once with bounded attribution and no response text", () => {
+    let now = 100;
+    const finish = startInferenceAttempt({
+      session_id: "local-selector-session",
+      run_id: "local-selector-turn",
+      stage: "selector",
+      provider: "llama_cpp",
+      model: "qwen-local-test",
+    }, () => now);
+    now = 175;
+
+    expect(finish("success", 20)).toBe(true);
+    expect(finish("http_error")).toBe(false);
+    const attempt = inferenceMetricsSnapshot().recent_attempts.find((entry) =>
+      (entry as { run_id?: string }).run_id === "local-selector-turn");
+    expect(attempt).toMatchObject({
+      session_id: "local-selector-session",
+      stage: "selector",
+      provider: "llama_cpp",
+      model: "qwen-local-test",
+      outcome: "success",
+      latency_ms: 75,
+      first_token_ms: 20,
+      fallback_attempt: 0,
+    });
+    expect(JSON.stringify(attempt)).not.toContain("private model response");
   });
 });
 
