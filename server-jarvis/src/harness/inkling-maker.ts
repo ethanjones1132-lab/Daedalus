@@ -611,8 +611,10 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const effort = useProfile
         ? input.profile!.effort
         : phase.effort === "medium" ? makerPlanningEffort(backend.model) : phase.effort;
+      // Reserve the larger ceiling on the first selector action so a complete
+      // file can land without regenerating thousands of tokens on a retry.
       const outputTokens = useProfile
-        ? (retryFirstAction ? input.profile!.fallbackOutput : input.profile!.output)
+        ? ((compactFirstAction || retryFirstAction) && !input.audit ? input.profile!.fallbackOutput : input.profile!.output)
         : phase.output;
       const reasoningTokens = useProfile
         ? (retryFirstAction ? input.profile!.fallbackReasoning : input.profile!.reasoning)
@@ -754,7 +756,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       }
       if (action?.action !== "tool_call") {
         evidence.invalid_replies++;
-        const boundedTruncationCorrection = !input.audit && step > 0 && choice?.finish_reason === "length" && !truncatedActionCorrectionUsed;
+        const boundedTruncationCorrection = !input.audit && choice?.finish_reason === "length" && !truncatedActionCorrectionUsed;
         if (boundedTruncationCorrection) truncatedActionCorrectionUsed = true;
         messages.push({ role: "user", content: input.audit && action?.action === "finish"
           ? `The findings report is incomplete. ${AUDIT_FINISH}`

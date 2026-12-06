@@ -540,7 +540,7 @@ describe("Inkling maker tool loop", () => {
     expect(requests.map((body) => body.reasoning_effort)).toEqual(["high", "high", "high"]);
     expect(requests.map((body) => body.chat_template_kwargs.reasoning_effort)).toEqual(["high", "high", "high"]);
     expect(requests.map((body) => body.reasoning_budget_tokens)).toEqual([256, 256, 256]);
-    expect(requests.map((body) => body.max_tokens)).toEqual([8192, 12288, 8192]);
+    expect(requests.map((body) => body.max_tokens)).toEqual([12288, 12288, 8192]);
     expect(events.find((event) => event.event_type === "maker_round")?.payload).toMatchObject({ profile_id: "qwen4-high-stable", effort: "high" });
   });
 

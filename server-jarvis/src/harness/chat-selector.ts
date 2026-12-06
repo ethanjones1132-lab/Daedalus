@@ -199,7 +199,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         briefValues: { task: newWorkspaceBuild && attachment === 1
           ? [brief, "This is an empty workspace. Write the usable entry point first. Put implementation and presentation into that first runnable slice; add supporting files only when the deliverable needs them.",
             contract?.requirements.some(item => item.id === "R-entry")
-              ? "The harness has already checked that this workspace is empty. Start with write_file for index.html containing a complete usable interaction and its styling. Use local classic scripts or inline the behavior and styling so opening the file works offline. A package manifest, development server, and build step are unnecessary unless the user requested them." : ""].filter(Boolean).join("\n")
+              ? "The harness has already checked that this workspace is empty. Start with write_file for index.html containing a complete usable interaction and its styling. Use local classic scripts or inline the behavior and styling so opening the file works offline. Aim for roughly 3,000 to 5,000 output tokens in this first action. Prioritize working behavior, a coherent visual design and controls. Save optional embellishments for a later edit. A package manifest, development server, and build step are unnecessary unless the user requested them." : ""].filter(Boolean).join("\n")
           : brief },
         initial: { id: harnessId },
         singleAttachment: true,
