@@ -5,8 +5,10 @@ import { ArrowDown, Bug, Code2, Lightbulb, type LucideIcon } from 'lucide-react'
 import { AlertLine, Mark } from '../../design';
 import type { JarvisConfig } from '../../domain/types';
 import { TurnMessage } from './TurnMessage';
+import { ActivityFeed, RunMetricsBar } from './ActivityFeed';
 import { MemoryCaptureReceiptNotice } from './MemoryCaptureReceiptNotice';
 import { CURATED_SUGGESTIONS, type SessionTurn } from './useSessionTurn';
+import type { ActivityItem } from '../../domain/chat-state';
 
 const EXAMPLE_PROMPTS: Array<{ prompt: string; detail: string; Icon: LucideIcon }> = [
   { prompt: 'Refactor a function', detail: 'Tighten a function without changing its behaviour.', Icon: Code2 },
@@ -120,6 +122,12 @@ export function Transcript({ turn, config }: { turn: SessionTurn; config: Jarvis
     showSkeleton,
     localModelStatus,
     streamStatusText,
+    activityFeed,
+    activityByMessage,
+    isStreaming,
+    turnElapsedMs,
+    recursionDepth,
+    runMetrics,
     lastAssistantFinished,
     error,
     scrollContainerRef,
@@ -130,6 +138,15 @@ export function Transcript({ turn, config }: { turn: SessionTurn; config: Jarvis
     onSuggestionClick,
   } = turn;
   const empty = messages.length === 0 && !loadingHistory && !historyError;
+  const latestUserIndex = messages.reduce((last, message, index) => message.role === 'user' ? index : last, -1);
+  const latestAssistantIndex = messages.reduce((last, message, index) => message.role === 'assistant' && index > latestUserIndex ? index : last, -1);
+  const followingAssistantIndex = (userIndex: number): number => {
+    for (let index = userIndex + 1; index < messages.length; index += 1) {
+      if (messages[index].role === 'user') return -1;
+      if (messages[index].role === 'assistant') return index;
+    }
+    return -1;
+  };
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -155,14 +172,50 @@ export function Transcript({ turn, config }: { turn: SessionTurn; config: Jarvis
 
           {messages.length > 0 && (
             <div className="space-y-9"><TranscriptWindowNotice window={transcriptWindow(messages.length, visible)} onExtend={extend} />
-              {windowSlice(messages, visible).map((msg, i) => (
-                <TurnMessage
-                  key={msg.id ?? i}
-                  message={msg}
-                  index={i + windowStart(messages.length, visible)}
-                  streamStatus={msg.isStreaming && !msg.content.trim() && !showSkeleton ? streamStatusText : undefined}
-                />
-              ))}
+              {windowSlice(messages, visible).map((msg, i) => {
+                const messageIndex = i + windowStart(messages.length, visible);
+                const assistantIndex = msg.role === 'user'
+                  ? followingAssistantIndex(messageIndex)
+                  : msg.role === 'assistant' ? messageIndex : -1;
+                const isLatestTurn = assistantIndex === latestAssistantIndex && assistantIndex >= 0;
+                const assistantId = assistantIndex >= 0 ? messages[assistantIndex]?.id : undefined;
+                const restoredActivity = assistantId ? activityByMessage[assistantId]?.items : undefined;
+                const turnItems = isLatestTurn && activityFeed.length > 0
+                  ? activityFeed
+                  : restoredActivity ?? (isLatestTurn ? activityFeed : []);
+                const activityItems = turnItems.filter((item) => item.kind !== 'model_output');
+                const modelOutputItems = msg.role === 'assistant'
+                  ? turnItems.filter((item): item is Extract<ActivityItem, { kind: 'model_output' }> => item.kind === 'model_output')
+                  : [];
+                const artifactEntry = [...turnItems].reverse().find((item) => item.kind === 'plan' && item.stage.toLowerCase() === 'artifact');
+                return (
+                  <div key={msg.id ?? messageIndex} className="contents">
+                    <TurnMessage
+                      message={msg}
+                      index={messageIndex}
+                      streamStatus={msg.isStreaming && !msg.content.trim() && !showSkeleton ? streamStatusText : undefined}
+                      artifactPath={messageIndex === assistantIndex && artifactEntry?.kind === 'plan' ? artifactEntry.text : undefined}
+                      sessionId={messageIndex === assistantIndex ? turn.selectedSessionId : undefined}
+                      modelOutputItems={modelOutputItems}
+                      modelOutputActive={isLatestTurn && isStreaming}
+                    />
+                    {msg.role === 'user' && assistantIndex >= 0 && (activityItems.length > 0 || (isLatestTurn && runMetrics)) && (
+                      <div className="pl-10">
+                        {activityItems.length > 0 && (
+                          <ActivityFeed
+                            label={isLatestTurn && isStreaming ? 'Live transcript activity' : `Turn ${assistantIndex + 1} activity`}
+                            items={activityItems}
+                            isStreaming={isLatestTurn && isStreaming}
+                            turnElapsedMs={isLatestTurn ? turnElapsedMs : 0}
+                            recursionDepth={isLatestTurn ? recursionDepth : null}
+                          />
+                        )}
+                        {isLatestTurn && runMetrics && <div className="mt-2"><RunMetricsBar metrics={runMetrics} /></div>}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
               {turn.memoryCaptureState &&
                 turn.memoryReceiptForSession?.turn_id === turn.memoryTurnId &&
                 turn.memoryReceiptForSession.operations.length > 0 && (

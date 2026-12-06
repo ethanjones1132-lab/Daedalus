@@ -22,6 +22,11 @@ const errorPage = `<!doctype html>
 <body><main><h1>Counter</h1><button id="start">Start</button><output id="state">Idle</output></main>
 <script>throw new Error('intentional-page-error');</script></body></html>`;
 
+const externalPage = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Offline network guard</title><script src="http://192.0.2.1/private.js"></script></head>
+<body><main><h1>Counter</h1><button id="start">Start</button><output id="state">Idle</output></main>
+<script>document.querySelector('#start').addEventListener('click', () => { document.querySelector('#state').textContent = 'Running'; });</script></body></html>`;
+
 describe("isolated browser runtime verifier", () => {
   test("a missing browser leaves both browser requirements explicitly unverified", async () => {
     const files = [{ path: "index.html", text: workingPage }];
@@ -70,6 +75,19 @@ describe("isolated browser runtime verifier", () => {
     expect(receipts.interaction.outcome).toBe("fail");
     expect(receipts.interaction.evidenceRef).toContain("Browser captured a page error");
     expect(receipts.interaction.evidenceRef).toContain("intentional-page-error");
+  }, 20_000);
+
+  test.skipIf(!hasInstalledBrowser())("external project dependencies are blocked and cannot certify interaction", async () => {
+    const files = [{ path: "index.html", text: externalPage }];
+    const receipts = await runBrowserInteractionVerifier({
+      files,
+      fingerprint: fingerprintTextFiles(files),
+      budgetMs: 12_000,
+    });
+    expect(receipts.entry.outcome).toBe("pass");
+    expect(receipts.interaction.outcome).toBe("fail");
+    expect(receipts.interaction.evidenceRef).toMatch(/Browser captured a page error|Browser blocked/);
+    expect(receipts.interaction.evidenceRef).not.toContain("192.0.2.1");
   }, 20_000);
 
   test("selector emits browser check progress and an explicit missing receipt", async () => {

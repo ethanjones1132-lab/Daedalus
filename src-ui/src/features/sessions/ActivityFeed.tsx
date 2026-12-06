@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronRight, CornerDownLeft, GitBranch, Sparkles, TriangleAlert, Wrench } from 'lucide-react';
 import { Badge, Spinner, StatusDot, cn } from '../../design';
 import {
@@ -18,6 +18,58 @@ function prettyArgs(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+function eventTime(value?: string): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+/** Verbatim text from the configured local llama.cpp model API. */
+export function ModelOutputPanel({
+  item,
+  isActive,
+}: {
+  item: Extract<ActivityItem, { kind: 'model_output' }>;
+  isActive: boolean;
+}) {
+  const [open, setOpen] = useState(true);
+  const contentRef = useRef<HTMLPreElement>(null);
+  const modelLabel = /qwen/i.test(item.model ?? '') ? 'Qwen' : item.model?.trim() || 'Local model';
+  const label = `${modelLabel} · ${item.channel === 'reasoning' ? 'thinking' : 'response'}`;
+
+  useEffect(() => {
+    if (isActive) setOpen(true);
+  }, [isActive]);
+  useLayoutEffect(() => {
+    const node = contentRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [item.text]);
+
+  return (
+    <section aria-label={label} data-model-output-panel="true" className="overflow-hidden rounded-[10px] border border-accent-line bg-surface">
+      <button
+        type="button"
+        onClick={() => setOpen((value) => isActive || !value)}
+        aria-expanded={isActive || open}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-hover"
+      >
+        <ChevronRight aria-hidden="true" className={cn('size-3.5 shrink-0 text-ink-4 transition-transform', (isActive || open) && 'rotate-90')} />
+        <span className="text-[12px] font-semibold text-ink">{label}</span>
+        {isActive && <StatusDot tone="accent" live />}
+        <span className="ml-auto font-mono text-[10px] text-ink-4 tabular">{item.text.length.toLocaleString()} chars</span>
+      </button>
+      {(isActive || open) && (
+        <pre
+          ref={contentRef}
+          data-model-output-text="true"
+          className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words border-t border-line px-3 py-2 font-mono text-[11px] leading-relaxed text-ink-2"
+        >{item.text}</pre>
+      )}
+    </section>
+  );
 }
 
 /* A node on the activity timeline: the marker sits on the rail at left. */
@@ -101,11 +153,15 @@ export function ToolCallCard({ call }: { call: ActivityToolCall }) {
   );
 }
 
-function ActivityRow({ item, isStreaming }: { item: ActivityItem; isStreaming: boolean }) {
+function ActivityRow({ item, isStreaming }: { item: Exclude<ActivityItem, { kind: 'model_output' }>; isStreaming: boolean }) {
+  const time = eventTime(item.occurredAt);
   if (item.kind === 'tool') {
     return (
       <Node marker={<Wrench />}>
-        <ToolCallCard call={item.call} />
+        <div className="space-y-1">
+          {time && <div className="text-right font-mono text-[9px] tabular text-ink-4">{time}</div>}
+          <ToolCallCard call={item.call} />
+        </div>
       </Node>
     );
   }
@@ -121,6 +177,7 @@ function ActivityRow({ item, isStreaming }: { item: ActivityItem; isStreaming: b
           <div className="flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">{item.name} result</span>
             {item.isError ? <Badge tone="error" size="xs">error</Badge> : <Badge tone="ok" size="xs">done</Badge>}
+            {time && <span className="font-mono text-[9px] tabular text-ink-4">{time}</span>}
           </div>
           <div className="mt-1 line-clamp-6 whitespace-pre-wrap break-words font-mono text-[10.5px] leading-relaxed text-ink-3">
             {item.output || 'No output reported.'}
@@ -141,6 +198,7 @@ function ActivityRow({ item, isStreaming }: { item: ActivityItem; isStreaming: b
           <div className="flex items-center gap-2 text-[11.5px]">
             <span className="d-label text-[9px] text-warn">Conductor</span>
             <span className="font-medium text-ink">{item.directive.label}</span>
+            {time && <span className="ml-auto font-mono text-[9px] tabular text-ink-4">{time}</span>}
           </div>
           <div className="mt-0.5 text-[11px] leading-snug text-ink-2">{item.directive.detail}</div>
         </div>
@@ -156,7 +214,8 @@ function ActivityRow({ item, isStreaming }: { item: ActivityItem; isStreaming: b
           aria-label="Activity diagnostic"
           className="rounded-lg border border-warn/25 bg-warn-wash px-2.5 py-1.5 text-[11px] text-warn"
         >
-          {item.text}
+          <span>{item.text}</span>
+          {time && <span className="ml-auto shrink-0 font-mono text-[9px] tabular text-ink-4">{time}</span>}
         </div>
       </Node>
     );
@@ -176,6 +235,30 @@ function ActivityRow({ item, isStreaming }: { item: ActivityItem; isStreaming: b
               <StatusDot tone="accent" live /> running
             </span>
           )}
+          {time && <span className="ml-auto font-mono text-[9px] tabular text-ink-4">{time}</span>}
+        </div>
+      </Node>
+    );
+  }
+  if (item.kind === 'terminal') {
+    const label = item.outcome === 'success'
+      ? 'Turn completed'
+      : item.outcome === 'partial'
+        ? 'Partial result'
+        : item.outcome === 'timed_out'
+          ? 'Turn timed out'
+          : item.outcome === 'cancelled'
+            ? 'Turn stopped'
+            : item.outcome === 'incomplete'
+              ? 'Turn incomplete'
+              : 'Turn failed';
+    const tone = item.outcome === 'success' ? 'ok' : item.outcome === 'cancelled' ? 'muted' : 'warn';
+    return (
+      <Node marker={<TriangleAlert />}>
+        <div data-activity-item="true" data-activity-kind="terminal" className="flex items-center gap-2 py-0.5">
+          <span className="text-[11px] font-medium text-ink-2">{label}</span>
+          <Badge tone={tone} size="xs">{item.outcome.replace(/_/g, ' ')}</Badge>
+          {time && <span className="ml-auto font-mono text-[9px] tabular text-ink-4">{time}</span>}
         </div>
       </Node>
     );
@@ -183,7 +266,10 @@ function ActivityRow({ item, isStreaming }: { item: ActivityItem; isStreaming: b
   return (
     <Node marker={<Sparkles />}>
       <div data-activity-item="true" data-activity-kind="plan" className="py-0.5">
-        <div className="d-label text-[9.5px] text-accent">{item.stage}</div>
+        <div className="flex items-center gap-2">
+          <span className="d-label text-[9.5px] text-accent">{item.stage}</span>
+          {time && <span className="ml-auto font-mono text-[9px] tabular text-ink-4">{time}</span>}
+        </div>
         <div className="mt-0.5 whitespace-pre-wrap text-[11.5px] leading-relaxed text-ink-2">{item.text}</div>
       </div>
     </Node>
@@ -201,21 +287,24 @@ export function ActivityFeed({
   isStreaming,
   turnElapsedMs,
   recursionDepth,
+  label = 'Turn activity',
 }: {
   items: ActivityItem[];
   isStreaming: boolean;
   turnElapsedMs: number;
   recursionDepth: number | null;
+  label?: string;
 }) {
   const [open, setOpen] = useState(isStreaming);
   useEffect(() => {
     setOpen(isStreaming);
   }, [isStreaming]);
 
-  const summary = formatActivityFeedSummary(items);
+  const activityItems = items.filter((item) => item.kind !== 'model_output');
+  const summary = formatActivityFeedSummary(activityItems);
 
   return (
-    <section aria-label="Turn activity" className="rounded-[10px] border border-line bg-canvas/40">
+    <section aria-label={label} className="rounded-[10px] border border-line bg-canvas/40">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -234,7 +323,7 @@ export function ActivityFeed({
       <div hidden={!open} className="relative px-3 pb-3 pt-1">
         <span aria-hidden="true" className="absolute bottom-4 left-[19.5px] top-2 w-px bg-line" />
         <div className="relative space-y-2">
-          {items.map((item) => (
+          {activityItems.map((item) => (
             <ActivityRow key={item.id} item={item} isStreaming={isStreaming} />
           ))}
         </div>

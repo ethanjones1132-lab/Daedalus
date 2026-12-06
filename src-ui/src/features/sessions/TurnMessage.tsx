@@ -1,13 +1,15 @@
 import { useCopyOutcome } from '../../hooks/useCopyOutcome';
 import { memo, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Check, ChevronRight, Copy, Wrench } from 'lucide-react';
 import { Badge, Mark, Spinner, cn, toneOf } from '../../design';
 import type { JarvisMessage } from '../../domain/types';
-import { isToolCallEchoOnly, sanitizeAssistantDisplay } from '../../domain/chat-state';
+import { isToolCallEchoOnly, sanitizeAssistantDisplay, type ActivityItem } from '../../domain/chat-state';
 import { errorDisplayForCode } from '../../domain/error-display';
 import MarkdownView from './MarkdownView';
 import { clockTime } from './outcome';
 import { formatTurnReason } from './route-plan';
+import { ModelOutputPanel } from './ActivityFeed';
 
 /*
  * One Session turn message, typeset as a document:
@@ -53,8 +55,10 @@ const MessageBody = memo(function MessageBody({
   isToolEcho: boolean;
   streamStatus?: string;
 }) {
-  if (isCancelled) return <div><MarkdownView content={content} /><p className="text-[13.5px] italic text-ink-3">(stopped)</p></div>;
-  if (streamStatus) {
+  if (isCancelled) return <div><MarkdownView content={content} />{content.trim() !== 'Stopped' && <p className="text-[13.5px] italic text-ink-3">(stopped)</p>}</div>;
+  // Progress is a placeholder only until answer text arrives. A late or stale
+  // status frame must never replace a real assistant report.
+  if (streamStatus && !content.trim()) {
     return (
       <p className="flex items-center gap-2 font-mono text-[11.5px] text-ink-3">
         <Spinner size={12} />
@@ -91,7 +95,35 @@ function CopyButton({ text, index }: { text: string; index: number }) {
   );
 }
 
-export function TurnMessage({ message, index, streamStatus }: { message: JarvisMessage; index: number; streamStatus?: string }) {
+function normalizeWorkspaceHtmlEntry(value: string | undefined): string | null {
+  if (!value) return null;
+  const path = value.trim().replace(/\\/g, '/');
+  if (!path || path.startsWith('/') || /^[A-Za-z]:/.test(path) || /[\u0000-\u001f\u007f-\u009f]/.test(path)) return null;
+  const segments = path.split('/');
+  if (segments.some((segment) => !segment || segment === '..')) return null;
+  return segments[segments.length - 1]?.toLowerCase().endsWith('.html') ? path : null;
+}
+
+export function TurnMessage({
+  message,
+  index,
+  streamStatus,
+  artifactPath,
+  sessionId,
+  modelOutputItems = [],
+  modelOutputActive = false,
+}: {
+  message: JarvisMessage;
+  index: number;
+  streamStatus?: string;
+  artifactPath?: string;
+  sessionId?: string;
+  modelOutputItems?: Array<Extract<ActivityItem, { kind: 'model_output' }>>;
+  modelOutputActive?: boolean;
+}) {
+  const [openingArtifact, setOpeningArtifact] = useState(false);
+  const [artifactOpenError, setArtifactOpenError] = useState(false);
+  const safeArtifactPath = normalizeWorkspaceHtmlEntry(artifactPath);
   const isUser = message.role === 'user';
   const isTool = message.role === 'tool';
   const displayContent = isUser || isTool ? message.content : sanitizeAssistantDisplay(message.content);
@@ -102,7 +134,7 @@ export function TurnMessage({ message, index, streamStatus }: { message: JarvisM
   const isTimedOutBubble = !isUser && !isTool && message.terminalOutcome === 'timed_out';
   const isNonSuccessBubble = isPartialBubble || isTimedOutBubble;
   const isCancelledBubble = !isUser && !isTool && Boolean(message.isCancelled);
-  if (!isUser && !isTool && !displayContent && !streamStatus && !isNonSuccessBubble && !isErrorBubble) return null;
+  if (!isUser && !isTool && !displayContent && !streamStatus && !isNonSuccessBubble && !isErrorBubble && modelOutputItems.length === 0) return null;
   const errorDisplay = isErrorBubble ? errorDisplayForCode(message.errorCode) : null;
   const time = message.timestamp && !message.isStreaming ? clockTime(message.timestamp) : '';
 
@@ -156,13 +188,46 @@ export function TurnMessage({ message, index, streamStatus }: { message: JarvisM
         <Mark size={18} live={message.isStreaming} draw={Boolean(message.isStreaming)} className={ruleTone ? 'text-ink-3' : undefined} />
       </span>
       <div className={cn(ruleTone && cn('border-l-2 pl-4', ruleTone))}>
-        <MessageBody
-          content={displayContent}
-          isStreaming={Boolean(message.isStreaming)}
-          isCancelled={isCancelledBubble}
-          isToolEcho={isToolEcho}
-          streamStatus={streamStatus}
-        />
+        {(displayContent || streamStatus || isNonSuccessBubble || isErrorBubble) && (
+          <MessageBody
+            content={displayContent}
+            isStreaming={Boolean(message.isStreaming)}
+            isCancelled={isCancelledBubble}
+            isToolEcho={isToolEcho}
+            streamStatus={streamStatus}
+          />
+        )}
+        {modelOutputItems.length > 0 && (
+          <div className="mt-3 space-y-2" aria-label="Local model output">
+            {modelOutputItems.map((item) => (
+              <ModelOutputPanel key={item.id} item={item} isActive={modelOutputActive} />
+            ))}
+          </div>
+        )}
+        {safeArtifactPath && sessionId && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={openingArtifact}
+              onClick={async () => {
+                setOpeningArtifact(true);
+                setArtifactOpenError(false);
+                try {
+                  await invoke('open_session_html', { sessionId, relativePath: safeArtifactPath });
+                } catch {
+                  setArtifactOpenError(true);
+                } finally {
+                  setOpeningArtifact(false);
+                }
+              }}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-accent-line bg-accent-wash px-2.5 font-mono text-[10.5px] text-accent-hot transition-colors hover:bg-hover disabled:cursor-wait disabled:opacity-60"
+            >
+              {openingArtifact ? 'Opening…' : 'Open in browser'}
+            </button>
+            <span className="font-mono text-[10px] text-ink-4">{safeArtifactPath}</span>
+            {artifactOpenError && <span role="status" className="text-[11px] text-warn">Could not open this artifact. The report is still available above.</span>}
+          </div>
+        )}
         {isErrorBubble && errorDisplay && (
           <p className="mt-2 text-[12px] italic leading-relaxed text-ink-3">
             {errorDisplay.hint ?? `code: ${message.errorCode ?? 'unknown'}`}

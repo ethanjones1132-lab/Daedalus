@@ -60,6 +60,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   const newWorkspaceBuild = !readOnly && !audit && !isPlanningRequest(input.message) && isArtifactRequest(input.message) && files.files().length === 0;
   let startWithWorker = newWorkspaceBuild;
   const checkAudit = audit && plan.manifest.sensors.length > 0;
+  const browserChecks = new Map<string, string>();
   let attachmentCount = 0;
   let selectorCalls = 0;
   let auditBatch: HarnessSensorBatch | undefined;
@@ -100,6 +101,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     ...(input.now ? { now: input.now } : {}),
     signal: input.signal,
     onCheck: async (summary: string) => {
+      const check = summary.match(/^(Browser (?:entry|dependencies|interaction)) · (?:pass|fail|missing|stale) · /);
+      if (check) browserChecks.set(check[1]!, summary);
       journal?.record({ kind: "check", eventKey: "browser:" + attachmentCount + ":" + summary, payload: { summary } });
       await input.onCheck?.(summary);
     },
@@ -225,6 +228,10 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     },
     });
     let text = withLandedChanges(selected.text, journal);
+    if (browserChecks.size) {
+      text = text.replace("Checks: none ran.", "No command checks ran.");
+      text += "\n\n" + [...browserChecks.values()].map(line => "- " + line).join("\n");
+    }
     if (selected.subtype === "success" && contract?.requirements.some(item => item.verifierIds.includes("browser_interaction"))) {
       const entries = (input.files?.files() ?? walk(input.workspace, input.workspace, [])).filter(file => /(?:^|\/)index\.html$/i.test(file));
       if (entries.length === 1) {
@@ -295,7 +302,7 @@ function persistSelectorHandoff(
     sessionId: input.sessionId ?? "selector",
     objective: handoff.objective,
     workspace: input.workspace,
-    completed: observed.map((file) => file.path),
+    completed: selected.subtype === "success" ? observed.map((file) => file.path) : [],
     observed,
     lastCheck: [...(checkpoint?.checks ?? [])].reverse().map((check) => typeof check.summary === "string" ? check.summary : "").find(Boolean) ?? null,
     nextAction: missing.length > 0

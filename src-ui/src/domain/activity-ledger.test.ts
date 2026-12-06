@@ -5,6 +5,8 @@ import {
   activityLedgerItems,
   createActivityLedger,
   decodeConductorDirectiveFrame,
+  decodeActivityEnvelope,
+  encodeActivityEnvelope,
   reduceActivityLedger,
   type ActivityLedgerEvent,
   type ConductorDirectiveView,
@@ -151,6 +153,56 @@ describe('activity ledger reducer', () => {
     expect(tool.call.terminalState).toBe('cancelled');
     expect(tool.call.result).toContain('cancelled');
     expect(tool.call.result).not.toBe('');
+  });
+
+  it('deduplicates stable event ids and coalesces consecutive generation and usage updates', () => {
+    const role = {
+      kind: 'agent_activity' as const,
+      stage: 'Harness',
+      text: 'Harness: worker',
+      eventId: 'role-1',
+      occurredAt: '2026-12-06T14:30:00.000Z',
+    };
+    let state = reduceActivityLedger(createActivityLedger(), role);
+    state = reduceActivityLedger(state, role);
+    state = reduceActivityLedger(state, {
+      kind: 'agent_activity', stage: 'Response', text: 'Generating response 1 · 2 tokens', eventId: 'generation-1',
+    });
+    state = reduceActivityLedger(state, {
+      kind: 'agent_activity', stage: 'Response', text: 'Generating response 2 · 31 tokens', eventId: 'generation-2',
+    });
+    state = reduceActivityLedger(state, {
+      kind: 'agent_activity', stage: 'Usage', text: '100 tokens generated', eventId: 'usage-1',
+    });
+    state = reduceActivityLedger(state, {
+      kind: 'agent_activity', stage: 'Usage', text: '312 tokens generated · 18.3 tok/s', eventId: 'usage-2',
+      occurredAt: '2026-12-06T14:30:09.000Z',
+    });
+
+    expect(state.items.filter((item) => item.kind === 'plan').map((item) => item.stage)).toEqual(['Harness', 'Response', 'Usage']);
+    expect(state.items.find((item) => item.kind === 'plan' && item.stage === 'Response')).toMatchObject({ text: 'Generating response 2 · 31 tokens' });
+    expect(state.items.find((item) => item.kind === 'plan' && item.stage === 'Usage')).toMatchObject({
+      text: '312 tokens generated · 18.3 tok/s',
+      occurredAt: '2026-12-06T14:30:09.000Z',
+    });
+  });
+
+  it('persists and restores bounded per-turn activity with partial terminal state', () => {
+    let state = reduceActivityLedger(createActivityLedger(), {
+      kind: 'tool_use', callId: 'call-1', name: 'write_file', arguments: { path: 'game/index.html' },
+      eventId: 'tool-1', occurredAt: '2026-12-06T14:30:01.000Z',
+    });
+    state = reduceActivityLedger(state, {
+      kind: 'agent_activity', stage: 'Artifact', text: 'game/index.html', eventId: 'artifact-1',
+    });
+    const envelope = encodeActivityEnvelope(state, 'partial');
+    const restored = decodeActivityEnvelope(envelope);
+
+    expect(restored?.terminalOutcome).toBe('partial');
+    expect(restored?.items.map((item) => item.kind)).toEqual(['tool', 'plan', 'terminal']);
+    expect(restored?.items.find((item) => item.kind === 'plan')).toMatchObject({ stage: 'Artifact', text: 'game/index.html' });
+    const tool = restored?.items.find((item) => item.kind === 'tool');
+    expect(tool?.kind === 'tool' && tool.call.terminalState).toBe('incomplete');
   });
 
   it('records one bounded diagnostic for malformed directives', () => {

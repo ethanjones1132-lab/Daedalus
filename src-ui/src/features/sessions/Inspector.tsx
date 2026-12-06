@@ -9,13 +9,13 @@ import type { SessionTurn } from './useSessionTurn';
 
 type InspectorTab = 'activity' | 'run' | 'runs';
 
-/** The reasoning trace ("Thinking"): collapsed until `reasoning_complete`. */
+/** Existing non-selector provider trace, collapsed until completion. */
 function Thinking({ text, open, setOpen }: { text: string; open: boolean; setOpen: (f: (v: boolean) => boolean) => void }) {
   return (
     <section className="rounded-[10px] border border-line bg-canvas/40">
       <button
         type="button"
-        onClick={() => setOpen((r) => !r)}
+        onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
         className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left hover:bg-hover"
       >
@@ -41,7 +41,7 @@ function RunPanel({ turn }: { turn: SessionTurn }) {
       <EmptyState
         compact
         title="No turn has run yet"
-        description="Route, timing, tokens and the reasoning trace of the latest Session turn appear here."
+        description="Route, timing, token usage and the reasoning trace of the latest Session turn appear here."
       />
     );
   }

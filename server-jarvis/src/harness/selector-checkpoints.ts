@@ -284,7 +284,7 @@ export function projectWorkHandoff(handoff: WorkHandoff): { journal: string; nat
     : `Token usage: prompt ${handoff.tokenUsage.prompt ?? "unavailable"}, completion ${handoff.tokenUsage.completion ?? "unavailable"}.`;
   const rendered = [
     `Stopped: ${handoff.stopReason}.`,
-    `Completed files: ${handoff.observed.map((file) => file.path).join(", ") || "none"}.`,
+    `Files observed on disk: ${handoff.observed.map((file) => file.path).join(", ") || "none"}.`,
     handoff.missing.length > 0 ? `Missing: ${handoff.missing.join(", ")}.` : "",
     handoff.unverified.length > 0 ? `Unverified: ${handoff.unverified.join(", ")}.` : "",
     handoff.lastCheck ? `Last check: ${handoff.lastCheck}.` : "",

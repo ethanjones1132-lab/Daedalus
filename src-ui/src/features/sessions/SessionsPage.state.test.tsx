@@ -175,7 +175,8 @@ describe('ChatPanel state machine', () => {
     };
     await emit({ type: 'orchestrator_stage', stage: 'executor', status: 'running' });
     expect(progress).toHaveTextContent('Running stage: executor.');
-    fireEvent.click(screen.getByRole('button', { name: /Activity/ }));
+    const inlineActivity = within(screen.getByLabelText('Jarvis chat transcript')).getByLabelText('Live transcript activity');
+    fireEvent.click(within(inlineActivity).getByRole('button', { name: /Activity/ }));
     await emit({ type: 'orchestrator_stage', stage: 'executor', status: 'failed', elapsed_ms: 1200 });
     expect(progress).toHaveTextContent('Last stage update: executor — failed in 1.2s. Waiting for the next update.');
     expect(progress).not.toHaveTextContent('Running');
@@ -288,7 +289,8 @@ describe('ChatPanel state machine', () => {
     fireEvent.change(composer, { target: { value: 'audit this run' } });
     fireEvent.keyDown(composer, { key: 'Enter' });
 
-    const metrics = await screen.findByLabelText('Orchestration run metrics');
+    const transcript = screen.getByLabelText('Jarvis chat transcript');
+    const metrics = await within(transcript).findByLabelText('Orchestration run metrics');
     expect(metrics).toHaveTextContent('Last reported stage only:');
     expect(metrics).toHaveTextContent('OpenCode Zen · deepseek-v4-flash-free');
     expect(metrics).toHaveTextContent('TTFT 3.2s');

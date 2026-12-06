@@ -48,7 +48,9 @@ import {
 import {
   activityLedgerItems,
   createActivityLedger,
+  decodeActivityEnvelope,
   decodeConductorDirectiveFrame,
+  encodeActivityEnvelope,
   reduceActivityLedger,
   type ActivityLedgerEvent,
   type ActivityLedgerState,
@@ -168,6 +170,7 @@ function decodeGoalIdentity(value: unknown): GoalIdentity | null {
 
 /** One terminal run, addressed by the Session it belongs to. */
 export interface RunRecordPayload extends RunRecordIntent {
+  startedAt?: string;
   selectedModel: string | null;
   tokenCount: number;
   toolCount: number;
@@ -186,6 +189,7 @@ const recordTerminalRun = (payload: RunRecordPayload): Promise<SessionRunWrite> 
   const base = {
     ...sessionInvokeArgs(payload.sessionId),
     runId: payload.runId,
+    ...(payload.startedAt ? { startedAt: payload.startedAt } : {}),
     outcome: payload.outcome,
     selectedModel: payload.selectedModel,
     tokenCount: payload.tokenCount,
@@ -364,6 +368,45 @@ export const CURATED_SUGGESTIONS = ['Refine the previous answer', 'Walk me throu
 
 interface SessionHistoryMessage { id: string; session_id: string; role: string; content: string; tokens: number; tool_calls: string | null; created_at: string; }
 
+function selectorActivityStage(value: unknown): string {
+  switch (value) {
+    case 'role': return 'Harness';
+    case 'generating': return 'Response';
+    case 'reasoning': return 'Reasoning';
+    case 'message': return 'Worker message';
+    case 'check': return 'Check';
+    case 'usage': return 'Usage';
+    case 'artifact': return 'Artifact';
+    default: return '';
+  }
+}
+
+/** Runtime-owned activity may show concise public summaries, never raw reasoning. */
+function selectorActivitySummary(stage: unknown, value: unknown): string | null {
+  if (typeof stage !== 'string') return null;
+  if (typeof value !== 'string') return null;
+  const clean = sanitizeAssistantDisplay(value)
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stage === 'reasoning') {
+    return /^Model is reasoning(?: · [\d,]+ tokens)?$/i.test(clean) ? clean.slice(0, 240) : 'Model is reasoning';
+  }
+  if (stage === 'generating') {
+    return /^Generating response \d+(?: · [\d,]+ (?:tokens|characters))?$/i.test(clean)
+      ? clean.slice(0, 240)
+      : 'Generating response';
+  }
+  if (!['role', 'message', 'check', 'usage', 'artifact'].includes(stage)) return null;
+  return clean ? clean.slice(0, 240) : null;
+}
+
+function hasSelectorActivity(state: ActivityLedgerState): boolean {
+  const selectorStages = new Set(['Harness', 'Response', 'Reasoning', 'Worker message', 'Check', 'Usage', 'Artifact']);
+  return state.items.some((item) => item.kind === 'model_output'
+    || (item.kind === 'plan' && selectorStages.has(item.stage)));
+}
+
 export interface SessionTurnProps {
   activeSession: string | null;
   setActiveSession: (id: string | null) => void;
@@ -411,9 +454,12 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
   const [pipelineStage, setPipelineStage] = useState<string>('');
   // Recursive-critique info: set when recursive topology is in a critique/re-enter cycle
   const [recursionDepth, setRecursionDepth] = useState<number | null>(null);
-  // Reasoning/CoT text accumulated while streaming (cleared on done)
+  // Preserve the existing non-selector model trace in the Run inspector.
+  // Selector model text arrives through the separately labeled, source-checked
+  // `selector_model_output` event and is persisted in its bounded ledger rows.
   const [reasoningText, setReasoningText] = useState<string>('');
   const [showReasoning, setShowReasoning] = useState(false);
+  const reasoningSummarySeenRef = useRef(false);
   // Intermediate agent activity per stage (planner/executor/reviewer/rewriter)
   const [agentSteps, setAgentSteps] = useState<{ stage: string; text: string }[]>([]);
   const [, setShowAgents] = useState(true);
@@ -434,12 +480,28 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
   // Phase 3.1 — inline tool-call cards built from `tool_use` / `tool_result`.
   const [toolCalls, setToolCalls] = useState<ToolCallState[]>([]);
   const [activityLedger, setActivityLedger] = useState<ActivityLedgerState>(() => createActivityLedger());
+  const activityLedgerRef = useRef<ActivityLedgerState>(activityLedger);
+  const [activityByMessage, setActivityByMessage] = useState<Record<string, ActivityLedgerState>>({});
   const dispatchActivity = useCallback((event: ActivityLedgerEvent) => {
-    setActivityLedger((current) => reduceActivityLedger(current, event));
+    const next = reduceActivityLedger(activityLedgerRef.current, event);
+    activityLedgerRef.current = next;
+    setActivityLedger(next);
   }, []);
   const resetActivityLedger = useCallback(() => {
-    setActivityLedger(createActivityLedger());
+    const empty = createActivityLedger();
+    activityLedgerRef.current = empty;
+    reasoningSummarySeenRef.current = false;
+    setReasoningText('');
+    setShowReasoning(false);
+    setActivityLedger(empty);
   }, []);
+  const noteReasoningProgress = useCallback((complete = false) => {
+    if (!reasoningSummarySeenRef.current) {
+      reasoningSummarySeenRef.current = true;
+      dispatchActivity({ kind: 'agent_activity', stage: 'Reasoning', text: 'Model is reasoning' });
+    }
+    if (complete) dispatchActivity({ kind: 'agent_activity', stage: 'Reasoning', text: 'Reasoning complete' });
+  }, [dispatchActivity]);
 
   // Phase 2.4 — per-turn native memory diagnostics. The transient status comes
   // from `memory_status`/`memory_applied` SSE frames; the native diagnostic
@@ -1049,7 +1111,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     });
   }, [flushPendingTokens]);
 
-  const finalizeAssistantMessage = useCallback((_sid?: string, terminal?: DecodedStreamTerminal) => {
+  const finalizeAssistantMessage = useCallback((_sid?: string, terminal?: DecodedStreamTerminal, emptyStatus?: string) => {
     if (!mountedRef.current) return;
     // Drain rAF buffer inside the same setMessages as finalize so React
     // batching cannot drop the last ~16ms of streamed text.
@@ -1064,6 +1126,15 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     turnHadResponseTextRef.current = false;
     setMessages(prev => {
       const withTokens = applyTokenChunk(prev, pending);
+      const last = withTokens[withTokens.length - 1];
+      if (emptyStatus && last?.role === 'assistant' && last.isStreaming && !sanitizeAssistantDisplay(last.content).trim()) {
+        return [...withTokens.slice(0, -1), {
+          ...last,
+          content: emptyStatus,
+          isStreaming: false,
+          isCancelled: true,
+        }];
+      }
       const messageOutcome: StreamTerminalOutcome | undefined = terminal
         && terminal.outcome !== 'success'
         && terminal.outcome !== 'cancelled'
@@ -1162,12 +1233,11 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       setLocalModelPhase(null);
       setPipelineStage('');
       setRecursionDepth(null);
-      setReasoningText('');
-      setShowReasoning(false);
       setAgentSteps([]);
       setShowAgents(true);
       setToolCalls([]);
       resetActivityLedger();
+      setActivityByMessage({});
       setTurnCost(null);
       setScopeNotice(null);
       setRunMetrics(null);
@@ -1195,6 +1265,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       setSessionId('');
       setToolCalls([]);
       resetActivityLedger();
+      setActivityByMessage({});
       setTurnCost(null);
       setScopeNotice(null);
       setRunMetrics(null);
@@ -1206,7 +1277,6 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       turnStartedAtRef.current = null;
       setError(null);
       setPipelineStage('');
-      setReasoningText('');
       setAgentSteps([]);
       setIsStreaming(false);
       return;
@@ -1227,6 +1297,12 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
           content: r.content,
           timestamp: r.created_at,
         }))));
+        const restoredActivity = Object.fromEntries(rows.flatMap((row) => {
+          if (row.role !== 'assistant' || !row.id) return [];
+          const decoded = decodeActivityEnvelope(row.tool_calls);
+          return decoded ? [[row.id, decoded]] : [];
+        }));
+        setActivityByMessage(restoredActivity);
         // Restore scroll offset for this session on reload (Jarvis scroll-state).
         const saved = sessionScroll.load(activeSession || '');
         if (saved && scrollContainerRef.current) {
@@ -1494,7 +1570,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       });
     }));
 
-    track(listen<{ stage: string; status: string; agent: string; session_id?: string }>('jarvis://stage', (event) => {
+    track(listen<{ stage: string; status: string; agent: string; session_id?: string; event_id?: string; occurred_at?: string }>('jarvis://stage', (event) => {
       if (!matchesStreamSession(event.payload.session_id)) return;
       const { stage, status } = event.payload;
       setPipelineStage(isTerminalStageStatus(status) ? '' : stage);
@@ -1503,7 +1579,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
         text: isTerminalStageStatus(status) ? status : 'started',
         source: 'stage',
       }));
-      dispatchActivity({ kind: 'stage', stage, status });
+      dispatchActivity({ kind: 'stage', stage, status, eventId: event.payload.event_id, occurredAt: event.payload.occurred_at });
     }));
 
     track(listen<{ depth: number; status: string; reenter_stage?: string; critique?: string; session_id?: string }>('jarvis://recursion', (event) => {
@@ -1516,21 +1592,28 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     track(listen<{ text: string; session_id?: string }>('jarvis://reasoning', (event) => {
       if (!matchesStreamSession(event.payload.session_id)) return;
       setReasoningText(prev => prev + event.payload.text);
+      noteReasoningProgress();
     }));
 
     track(listen<{ trace: unknown; session_id?: string }>('jarvis://reasoning_complete', (event) => {
       if (!matchesStreamSession(event.payload.session_id)) return;
       const trace = event.payload.trace as { steps?: Array<{ content?: string }> } | null;
       if (trace?.steps?.length) {
-        const joined = trace.steps.map((s) => s.content ?? '').filter(Boolean).join('\n');
+        const joined = trace.steps.map((step) => step.content ?? '').filter(Boolean).join('\n');
         if (joined) setReasoningText(joined);
       }
       setShowReasoning(true);
+      noteReasoningProgress(true);
     }));
 
-    track(listen<{ stage: string; text: string; session_id?: string }>('jarvis://agent_activity', (event) => {
+    track(listen<{ stage: string; text: string; session_id?: string; source?: string; event_id?: string; occurred_at?: string }>('jarvis://agent_activity', (event) => {
       if (!matchesStreamSession(event.payload.session_id)) return;
       const { stage, text } = event.payload;
+      if (event.payload.source === 'selector_runtime') {
+        const summary = selectorActivitySummary(stage, text);
+        if (summary) dispatchActivity({ kind: 'agent_activity', stage: selectorActivityStage(stage), text: summary, eventId: event.payload.event_id, occurredAt: event.payload.occurred_at });
+        return;
+      }
       if (stage === 'coordinator') {
         setPipelineStage('coordinator');
         dispatchActivity({ kind: 'live_stage', stage });
@@ -1558,7 +1641,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       });
     }));
 
-    track(listen<{ call_id?: string; name: string; arguments: unknown; session_id?: string }>('jarvis://tool_call', (event) => {
+    track(listen<{ call_id?: string; name: string; arguments: unknown; session_id?: string; event_id?: string; occurred_at?: string }>('jarvis://tool_call', (event) => {
       if (!matchesStreamSession(event.payload.session_id)) return;
       const call = {
         call_id: event.payload.call_id,
@@ -1566,7 +1649,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
         arguments: event.payload.arguments,
       };
       setToolCalls(prev => [...prev, call]);
-      dispatchActivity({ kind: 'tool_use', callId: call.call_id, name: call.name, arguments: call.arguments });
+      dispatchActivity({ kind: 'tool_use', callId: call.call_id, name: call.name, arguments: call.arguments, eventId: event.payload.event_id, occurredAt: event.payload.occurred_at });
     }));
 
     track(listen<{
@@ -1575,6 +1658,8 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       output: string;
       is_error: boolean;
       session_id?: string;
+      event_id?: string;
+      occurred_at?: string;
     }>('jarvis://tool_result', (event) => {
       if (!matchesStreamSession(event.payload.session_id)) return;
       const { call_id, name, output, is_error } = event.payload;
@@ -1590,6 +1675,8 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
         name,
         output,
         isError: is_error,
+        eventId: event.payload.event_id,
+        occurredAt: event.payload.occurred_at,
       });
     }));
 
@@ -1793,6 +1880,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     // Set when the persisted-turn lifecycle throws, and read by its finalizer
     // to hand a saved-but-unassisted user row to the retry ledger.
     let turnError: unknown = null;
+    let stoppedSelectorWithoutReport = false;
 
     // The final assistant text this direct turn should persist, and whether the
     // observed terminal permits persistence. Updated by the terminal frame
@@ -1803,6 +1891,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       text: string;
       allowed: boolean;
       done: boolean;
+      terminalOutcome?: 'success' | 'partial' | 'failed' | 'timed_out' | 'cancelled' | 'incomplete';
       /** True only once Native returned a saved id for the assistant row. */
       persisted: boolean;
     } = {
@@ -1853,10 +1942,12 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
             const text = sanitizeAssistantDisplay(assistantPersist.text).trim();
             if (text) {
               try {
+                const toolCalls = encodeActivityEnvelope(activityLedgerRef.current, assistantPersist.terminalOutcome);
                 const dbId = await invoke<string>('append_message', {
                   ...sessionInvokeArgs(sid),
                   role: 'assistant',
                   content: text,
+                  ...(toolCalls ? { toolCalls } : {}),
                   memory_turn_id: turnId,
                   memoryTurnId: turnId,
                 });
@@ -2230,6 +2321,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       void confirmRunRecord({
         sessionId: sid,
         runId,
+        startedAt: new Date(turnStartedAtRef.current ?? Date.now()).toISOString(),
         outcome: runAcc.outcome,
         selectedModel: runAcc.selectedModel ?? null,
         tokenCount: runAcc.tokenCount,
@@ -2324,8 +2416,36 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
         appendAssistantText(text);
         return;
       }
+      if (frame.type === 'selector_model_output') {
+        if ((frame.source !== 'selector_runtime' && frame.source !== 'local_inference')
+          || typeof frame.request_id !== 'string'
+          || !frame.request_id.trim()
+          || (frame.channel !== 'reasoning' && frame.channel !== 'response')
+          || typeof frame.text !== 'string') return;
+        dispatchActivity({
+          kind: 'model_output',
+          requestId: frame.request_id,
+          channel: frame.channel,
+          text: frame.text,
+          model: frame.model,
+          eventId: frame.event_id,
+          occurredAt: frame.occurred_at,
+        });
+        return;
+      }
       if (frame.type === 'agent_activity' && frame.text) {
         const stage = String(frame.stage || 'agent');
+        if (frame.source === 'selector_runtime') {
+          const summary = selectorActivitySummary(stage, frame.text);
+          if (summary) dispatchActivity({
+            kind: 'agent_activity',
+            stage: selectorActivityStage(stage),
+            text: summary,
+            eventId: frame.event_id,
+            occurredAt: frame.occurred_at,
+          });
+          return;
+        }
         if (stage === 'coordinator') {
           setPipelineStage('coordinator');
           dispatchActivity({ kind: 'live_stage', stage });
@@ -2358,7 +2478,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
           text: progressText,
           source: detail.startsWith('tool:') ? 'tool' : 'stage',
         }));
-        dispatchActivity({ kind: 'stage', stage, status: frame.status, detail: frame.detail, elapsedMs: frame.elapsed_ms });
+        dispatchActivity({ kind: 'stage', stage, status: frame.status, detail: frame.detail, elapsedMs: frame.elapsed_ms, eventId: frame.event_id, occurredAt: frame.occurred_at });
         return;
       }
       if (frame.type === 'orchestrator_recursion') {
@@ -2369,10 +2489,12 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       if (frame.type === 'reasoning_step' || frame.type === 'reasoning_chunk') {
         const text = frame.content ?? frame.text ?? frame.delta?.text ?? frame.step?.content;
         if (text) setReasoningText(prev => prev + String(text));
+        noteReasoningProgress();
         return;
       }
       if (frame.type === 'reasoning_complete') {
         setShowReasoning(true);
+        noteReasoningProgress(true);
         return;
       }
       if (frame.type === 'tool_approval_request') {
@@ -2401,7 +2523,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
           arguments: frame.arguments ?? frame.input ?? null,
         };
         setToolCalls(prev => [...prev, call]);
-        dispatchActivity({ kind: 'tool_use', callId: call.call_id, name: call.name, arguments: call.arguments });
+        dispatchActivity({ kind: 'tool_use', callId: call.call_id, name: call.name, arguments: call.arguments, eventId: frame.event_id, occurredAt: frame.occurred_at });
         return;
       }
       if (frame.type === 'tool_result') {
@@ -2424,6 +2546,8 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
           output,
           isError,
           contextTruncation: contextTruncation ?? undefined,
+          eventId: frame.event_id,
+          occurredAt: frame.occurred_at,
         });
         return;
       }
@@ -2439,10 +2563,18 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       }
       if (frame.type === 'cost_info') {
         runAcc.selectedModel = typeof frame.model === 'string' ? frame.model : runAcc.selectedModel;
-        runAcc.tokenCount = Number(frame.total_tokens ?? frame.tokens ?? 0) || runAcc.tokenCount;
+        const tokens = Math.max(0, Number(frame.total_tokens ?? frame.tokens ?? 0) || 0);
+        runAcc.tokenCount = tokens || runAcc.tokenCount;
         setTurnCost({
-          tokens: Number(frame.total_tokens ?? frame.tokens ?? 0),
+          tokens,
           costUsd: Number(frame.cost_usd ?? 0),
+        });
+        if (tokens > 0) dispatchActivity({
+          kind: 'agent_activity',
+          stage: 'Usage',
+          text: `${tokens.toLocaleString()} tokens measured${Number(frame.cost_usd) > 0 ? ` · $${Number(frame.cost_usd).toFixed(4)}` : ''}`,
+          eventId: frame.event_id,
+          occurredAt: frame.occurred_at,
         });
         return;
       }
@@ -2480,6 +2612,9 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
         const tools = Math.max(0, Number(frame.tool_calls ?? 0));
         runAcc.tokenCount = tokens || runAcc.tokenCount;
         runAcc.toolCount = tools || runAcc.toolCount;
+        if (typeof frame.actual_model === 'string' && frame.actual_model.trim()) {
+          runAcc.selectedModel = frame.actual_model.trim();
+        }
         setTurnElapsedMs(durationMs);
         setRunMetrics({
           durationMs,
@@ -2540,6 +2675,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       if (frame.type === 'result') {
         if (terminalFrame !== null) return;
         const decision = decodeResultFrame(frame);
+        assistantPersist.terminalOutcome = decision.outcome;
         // The server's authoritative route summary and its reason for a
         // non-success outcome (absent on older servers).
         const terminalPlan = parseRoutePlan(frame.route);
@@ -2581,6 +2717,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
           text: '',
           hardError: true,
         };
+        assistantPersist.terminalOutcome = decision.outcome;
         await finalizeMemoryTurn();
         if (!requestIsCurrent()) return;
         if (!acceptTerminal(decision)) return;
@@ -2600,10 +2737,17 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
           text: '',
           hardError: false,
         };
+        assistantPersist.terminalOutcome = decision.outcome;
+        stoppedSelectorWithoutReport = stopRequestedRef.current
+          && !sanitizeAssistantDisplay(streamedRawText).trim()
+          && hasSelectorActivity(activityLedgerRef.current);
         // A cancelled terminal preserves any assistant text already streamed.
-        // Seed the memoized finalizer before invoking it; it must not turn the
-        // cancelled Session turn into a success or persist an empty row.
-        assistantPersist.text = streamedRawText;
+        // A user Stop after selector activity also gets a concise durable
+        // status. Passive teardown and superseded streams keep the empty-row
+        // behavior because they do not own the explicit Stop request.
+        assistantPersist.text = stoppedSelectorWithoutReport
+          ? 'Stopped'
+          : streamedRawText;
         assistantPersist.allowed = true;
         await finalizeMemoryTurn();
         if (!requestIsCurrent()) return;
@@ -2641,7 +2785,8 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
           const withTokens = applyTokenChunk(prev, pending);
           const last = withTokens[withTokens.length - 1];
           if (last?.role === 'assistant' && last.isStreaming) {
-            const content = sanitizeAssistantDisplay(last.content);
+            const content = sanitizeAssistantDisplay(last.content)
+              || (stoppedSelectorWithoutReport ? 'Stopped' : '');
             if (!content) return withTokens.slice(0, -1);
             return [...withTokens.slice(0, -1), { ...last, content, isStreaming: false, isCancelled: true }];
           }
@@ -2720,8 +2865,18 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       // invocation on this path. Hard-error result handling has already
       // finalized with `allowed = false` and does not enter this abort branch.
       if (controller.signal.aborted || stopRequestedRef.current) {
-        assistantPersist.text = streamedRawText;
+        stoppedSelectorWithoutReport = stopRequestedRef.current
+          && !sanitizeAssistantDisplay(streamedRawText).trim()
+          && hasSelectorActivity(activityLedgerRef.current);
+        assistantPersist.text = stoppedSelectorWithoutReport ? 'Stopped' : streamedRawText;
         assistantPersist.allowed = true;
+      }
+      if (!assistantPersist.terminalOutcome) {
+        assistantPersist.terminalOutcome = inactivityTimedOut
+          ? 'timed_out'
+          : controller.signal.aborted || stopRequestedRef.current
+            ? 'cancelled'
+            : 'incomplete';
       }
       // Phase 2.4 — finalize the native turn BEFORE any local terminal
       // publication or run-record write. This is memoized, so terminal-frame
@@ -2754,9 +2909,17 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     }
     } catch (turnFailure) {
       // Remember why the turn ended so the finalizer below can tell a real
-      // failure from a completion. The error still propagates unchanged.
+      // failure from a completion. An explicitly confirmed Stop after
+      // selector-only activity has already persisted its concise status and
+      // terminal run above, so finish this UI turn cleanly instead of routing
+      // it through the generic error bubble.
       turnError = turnFailure;
-      throw turnFailure;
+      const explicitStopAbort = stoppedSelectorWithoutReport
+        && stopRequestedRef.current
+        && controller.signal.aborted
+        && turnFailure instanceof DOMException
+        && turnFailure.name === 'AbortError';
+      if (!explicitStopAbort) throw turnFailure;
     } finally {
       // Safety net for setup/HTTP/body failures that occur before the read
       // loop starts. The same memoized finalizer runs, so a saved turn is
@@ -2793,9 +2956,9 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
       throw new Error(`Jarvis stream was inactive for ${STREAM_INACTIVITY_TIMEOUT_MS / 1000} seconds.`);
     }
 
-    if (requestIsCurrent()) finalizeAssistantMessage(sid, terminal ?? undefined);
+    if (requestIsCurrent()) finalizeAssistantMessage(sid, terminal ?? undefined, stoppedSelectorWithoutReport ? 'Stopped' : undefined);
     if (streamAbortRef.current === controller) streamAbortRef.current = null;
-  }, [appendAssistantText, applyTokenChunk, armSavedUserRowRetry, clearPendingApproval, dispatchActivity, finalizeAssistantMessage, matchesStreamSession, presentApprovalRequest, takePendingTokens]);
+  }, [appendAssistantText, applyTokenChunk, armSavedUserRowRetry, clearPendingApproval, dispatchActivity, finalizeAssistantMessage, matchesStreamSession, noteReasoningProgress, presentApprovalRequest, takePendingTokens]);
 
   // Phase 4.2 — bind a canonical workspace through the native command and
   // confirm the native read-back. A rejected/malformed result is never a
@@ -2988,8 +3151,6 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     setPipelineStage('');
     turnHadResponseTextRef.current = false;
     setRecursionDepth(null);
-    setReasoningText('');
-    setShowReasoning(false);
     setAgentSteps([]);
     setShowAgents(true);
     setToolCalls([]);
@@ -3242,8 +3403,6 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     if (streamAbortRef.current !== controller) return;
     stopRequestedRef.current = true;
     clearPendingApproval();
-    setReasoningText('');
-    setShowReasoning(false);
     controller?.abort('Explicit Stop confirmed by the server');
   }, [activeSession, armSavedUserRowRetry, clearPendingApproval, dispatchStopRequest, sessionId, resetStopRequest, discardPendingTokens]);
 
@@ -3336,10 +3495,9 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     setError(null);
     setPipelineStage('');
     setRecursionDepth(null);
-    setReasoningText('');
-    setShowReasoning(false);
      setAgentSteps([]);
      setToolCalls([]);
+     setActivityByMessage({});
      resetActivityLedger();
      setTurnCost(null);
     setScopeNotice(null);
@@ -3516,12 +3674,13 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
     runRecordInFlight,
     retryRunRecord,
     activityFeed,
-    recursionDepth,
-    runMetrics,
-    scopeNotice,
+    activityByMessage,
     reasoningText,
     showReasoning,
     setShowReasoning,
+    recursionDepth,
+    runMetrics,
+    scopeNotice,
     sessionStats,
     selectedSessionId,
     // route

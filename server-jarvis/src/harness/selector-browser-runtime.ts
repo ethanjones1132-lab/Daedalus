@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -131,11 +131,7 @@ function findBrowserExecutable(): string | undefined {
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
   ] : ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
   for (const candidate of candidates) if (candidate && existsSync(candidate)) return candidate;
-  const command = process.platform === "win32" ? "where.exe" : "which";
-  const names = process.platform === "win32" ? ["msedge.exe", "chrome.exe"] : ["microsoft-edge", "google-chrome", "chromium"];
-  const found = spawnSync(command, names, { encoding: "utf8", windowsHide: true, timeout: 500 });
-  const first = found.status === 0 ? found.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean) : undefined;
-  return first && existsSync(first) ? first : undefined;
+  return undefined;
 }
 
 function contentType(filePath: string): string {
@@ -480,7 +476,9 @@ async function tryKeyboardInput(cdp: CdpSession, idleA: PageState, idleB: PageSt
 }
 
 function boundedError(value: unknown): string {
-  const firstLine = String(value ?? "Browser error").split(/\r?\n/, 1)[0]!.replace(/\s+/g, " ").trim();
+  const firstLine = String(value ?? "Browser error").split(/\r?\n/, 1)[0]!
+    .replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/gi, "[remote URL]")
+    .replace(/\s+/g, " ").trim();
   return Array.from(firstLine).slice(0, 180).join("");
 }
 
@@ -532,6 +530,7 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
       `--user-data-dir=${profile}`,
       "--remote-debugging-address=127.0.0.1",
       "--remote-debugging-port=0",
+      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
       "--headless=new",
       "--no-first-run",
       "--no-default-browser-check",
