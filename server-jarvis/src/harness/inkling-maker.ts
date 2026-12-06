@@ -1,3 +1,5 @@
+import { bufferLocalModelOutput, type LocalModelOutput } from "./local-model-output";
+export type { LocalModelOutput } from "./local-model-output";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { LlamaCppConfig } from "../config";
 import { directiveForModel } from "../orchestration/local-model-directives";
@@ -32,8 +34,44 @@ export function makerPlanningEffort(model: string): "medium" | "high" {
 /** Tools added here participate in the same grammar, validation and guard path. */
 export interface HarnessMakerTool {
   definition: ToolDefinition["function"];
-  execute(args: Record<string, unknown>): Promise<{ ok: boolean; output: string; errorCode?: string; path?: string }>;
+  execute(args: Record<string, unknown>, callId?: string): Promise<{
+    ok: boolean;
+    output: string;
+    errorCode?: string;
+    path?: string;
+    /** True only when this scoped call recorded a real file change. */
+    changed?: boolean;
+  }>;
 }
+
+/** Safe, structured activity from one local maker request. Never carries reasoning or raw tool output. */
+export type HarnessMakerActivityEvent =
+  | { type: "progress"; round: number; request: number; phase: "generating" | "reasoning"; elapsed_ms: number; generated_tokens?: number; output_chars?: number }
+  | { type: "message"; round: number; request: number; role: "assistant"; content: string; final: true }
+  | { type: "tool_started"; round: number; request: number; call_id: string; tool: string; target?: string }
+  | {
+    type: "tool_result";
+    round: number;
+    request: number;
+    call_id: string;
+    tool: string;
+    ok: boolean;
+    changed?: boolean;
+    target?: string;
+    summary: string;
+  }
+  | {
+    type: "usage";
+    round: number;
+    request: number;
+    model_id: string;
+    generated_tokens: number | null;
+    prefill_tokens: number | null;
+    cached_tokens: number | null;
+    decode_tokens_per_second: number | null;
+  };
+
+export type HarnessMakerActivityCallback = (event: HarnessMakerActivityEvent) => Promise<void> | void;
 
 type RefusalReason = "repeated_call" | "dead_tool" | "no_op" | "invalid_tool_call";
 
@@ -87,6 +125,9 @@ interface InklingMakerInput {
   signal: AbortSignal;
   tools: readonly HarnessMakerTool[];
   recordEvent: RecordMakerEvent;
+  /** Best-effort user-facing progress; receives no raw reasoning or tool output. */
+  onActivity?: HarnessMakerActivityCallback;
+  onModelOutput?: (snapshot: LocalModelOutput) => Promise<void> | void;
   request?: HarnessMakerRequest;
   appRunsChecks?: boolean;
   audit?: boolean;
@@ -95,7 +136,7 @@ interface InklingMakerInput {
   /** Holds one template mode and varies only the numerical budget. */
   profile?: MakerInferenceProfile;
   /** After a write lands, skip the next model reply once this time is reached. */
-  workDeadlineAt?: number;
+  workDeadlineAt?: number | (() => number);
   now?: () => number;
 }
 
@@ -124,6 +165,7 @@ function closedObject(properties: JsonObject, required = Object.keys(properties)
 }
 
 const MUTATING_TOOLS = new Set(["write_file", "edit_file", "multi_edit"]);
+const LARGE_WRITE_HISTORY_BYTES = 2_048;
 const WRITE_DENIALS = new Set(["approval_required", "approval_unavailable", "approval_rejected", "policy_denied"]);
 const BATCH_HUNK = closedObject({ old_string: { type: "string", minLength: 1 }, new_string: { type: "string" } });
 const MAX_BATCH_HUNKS = 12;
@@ -255,9 +297,162 @@ function modelEndpoint(baseUrl: string): URL {
 }
 
 interface Completion {
-  choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+  choices?: Array<{
+    finish_reason?: string;
+    message?: { content?: string; reasoning_content?: string; reasoning?: string };
+    delta?: { content?: string; reasoning?: string; reasoning_content?: string; thinking?: string };
+  }>;
   usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
   timings?: { prompt_n?: number; cache_n?: number; predicted_ms?: number; predicted_n?: number };
+}
+
+interface LocalDelta {
+  reasoning: boolean;
+  content: boolean;
+  outputChars: number;
+  generatedTokens?: number;
+  reasoningText?: string;
+  responseText?: string;
+}
+
+function isEventStream(response: Response): boolean {
+  return response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") === true;
+}
+
+/**
+ * Read OpenAI-compatible SSE while preserving the exact concatenated structured
+ * response. A Sessions observer can display text actually returned by the local backend.
+ */
+async function readStreamingCompletion(
+  response: Response,
+  signal: AbortSignal,
+  onDelta: (delta: LocalDelta) => Promise<void>,
+): Promise<Completion> {
+  const aggregate: Completion = { choices: [{ message: { content: "" } }] };
+  let content = "";
+  let sawChoice = false;
+  const applyFrame = async (frame: string) => {
+    const data = frame.split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).replace(/^ /, ""))
+      .join("\n").trim();
+    if (!data || data === "[DONE]") return;
+    const chunk = JSON.parse(data) as Completion;
+    const choice = chunk.choices?.[0];
+    if (choice) {
+      sawChoice = true;
+      const deltaContent = choice.delta?.content;
+      if (typeof deltaContent === "string") content += deltaContent;
+      else if (typeof choice.message?.content === "string") {
+        if (!content || choice.message.content.startsWith(content)) content = choice.message.content;
+        else if (!content.endsWith(choice.message.content)) content += choice.message.content;
+      }
+      if (choice.finish_reason !== undefined) aggregate.choices![0]!.finish_reason = choice.finish_reason;
+      const reasoningText = [choice.delta?.reasoning_content, choice.delta?.reasoning, choice.delta?.thinking]
+        .find((value) => typeof value === "string" && value.length > 0);
+      const reasoning = Boolean(reasoningText);
+      await onDelta({ reasoning, reasoningText, responseText: deltaContent, content: typeof deltaContent === "string" && deltaContent.length > 0,
+        outputChars: content.length, ...(chunk.timings?.predicted_n !== undefined ? { generatedTokens: chunk.timings.predicted_n } : {}) });
+    }
+    if (chunk.usage) aggregate.usage = chunk.usage;
+    if (chunk.timings) aggregate.timings = { ...aggregate.timings, ...chunk.timings };
+  };
+
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("llama.cpp returned an empty streaming response");
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      let boundary: RegExpExecArray | null;
+      while ((boundary = /\r?\n\r?\n/.exec(pending))) {
+        const frame = pending.slice(0, boundary.index);
+        pending = pending.slice(boundary.index + boundary[0].length);
+        await applyFrame(frame);
+      }
+      if (done) break;
+    }
+    if (pending.trim()) await applyFrame(pending);
+  } finally {
+    reader.releaseLock();
+  }
+  signal.throwIfAborted();
+  if (sawChoice) aggregate.choices![0]!.message = { content };
+  else aggregate.choices = [];
+  return aggregate;
+}
+
+async function readCompletion(
+  response: Response,
+  signal: AbortSignal,
+  onDelta: (delta: LocalDelta) => Promise<void>,
+): Promise<Completion> {
+  if (isEventStream(response)) return readStreamingCompletion(response, signal, onDelta);
+  const body = await response.text();
+  // Keep test seams and compatible local proxies that return a plain JSON body.
+  if (!body.trimStart().startsWith("data:")) {
+    const completion = JSON.parse(body) as Completion;
+    const msg = completion.choices?.[0]?.message;
+    if (msg) await onDelta({ reasoning: Boolean(msg.reasoning_content ?? msg.reasoning), content: Boolean(msg.content),
+      reasoningText: msg.reasoning_content ?? msg.reasoning, responseText: msg.content, outputChars: msg.content?.length ?? 0 });
+    return completion;
+  }
+  return readStreamingCompletion(new Response(body, { headers: { "content-type": "text/event-stream" } }), signal, onDelta);
+}
+
+function safeActivityTarget(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const raw = value.replace(/\\/g, "/").trim();
+  if (!raw || raw.startsWith("/") || /^[a-z]:\//i.test(raw) || raw.startsWith("~/")) return;
+  const parts = raw.split("/").filter((part) => part && part !== ".");
+  if (parts.some((part) => part === "..")) return;
+  const target = parts.join("/").slice(0, 200);
+  return target || undefined;
+}
+
+function boundedActivityText(value: string, maxChars = 1_500): string {
+  const text = value.replace(/\s+/g, " ").trim();
+  return Array.from(text).slice(0, maxChars).join("");
+}
+
+function toolActivitySummary(
+  name: string,
+  result: { ok: boolean; output: string; errorCode?: string; changed?: boolean },
+  target: string | undefined,
+  refusalReason?: RefusalReason,
+): string {
+  if (refusalReason) return `Tool call refused (${refusalReason}).`;
+  if (!result.ok) {
+    const detail = /not found|no match|does not match/i.test(result.output) && MUTATING_TOOLS.has(name)
+      ? "The edit could not match the current file." : /multiple matches|not unique|ambiguous/i.test(result.output)
+      ? "The edit matched more than one location." : undefined;
+    return detail ?? ("Tool failed" + (result.errorCode ? " (" + boundedActivityText(result.errorCode, 100) + ")" : "") + ".");
+  }
+  if (name === "list_directory") {
+    const count = result.output.match(/^(\d+) items? in /m)?.[1];
+    if (count) return Number(count) === 0 ? "Directory is empty." : "Listed " + count + " items.";
+  }
+
+  if (MUTATING_TOOLS.has(name) && result.changed === true) return `Changed ${target ?? "a project file"}.`;
+  if (MUTATING_TOOLS.has(name) && result.changed === false) return `No change was made${target ? ` to ${target}` : ""}.`;
+  return name === "read_file" ? (target ? "Read " + target + "." : "File read completed.") : "Tool completed successfully.";
+}
+
+function successfulLargeWriteReceipt(
+  name: string,
+  args: unknown,
+  result: { ok: boolean; changed?: boolean },
+  target: string | undefined,
+): string | undefined {
+  if (name !== "write_file" || !result.ok || result.changed !== true || !target || !isObject(args) || typeof args.content !== "string") {
+    return undefined;
+  }
+  const bytes = Buffer.byteLength(args.content, "utf8");
+  if (bytes <= LARGE_WRITE_HISTORY_BYTES) return undefined;
+  return `write_file saved ${target} (${bytes.toLocaleString("en-US")} bytes). The file is available to inspect with read_file; call read_file with path "${target}" to read its current contents.`;
 }
 
 function addMetric(total: number | null, value: number | undefined): number | null {
@@ -314,6 +509,42 @@ const REFUSAL_TEXT: Record<RefusalReason, string> = {
 
 export async function runInklingMaker(input: InklingMakerInput): Promise<InklingMakerResult> {
   const { backend, round, signal, tools, recordEvent, request = fetch } = input;
+  const emitActivity: HarnessMakerActivityCallback = async (event) => {
+    try { await input.onActivity?.(event); }
+    catch { /* Activity delivery must not change the maker's execution result. */ }
+  };
+  const startActivityRequest = async (requestNumber: number) => {
+    const started = performance.now();
+    let sawReasoning = false;
+    let resumedGeneration = false;
+    let lastUpdate = started;
+    const output = bufferLocalModelOutput(input.onModelOutput);
+    const progress = async (phase: "generating" | "reasoning", outputChars?: number, tokens?: number) => emitActivity({
+      ...(outputChars !== undefined ? { output_chars: outputChars } : {}),
+      ...(tokens !== undefined ? { generated_tokens: tokens } : {}),
+      type: "progress", round, request: requestNumber, phase,
+      elapsed_ms: Math.max(0, Math.round(performance.now() - started)),
+    });
+    await progress("generating");
+    return {
+      request: requestNumber,
+      flush: output.flush,
+      onDelta: async (delta: LocalDelta) => {
+        await output.push("reasoning", delta.reasoningText);
+        await output.push("response", delta.responseText);
+        if (delta.reasoning && !sawReasoning) {
+          sawReasoning = true;
+          await progress("reasoning");
+        } else if (delta.content && sawReasoning && !resumedGeneration) {
+          resumedGeneration = true;
+          await progress("generating");
+        } else if (performance.now() - lastUpdate >= 9000) {
+          lastUpdate = performance.now();
+          await progress(delta.reasoning ? "reasoning" : "generating", delta.outputChars, delta.generatedTokens);
+        }
+      },
+    };
+  };
   const startedAt = performance.now();
   const evidence: MakerRoundEvidence = {
     round, model_id: backend.model, cost_usd: 0, requests: 0, wall_ms: 0, generated_tokens: null, prefill_tokens: null,
@@ -351,10 +582,12 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
 
     if (input.profile) evidence.profile_id = input.profile.id;
     let retryFirstAction = false;
+    let truncatedActionCorrectionUsed = false;
     for (let step = 0; step < MAX_REQUESTS_PER_ROUND; step++) {
       signal.throwIfAborted();
       const clock = input.now ?? Date.now;
-      if (wroteThisRound && input.workDeadlineAt !== undefined && clock() >= input.workDeadlineAt) {
+      const workDeadline = typeof input.workDeadlineAt === "function" ? input.workDeadlineAt() : input.workDeadlineAt;
+      if (wroteThisRound && workDeadline !== undefined && clock() >= workDeadline) {
         evidence.outcome = "finished";
         const narrative = findings || "A write landed. The app is checking it before another reply.";
         evidence.report = narrative;
@@ -386,12 +619,13 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         : phase.reasoning;
       evidence.effort = effort;
       evidence.requests++;
+      let activityRequest = await startActivityRequest(evidence.requests);
       let response: Response | undefined;
       try {
         response = await request(endpoint, {
           method: "POST", headers: { "Content-Type": "application/json" }, signal, redirect: "error",
           body: JSON.stringify({
-            model: backend.model, messages, response_format: format, stream: false, cache_prompt: true,
+            model: backend.model, messages, response_format: format, stream: true, stream_options: { include_usage: true }, timings_per_token: true, cache_prompt: true,
             max_tokens: outputTokens, reasoning_budget_tokens: reasoningTokens, reasoning_effort: effort,
             chat_template_kwargs: { reasoning_effort: effort },
             temperature: 1, top_p: 1, top_k: 0, min_p: 0,
@@ -431,10 +665,11 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           };
         }
         evidence.requests++;
+        activityRequest = await startActivityRequest(evidence.requests);
         response = await request(endpoint, {
           method: "POST", headers: { "Content-Type": "application/json" }, signal, redirect: "error",
           body: JSON.stringify({
-            model: backend.model, messages, response_format: format, stream: false, cache_prompt: true,
+            model: backend.model, messages, response_format: format, stream: true, stream_options: { include_usage: true }, timings_per_token: true, cache_prompt: true,
             max_tokens: outputTokens, reasoning_budget_tokens: reasoningTokens, reasoning_effort: "high",
             chat_template_kwargs: { reasoning_effort: "high" },
             temperature: 1, top_p: 1, top_k: 0, min_p: 0,
@@ -449,10 +684,11 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           const legacyEffort = phase.effort === "medium" ? makerPlanningEffort(backend.model) : phase.effort;
           evidence.requests++;
           evidence.effort = legacyEffort;
+          activityRequest = await startActivityRequest(evidence.requests);
           response = await request(endpoint, {
             method: "POST", headers: { "Content-Type": "application/json" }, signal, redirect: "error",
             body: JSON.stringify({
-              model: backend.model, messages, response_format: format, stream: false, cache_prompt: true,
+              model: backend.model, messages, response_format: format, stream: true, stream_options: { include_usage: true }, timings_per_token: true, cache_prompt: true,
               max_tokens: phase.output, reasoning_budget_tokens: phase.reasoning, reasoning_effort: legacyEffort,
               chat_template_kwargs: { reasoning_effort: legacyEffort },
               temperature: 1, top_p: 1, top_k: 0, min_p: 0,
@@ -474,18 +710,29 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         };
       }
 
-      const completion = await response.json() as Completion;
+      const completion = await readCompletion(response, signal, activityRequest.onDelta).finally(activityRequest.flush);
       signal.throwIfAborted();
       const cached = completion.timings?.cache_n ?? completion.usage?.prompt_tokens_details?.cached_tokens;
       const promptTokens = completion.usage?.prompt_tokens;
+      const requestPrefillTokens = completion.timings?.prompt_n ??
+        (promptTokens != null && cached != null ? Math.max(0, promptTokens - cached) : null);
+      const requestDecodeRate = completion.timings?.predicted_ms && completion.timings.predicted_n != null
+        ? completion.timings.predicted_n * 1_000 / completion.timings.predicted_ms
+        : null;
       evidence.generated_tokens = addMetric(evidence.generated_tokens, completion.usage?.completion_tokens);
-      evidence.prefill_tokens = addMetric(evidence.prefill_tokens, completion.timings?.prompt_n ??
-        (promptTokens != null && cached != null ? Math.max(0, promptTokens - cached) : undefined));
+      evidence.prefill_tokens = addMetric(evidence.prefill_tokens, requestPrefillTokens ?? undefined);
       evidence.cached_tokens = addMetric(evidence.cached_tokens, cached);
       if (completion.timings?.predicted_ms && completion.timings.predicted_n != null) {
         decodeMs += completion.timings.predicted_ms;
         decodedTokens += completion.timings.predicted_n;
       }
+      await emitActivity({
+        type: "usage", round, request: activityRequest.request, model_id: backend.model,
+        generated_tokens: completion.usage?.completion_tokens ?? null,
+        prefill_tokens: requestPrefillTokens,
+        cached_tokens: cached ?? null,
+        decode_tokens_per_second: requestDecodeRate,
+      });
 
       const choice = completion.choices?.[0];
       retryFirstAction = compactFirstAction && choice?.finish_reason === "length";
@@ -494,14 +741,26 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       if (narrative !== undefined) {
         evidence.outcome = "finished";
         if (narrative.length > 0) evidence.report = Array.from(narrative).slice(0, 8_000).join("");
+        if (narrative.length > 0) await emitActivity({
+          type: "message", round, request: activityRequest.request, role: "assistant",
+          content: Array.from(narrative).slice(0, 8_000).join(""), final: true,
+        });
         return { ok: true, narrative };
       }
-      if (action) messages.push({ role: "assistant", content: JSON.stringify(action) });
+      let actionMessageIndex: number | undefined;
+      if (action) {
+        messages.push({ role: "assistant", content: JSON.stringify(action) });
+        actionMessageIndex = messages.length - 1;
+      }
       if (action?.action !== "tool_call") {
         evidence.invalid_replies++;
+        const boundedTruncationCorrection = !input.audit && step > 0 && choice?.finish_reason === "length" && !truncatedActionCorrectionUsed;
+        if (boundedTruncationCorrection) truncatedActionCorrectionUsed = true;
         messages.push({ role: "user", content: input.audit && action?.action === "finish"
           ? `The findings report is incomplete. ${AUDIT_FINISH}`
-          : "No complete maker action was returned. Send one complete JSON action." });
+          : boundedTruncationCorrection
+            ? "The previous response hit the output limit before a complete action arrived; no tool was run and no file changed. If you were trying to write a large file, return a smaller runnable slice first, then add remaining behavior in later actions. Make one complete JSON action now; do not repeat the oversized payload."
+            : "No complete maker action was returned. Send one complete JSON action." });
         continue;
       }
 
@@ -509,43 +768,77 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const tool = tools.find(({ definition }) => definition.name === action.tool);
       const name = tool?.definition.name ?? "unknown";
       const args = action.arguments;
+      const requestedTarget = safeActivityTarget(isObject(args) ? args.path : undefined);
+      const callId = crypto.randomUUID();
+      await emitActivity({
+        type: "tool_started", round, request: activityRequest.request, call_id: callId, tool: name,
+        ...(requestedTarget ? { target: requestedTarget } : {}),
+      });
       const extra = Object.keys(action).filter((key) => key !== "action" && key !== "tool" && key !== "arguments");
       const findingsOk = extra.length === 0 || (
         extra.length === 1 && extra[0] === "findings" && typeof action.findings === "string" && MUTATING_TOOLS.has(name)
       );
-      let result: { ok: boolean; output: string; errorCode?: string; path?: string };
+      let result: { ok: boolean; output: string; errorCode?: string; path?: string; changed?: boolean };
+      let toolRefusal: RefusalReason | undefined;
       if (!tool || !validArgs(args, tool.definition.parameters) || !findingsOk ||
         (name === "multi_edit" && !validBatchEdits(args.edits))) {
+        toolRefusal = "invalid_tool_call";
         result = refuse("invalid_tool_call");
       } else {
         evidence.valid_tool_calls++;
         if (typeof action.findings === "string" && action.findings.trim()) {
           findings = action.findings.trim().slice(0, 1_500);
+          if (MUTATING_TOOLS.has(name)) await emitActivity({
+            type: "message", round, request: activityRequest.request, role: "assistant",
+            content: boundedActivityText(findings), final: true,
+          });
         }
         const reason = refusal(guard, name, args);
-        if (reason) result = refuse(reason);
+        if (reason) {
+          toolRefusal = reason;
+          result = refuse(reason);
+        }
         else {
-          result = await tool.execute(args);
-          signal.throwIfAborted();
-          if (input.stopOnWriteDenial && !result.ok && result.errorCode && WRITE_DENIALS.has(result.errorCode) && MUTATING_TOOLS.has(name)) {
-            const block: WriteBlock = {
-              code: result.errorCode as WriteBlock["code"],
-              path: boundedPath(result.path ?? args.path),
-              reason: boundedDetail(result.output),
-            };
-            evidence.outcome = "error";
-            evidence.report = findings;
-            return {
-              ok: false,
-              errorCode: "write_denied",
-              failureDetail: block.reason,
-              ...(findings ? { narrative: findings } : {}),
-              writeBlock: block,
-            };
+          try { result = await tool.execute(args, callId); }
+          catch (error) {
+            await emitActivity({
+              type: "tool_result", round, request: activityRequest.request, call_id: callId, tool: name,
+              ok: false, ...(requestedTarget ? { target: requestedTarget } : {}),
+              summary: "Tool failed before returning a result.",
+            });
+            throw error;
           }
           if (!result.ok) guard.failures.set(name, (guard.failures.get(name) ?? 0) + 1);
           else if (MUTATING_TOOLS.has(name)) wroteThisRound = true;
         }
+      }
+      const resultTarget = safeActivityTarget(result.path) ?? requestedTarget;
+      const writeReceipt = successfulLargeWriteReceipt(name, args, result, resultTarget);
+      if (writeReceipt && actionMessageIndex !== undefined) {
+        messages[actionMessageIndex] = { role: "assistant", content: writeReceipt };
+      }
+      await emitActivity({
+        type: "tool_result", round, request: activityRequest.request, call_id: callId, tool: name, ok: result.ok,
+        ...(result.changed !== undefined ? { changed: result.changed } : {}),
+        ...(resultTarget ? { target: resultTarget } : {}),
+        summary: boundedActivityText(toolActivitySummary(name, result, resultTarget, toolRefusal), 500),
+      });
+      signal.throwIfAborted();
+      if (input.stopOnWriteDenial && !result.ok && result.errorCode && WRITE_DENIALS.has(result.errorCode) && MUTATING_TOOLS.has(name)) {
+        const block: WriteBlock = {
+          code: result.errorCode as WriteBlock["code"],
+          path: boundedPath(result.path ?? (isObject(args) ? args.path : undefined)),
+          reason: boundedDetail(result.output),
+        };
+        evidence.outcome = "error";
+        evidence.report = findings;
+        return {
+          ok: false,
+          errorCode: "write_denied",
+          failureDetail: block.reason,
+          ...(findings ? { narrative: findings } : {}),
+          writeBlock: block,
+        };
       }
       messages.push({ role: "user", content: JSON.stringify({ tool_result: name, ok: result.ok,
         output: compressToolOutput(

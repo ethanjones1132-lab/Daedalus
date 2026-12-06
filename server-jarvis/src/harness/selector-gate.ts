@@ -39,7 +39,7 @@ export interface RouteDecision {
   workId: string | null;
 }
 
-function isArtifactRequest(message: string): boolean {
+export function isArtifactRequest(message: string): boolean {
   return ARTIFACT_REQUEST.test(message);
 }
 
@@ -214,6 +214,16 @@ export function decideCompletion(input: CompletionInput): { ok: true } | { ok: f
   if (open.length > 0) {
     return { ok: false, refusal: `Still open: ${open.join("; ")}. Request complete was refused.` };
   }
+  if (input.wrote && input.readOnly) {
+    return { ok: false, refusal: "A read-only turn wrote a file. Request complete was refused." };
+  }
+  // A complete task contract may use a runtime verifier such as browser
+  // interaction when no command sensor applies. Its fresh receipts replace
+  // the command full-pass requirement only when the contract itself is green.
+  if (!input.requiredChecks && !input.failedSensor && input.contract?.terminal === "success" &&
+      (!input.artifact || input.artifact.verified)) {
+    return { ok: true };
+  }
   // A fresh read-back of the sole requested artifact is runtime evidence.
   // A maker's natural-language report need not repeat it in Done/Open syntax.
   if (input.deliverables.length === 0 && !input.fullPass && !input.artifact?.verified) {
@@ -221,9 +231,6 @@ export function decideCompletion(input: CompletionInput): { ok: true } | { ok: f
   }
   if (input.wrote && input.gaps.length > 0) {
     return { ok: false, refusal: `No check covers ${input.gaps.join("; ")}. Request complete was refused.` };
-  }
-  if (input.wrote && input.readOnly) {
-    return { ok: false, refusal: "A read-only turn wrote a file. Request complete was refused." };
   }
   if (!input.requiredChecks && !input.failedSensor) {
     if ((input.planning || input.readOnly) && !input.wrote) return { ok: true };

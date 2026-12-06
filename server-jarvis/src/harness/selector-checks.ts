@@ -2,6 +2,7 @@ import path from "node:path";
 import { getHarnessCommand } from "./commands";
 import { validateManifest, type HarnessManifest, type HarnessSensor, type HarnessTemplateFamily } from "./manifest";
 import { wantsChecks } from "./selector-gate";
+import { deriveBrowserContract } from "./selector-contract";
 
 export interface WorkspaceFiles {
   has(relativePath: string): boolean;
@@ -38,6 +39,7 @@ export function buildCheckPlan(root: string, message: string, files: WorkspaceFi
     }
   }
   const explicitlyChecks = wantsChecks(message);
+  const browserDeliverable = !readOnly && !artifactPath && deriveBrowserContract(message) !== undefined;
   const skipAuditChecks = readOnly && /\b(?:only read|read only|static audit|no\s+(?:tests|commands|execution))\b|\b(?:do not|don't|without)\s+(?:run(?:ning)?|execut(?:e|ing))\b/i.test(message);
   const includeSensors = !artifactPath && !skipAuditChecks && (!readOnly || explicitlyChecks);
   const sensors: HarnessSensor[] = [];
@@ -47,7 +49,7 @@ export function buildCheckPlan(root: string, message: string, files: WorkspaceFi
     if (families.has("python")) {
       sensors.push(commandSensor("python_unittest", "Python unittest must pass with at least one executed test."));
     }
-    if (families.size === 0) gaps.push("this workspace has no supported check");
+    if (families.size === 0 && !browserDeliverable) gaps.push("this workspace has no supported check");
   }
   if (audit && !includeSensors && !skipAuditChecks && families.has("python") &&
     files.files().some((file) => /^test[^/]*\.py$/i.test(file) ||

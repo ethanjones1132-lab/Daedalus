@@ -4356,6 +4356,7 @@ pub fn run() {
             compact_session_db,
             update_token_count,
             append_message,
+            open_session_html,
             memory_list,
             memory_read,
             memory_save,

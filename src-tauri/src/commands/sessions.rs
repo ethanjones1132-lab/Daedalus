@@ -289,6 +289,7 @@ pub fn persist_terminal_run(
         cancelled_reason,
         partial_output,
         None,
+        None,
     )
 }
 
@@ -315,6 +316,7 @@ pub fn persist_terminal_run_at(
         tool_count,
         cancelled_reason,
         partial_output,
+        None,
         None,
     )
 }
@@ -356,6 +358,7 @@ pub fn persist_goal_terminal_run(
         cancelled_reason,
         partial_output,
         goal_id,
+        None,
     )
 }
 
@@ -385,6 +388,7 @@ pub fn persist_goal_terminal_run_at(
         cancelled_reason,
         partial_output,
         goal_id,
+        None,
     )
 }
 
@@ -400,6 +404,7 @@ fn persist_terminal_run_conn(
     cancelled_reason: Option<&str>,
     partial_output: Option<&str>,
     goal_id: Option<&str>,
+    started_at: Option<&str>,
 ) -> Result<SessionRunRecord, String> {
     if !matches!(
         outcome,
@@ -436,8 +441,8 @@ fn persist_terminal_run_conn(
     }
     conn.execute(
         "INSERT INTO session_runs
-         (run_id, session_id, outcome, selected_model, token_count, tool_count, cancelled_reason, partial_output, goal_id, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+         (run_id, session_id, outcome, selected_model, token_count, tool_count, cancelled_reason, partial_output, goal_id, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',?), strftime('%Y-%m-%dT%H:%M:%fZ','now')), strftime('%Y-%m-%dT%H:%M:%fZ','now'))
          ON CONFLICT(run_id) DO UPDATE SET
            outcome=excluded.outcome, selected_model=excluded.selected_model,
            token_count=excluded.token_count, tool_count=excluded.tool_count,
@@ -446,7 +451,7 @@ fn persist_terminal_run_conn(
            finished_at=excluded.finished_at",
         rusqlite::params![
             run_id, session_id, outcome, selected_model, token_count.max(0), tool_count.max(0),
-            cancelled_reason, partial_output, goal_id,
+            cancelled_reason, partial_output, goal_id, started_at,
         ],
     )
     .map_err(|e| format!("Failed to persist terminal session run: {e}"))?;
@@ -650,9 +655,11 @@ pub fn record_terminal_run(
     tool_count: i64,
     cancelled_reason: Option<String>,
     partial_output: Option<String>,
+    started_at: Option<String>,
 ) -> Result<SessionRunRecord, String> {
-    persist_terminal_run(
-        &db,
+    let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+    persist_terminal_run_conn(
+        &conn,
         &session_id,
         &run_id,
         &outcome,
@@ -661,6 +668,8 @@ pub fn record_terminal_run(
         tool_count,
         cancelled_reason.as_deref(),
         partial_output.as_deref(),
+        None,
+        started_at.as_deref(),
     )
 }
 
@@ -682,6 +691,7 @@ pub fn record_goal_terminal_run(
     tool_count: i64,
     cancelled_reason: Option<String>,
     partial_output: Option<String>,
+    started_at: Option<String>,
     binding_id: Option<String>,
 ) -> Result<SessionRunRecord, String> {
     let goal_id = match binding_id.as_deref().map(str::trim) {
@@ -695,8 +705,9 @@ pub fn record_goal_terminal_run(
             .map_err(|error| error.message)?
         }
     };
-    persist_goal_terminal_run(
-        &db,
+    let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+    persist_terminal_run_conn(
+        &conn,
         &session_id,
         &run_id,
         &outcome,
@@ -706,6 +717,7 @@ pub fn record_goal_terminal_run(
         cancelled_reason.as_deref(),
         partial_output.as_deref(),
         goal_id.as_deref(),
+        started_at.as_deref(),
     )
 }
 
@@ -974,6 +986,36 @@ pub fn insert_message_row_conn(
     tokens: i64,
     memory_turn_id: Option<&str>,
 ) -> Result<String, String> {
+    insert_message_with_activity(
+        conn,
+        session_id,
+        role,
+        content,
+        tokens,
+        memory_turn_id,
+        None,
+    )
+}
+
+fn insert_message_with_activity(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    role: &str,
+    content: &str,
+    tokens: i64,
+    memory_turn_id: Option<&str>,
+    tool_calls: Option<&str>,
+) -> Result<String, String> {
+    if let Some(activity) = tool_calls {
+        if role != "assistant" || activity.len() > 524288 {
+            return Err("Invalid assistant activity envelope".to_owned());
+        }
+        let envelope: serde_json::Value = serde_json::from_str(activity)
+            .map_err(|_| "Invalid assistant activity JSON".to_owned())?;
+        if envelope["version"].as_u64() != Some(1) || !envelope["activity"].is_array() {
+            return Err("Unsupported assistant activity envelope".to_owned());
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     let tx = conn
@@ -1013,8 +1055,8 @@ pub fn insert_message_row_conn(
         }
 
         tx.execute(
-            "INSERT INTO messages (id, session_id, role, content, tokens, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            rusqlite::params![&id, session_id, role, content, tokens, &now],
+            "INSERT INTO messages (id, session_id, role, content, tokens, created_at, tool_calls) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![&id, session_id, role, content, tokens, &now, tool_calls],
         )
         .map_err(|e| format!("Failed to insert message: {}", e))?;
         tx.execute(
@@ -1046,8 +1088,8 @@ pub fn insert_message_row_conn(
     }
 
     tx.execute(
-        "INSERT INTO messages (id, session_id, role, content, tokens, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        rusqlite::params![&id, session_id, role, content, tokens, &now],
+        "INSERT INTO messages (id, session_id, role, content, tokens, created_at, tool_calls) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        rusqlite::params![&id, session_id, role, content, tokens, &now, tool_calls],
     )
     .map_err(|e| format!("Failed to insert message: {}", e))?;
     tx.execute(
@@ -1061,6 +1103,59 @@ pub fn insert_message_row_conn(
     Ok(id)
 }
 
+/// Open a local browser deliverable using the Session's native workspace binding.
+#[tauri::command]
+pub fn open_session_html(
+    app: tauri::AppHandle,
+    db: State<AppDb>,
+    session_id: String,
+    relative_path: String,
+) -> Result<(), String> {
+    use std::path::{Component, Path};
+    use tauri_plugin_shell::ShellExt;
+    let root: Option<String> = db
+        .conn
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .query_row(
+            "SELECT project_root FROM sessions WHERE id = ?",
+            [session_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let root = root.ok_or_else(|| "Bind this Session to a workspace first.".to_string())?;
+    let relative = Path::new(&relative_path);
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        || relative_path.contains(':')
+        || !relative
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("html"))
+    {
+        return Err("Choose a workspace-relative HTML file.".into());
+    }
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let entry = std::fs::canonicalize(root.join(relative)).map_err(|e| e.to_string())?;
+    if !entry.starts_with(&root)
+        || !entry.is_file()
+        || !entry
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("html"))
+    {
+        return Err("The HTML entry must be a file in this workspace.".into());
+    }
+    let url =
+        tauri::Url::from_file_path(entry).map_err(|_| "Invalid local HTML path".to_string())?;
+    if url.host_str().is_some() {
+        return Err("A local HTML file is required.".into());
+    }
+    #[allow(deprecated)]
+    app.shell()
+        .open(url.as_str(), None)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn append_message(
     db: State<AppDb>,
@@ -1069,15 +1164,17 @@ pub fn append_message(
     content: String,
     tokens: Option<i64>,
     memory_turn_id: Option<String>,
+    tool_calls: Option<String>,
 ) -> Result<String, String> {
     let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
-    insert_message_row_conn(
+    insert_message_with_activity(
         &conn,
         &session_id,
         &role,
         &content,
         tokens.unwrap_or(0),
         memory_turn_id.as_deref(),
+        tool_calls.as_deref(),
     )
 }
 
@@ -1190,6 +1287,55 @@ mod tests {
         assert_eq!(history[0]["role"], "user");
         assert_eq!(history[0]["content"], "hello");
         assert_eq!(history[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn selector_transcript_and_elapsed_time_survive_history_reload() {
+        let db = mem_db();
+        let session = create_session_row(&db, None, None, None, None).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let activity = r#"{"version":1,"activity":[{"kind":"tool","label":"read_file"}]}"#;
+        let id = insert_message_with_activity(
+            &conn,
+            &session.id,
+            "assistant",
+            "Missing game.js",
+            0,
+            None,
+            Some(activity),
+        )
+        .unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT tool_calls FROM messages WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, activity);
+        let started = "2026-12-06T17:00:00.000Z";
+        persist_terminal_run_conn(
+            &conn,
+            &session.id,
+            "selector-1",
+            "partial",
+            Some("qwen"),
+            5482,
+            7,
+            None,
+            Some("Missing game.js"),
+            None,
+            Some(started),
+        )
+        .unwrap();
+        let stored_start: String = conn
+            .query_row(
+                "SELECT started_at FROM session_runs WHERE run_id = 'selector-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_start, started);
     }
 
     #[test]

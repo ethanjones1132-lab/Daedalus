@@ -7,7 +7,7 @@ import { serverStateDbPath } from "./store";
 const JOURNAL_VERSION = 1;
 const SUMMARY_LIMIT = 500;
 
-export type JournalKind = "intent" | "effect" | "check" | "finding" | "denial" | "conflict";
+export type JournalKind = "intent" | "effect" | "check" | "finding" | "denial" | "conflict" | "maker_activity";
 
 export interface JournalEvent {
   eventKey: string;
@@ -39,6 +39,12 @@ export interface JournalCheckpoint {
   findings: string[];
   denials: Array<Record<string, unknown>>;
   conflicts: Array<Record<string, unknown>>;
+  makerActivity: {
+    toolCalls: number;
+    requests: number;
+    promptTokens: number | null;
+    completionTokens: number | null;
+  };
 }
 
 interface StoredEvent {
@@ -175,6 +181,9 @@ export function recoverUnfinishedWork(sessionId: string, workspace: string, dbPa
        ORDER BY seq DESC LIMIT 1`,
     ).get(sessionId) as { work_id: string; objective: string; workspace: string } | null;
     if (!row || !sameWorkspace(row.workspace, workspace)) return undefined;
+    const saved = db.query("SELECT payload_json FROM selector_work_handoff WHERE work_id = ? AND session_id = ?")
+      .get(row.work_id, sessionId) as { payload_json: string } | null;
+    if (saved && (JSON.parse(saved.payload_json) as WorkHandoff).stopReason === "success") return undefined;
     return { workId: row.work_id, objective: row.objective, workspace: row.workspace };
   } finally {
     db.close();
@@ -200,7 +209,8 @@ export interface WorkHandoff {
   endedAt?: string;
   model?: string;
   toolCount?: number;
-  tokenUsage: { prompt: number; completion: number } | "unavailable";
+  modelRequestCount?: number;
+  tokenUsage: { prompt: number | null; completion: number | null } | "unavailable";
   missing: string[];
   unverified: string[];
 }
@@ -271,12 +281,15 @@ export function resumeWorkWrite(input: {
 export function projectWorkHandoff(handoff: WorkHandoff): { journal: string; nativeMessage: string; rendered: string } {
   const usage = handoff.tokenUsage === "unavailable"
     ? "Token usage: unavailable."
-    : `Token usage: prompt ${handoff.tokenUsage.prompt}, completion ${handoff.tokenUsage.completion}.`;
+    : `Token usage: prompt ${handoff.tokenUsage.prompt ?? "unavailable"}, completion ${handoff.tokenUsage.completion ?? "unavailable"}.`;
   const rendered = [
     `Stopped: ${handoff.stopReason}.`,
     `Completed files: ${handoff.observed.map((file) => file.path).join(", ") || "none"}.`,
     handoff.missing.length > 0 ? `Missing: ${handoff.missing.join(", ")}.` : "",
     handoff.unverified.length > 0 ? `Unverified: ${handoff.unverified.join(", ")}.` : "",
+    handoff.lastCheck ? `Last check: ${handoff.lastCheck}.` : "",
+    `Model requests: ${handoff.modelRequestCount ?? 0}.`,
+    `Tool calls: ${handoff.toolCount ?? 0}.`,
     `Next: ${handoff.nextAction}`,
     usage,
   ].filter(Boolean).join("\n");
@@ -361,6 +374,7 @@ class BoundJournal implements TurnJournal {
     const findings: string[] = [];
     const denials: Array<Record<string, unknown>> = [];
     const conflicts: Array<Record<string, unknown>> = [];
+    const makerActivity = { toolCalls: new Set<string>(), requests: new Set<string>(), promptTokens: 0, completionTokens: 0, sawPrompt: false, sawCompletion: false };
     for (const row of rows) {
       if (row.kind === "intent") intents.push(intentFrom(row.payload));
       else if (row.kind === "effect") effects.push(effectFrom(row.payload));
@@ -368,6 +382,22 @@ class BoundJournal implements TurnJournal {
       else if (row.kind === "finding" && typeof row.payload.text === "string") findings.push(row.payload.text);
       else if (row.kind === "denial") denials.push(row.payload);
       else if (row.kind === "conflict") conflicts.push(row.payload);
+      else if (row.kind === "maker_activity") {
+        if (row.payload.activityType === "tool_started" && typeof row.payload.callId === "string") {
+          makerActivity.toolCalls.add(`${row.payload.round}:${row.payload.request}:${row.payload.callId}`);
+        }
+        if (row.payload.activityType === "usage" && typeof row.payload.requestKey === "string") {
+          makerActivity.requests.add(row.payload.requestKey);
+          if (typeof row.payload.inputCount === "number" && Number.isFinite(row.payload.inputCount)) {
+            makerActivity.promptTokens += row.payload.inputCount;
+            makerActivity.sawPrompt = true;
+          }
+          if (typeof row.payload.completionCount === "number" && Number.isFinite(row.payload.completionCount)) {
+            makerActivity.completionTokens += row.payload.completionCount;
+            makerActivity.sawCompletion = true;
+          }
+        }
+      }
     }
     return {
       sessionId: this.sessionId,
@@ -379,6 +409,12 @@ class BoundJournal implements TurnJournal {
       findings,
       denials,
       conflicts,
+      makerActivity: {
+        toolCalls: makerActivity.toolCalls.size,
+        requests: makerActivity.requests.size,
+        promptTokens: makerActivity.sawPrompt ? makerActivity.promptTokens : null,
+        completionTokens: makerActivity.sawCompletion ? makerActivity.completionTokens : null,
+      },
     };
   }
 

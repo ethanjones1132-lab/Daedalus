@@ -1,0 +1,117 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { fingerprintTextFiles, runBrowserInteractionVerifier } from "./selector-verify";
+import { runSelectorLoop } from "./selector-loop";
+import { deriveContract } from "./selector-contract";
+
+const workingPage = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Interaction proof</title></head>
+<body><main><h1>Counter</h1><button id="start">Start</button><output id="state">Idle</output></main>
+<script>document.querySelector('#start').addEventListener('click', () => { document.querySelector('#state').textContent = 'Running'; });</script>
+</body></html>`;
+
+const brokenPage = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Inert control</title></head>
+<body><main><h1>Counter</h1><button id="start" onclick="">Start</button><output id="state">Idle</output></main></body></html>`;
+
+const errorPage = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Page error</title></head>
+<body><main><h1>Counter</h1><button id="start">Start</button><output id="state">Idle</output></main>
+<script>throw new Error('intentional-page-error');</script></body></html>`;
+
+describe("isolated browser runtime verifier", () => {
+  test("a missing browser leaves both browser requirements explicitly unverified", async () => {
+    const files = [{ path: "index.html", text: workingPage }];
+    const receipts = await runBrowserInteractionVerifier({
+      files,
+      fingerprint: fingerprintTextFiles(files),
+      budgetMs: 2_000,
+      browserPath: path.join(tmpdir(), `jarvis-no-browser-${randomUUID()}.exe`),
+    });
+    expect(receipts.entry).toMatchObject({ verifierId: "browser_entry", outcome: "missing", fresh: false });
+    expect(receipts.interaction).toMatchObject({ verifierId: "browser_interaction", outcome: "missing", fresh: false });
+    expect(receipts.interaction.evidenceRef).toContain("No installed Edge or Chromium");
+  });
+
+  test.skipIf(!hasInstalledBrowser())("a real isolated browser accepts a visible click change and rejects an inert control", async () => {
+    const workingFiles = [{ path: "index.html", text: workingPage }];
+    const working = await runBrowserInteractionVerifier({
+      files: workingFiles,
+      fingerprint: fingerprintTextFiles(workingFiles),
+      budgetMs: 12_000,
+    });
+    expect(working.entry).toMatchObject({ verifierId: "browser_entry", outcome: "pass", fresh: true });
+    expect(working.entry.evidenceRef).toContain("Loaded index.html");
+    expect(working.interaction).toMatchObject({ verifierId: "browser_interaction", outcome: "pass", fresh: true });
+    expect(working.interaction.evidenceRef).toContain("input changed the visible page state");
+
+    const brokenFiles = [{ path: "index.html", text: brokenPage }];
+    const broken = await runBrowserInteractionVerifier({
+      files: brokenFiles,
+      fingerprint: fingerprintTextFiles(brokenFiles),
+      budgetMs: 12_000,
+    });
+    expect(broken.entry.outcome).toBe("pass");
+    expect(broken.interaction.outcome).toBe("fail");
+    expect(broken.interaction.evidenceRef).toContain("No visible page state changed");
+  }, 30_000);
+
+  test.skipIf(!hasInstalledBrowser())("page exceptions are captured in the runtime receipt", async () => {
+    const files = [{ path: "index.html", text: errorPage }];
+    const receipts = await runBrowserInteractionVerifier({
+      files,
+      fingerprint: fingerprintTextFiles(files),
+      budgetMs: 12_000,
+    });
+    expect(receipts.entry.outcome).toBe("pass");
+    expect(receipts.interaction.outcome).toBe("fail");
+    expect(receipts.interaction.evidenceRef).toContain("Browser captured a page error");
+    expect(receipts.interaction.evidenceRef).toContain("intentional-page-error");
+  }, 20_000);
+
+  test("selector emits browser check progress and an explicit missing receipt", async () => {
+    let choices = 0;
+    const checks: string[] = [];
+    const request = "Create a browser game with working controls";
+    const result = await runSelectorLoop({
+      request,
+      readOnly: false,
+      planning: false,
+      gaps: [],
+      requiredIds: [],
+      contract: deriveContract({ request, audit: false, readOnly: false, requiredVerifierIds: [] }),
+      browserFiles: () => [],
+      onCheck: (line) => { checks.push(line); },
+      deadlineAt: Date.now() + 180_000,
+      signal: new AbortController().signal,
+      choose: async () => JSON.stringify({ choice: choices++ === 0 ? "worker" : "request_complete" }),
+      runAttachment: async () => ({
+        harnessId: "worker", run_id: "test-run", stop_reason: "passed", rounds: 1,
+        narrative: "Done D1: created the browser entry.", written_paths: ["index.html"],
+      }),
+    });
+
+    expect(result.subtype).toBe("partial");
+    expect(checks.some((line) => line.includes("Browser interaction · running"))).toBe(true);
+    expect(checks.some((line) => line.includes("Browser entry · missing · No index.html entry"))).toBe(true);
+    expect(checks.some((line) => line.includes("Browser interaction · missing · No index.html entry"))).toBe(true);
+  });
+});
+
+function hasInstalledBrowser(): boolean {
+  const windows = [
+    path.join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "Microsoft", "Edge", "Application", "msedge.exe"),
+    path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Microsoft", "Edge", "Application", "msedge.exe"),
+    path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Google", "Chrome", "Application", "chrome.exe"),
+    path.join(process.env.LOCALAPPDATA ?? "", "Microsoft", "Edge", "Application", "msedge.exe"),
+    path.join(process.env.LOCALAPPDATA ?? "", "Google", "Chrome", "Application", "chrome.exe"),
+  ];
+  const other = process.platform === "darwin" ? [
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ] : ["/usr/bin/microsoft-edge", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
+  return [...windows, ...other].some((candidate) => existsSync(candidate));
+}

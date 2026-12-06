@@ -83,11 +83,11 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
   const tools = runtime.listTools().filter(({ function: { name } }) => allowed.has(name))
     .map(({ function: definition }): HarnessMakerTool => ({
       definition,
-      execute: async (args) => {
+      execute: async (args, callId) => {
         if (readOnly && MUTATING_PROJECT_TOOLS.has(definition.name)) {
           return { ok: false, output: `${definition.name} is not available to a read-only harness round.` };
         }
-        const reportedPath = MUTATING_PROJECT_TOOLS.has(definition.name) ? workspaceRelative(projectRoot, args.path) : undefined;
+        const reportedPath = workspaceRelative(projectRoot, args.path);
         if (MUTATING_PROJECT_TOOLS.has(definition.name) && isScratchProbePath(args)) {
           return {
             ok: false,
@@ -96,12 +96,13 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
         }
         const previousEffects = ctx.write_effects?.length ?? 0;
         wholeFileRead = undefined;
-        const result = await runtime.execute({ id: crypto.randomUUID(), name: definition.name, arguments: args }, ctx);
+        const result = await runtime.execute({ id: callId ?? crypto.randomUUID(), name: definition.name, arguments: args }, ctx);
         const output = toolResultModelText(result);
         if (!result.is_error && wholeFileRead && output.length <= MAKER_TOOL_OUTPUT_MAX_CHARS) {
           input.onFileEvidence?.("read", wholeFileRead);
         }
-        for (const effect of ctx.write_effects?.slice(previousEffects) ?? []) {
+        const writeEffects = ctx.write_effects?.slice(previousEffects) ?? [];
+        for (const effect of writeEffects) {
           if (effect.changed) {
             input.onMutation?.(path.relative(projectRoot, effect.path).replace(/\\/g, "/"));
             input.onFileEvidence?.("write", effect.after);
@@ -112,6 +113,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
           output,
           ...(result.error_code ? { errorCode: result.error_code } : {}),
           ...(reportedPath ? { path: reportedPath } : {}),
+          ...(MUTATING_PROJECT_TOOLS.has(definition.name) ? { changed: writeEffects.some((effect) => effect.changed) } : {}),
         };
       },
     }));

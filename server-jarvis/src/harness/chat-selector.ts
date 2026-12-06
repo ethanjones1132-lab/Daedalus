@@ -1,17 +1,18 @@
-import { existsSync, readdirSync, readFileSync, type Dirent } from "node:fs";
+import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync, type Dirent } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { fingerprintFile, type ContentFingerprint } from "../orchestration/content-fingerprint";
 import type { HarnessControllerInput, HarnessMakerInput, HarnessSensorBatch } from "./controller";
 import { runEngine } from "./engine";
-import { isAuditTurn, isPlanningRequest, isReadOnlyTurn } from "./selector-gate";
+import { isArtifactRequest, isAuditTurn, isPlanningRequest, isReadOnlyTurn } from "./selector-gate";
 import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import { runSelectorLoop, type SelectorLoopResult } from "./selector-loop";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { createTurnJournal, projectWorkHandoff, recordWorkHandoff, type TurnJournal } from "./selector-checkpoints";
-import { deriveContract } from "./selector-contract";
+import { deriveBrowserContract, deriveContract, missingBrowserDependencies } from "./selector-contract";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
 import { HarnessStore, serverStateDbPath } from "./store";
+import type { HarnessMakerActivityEvent } from "./inkling-maker";
 
 export interface ChatSelectorInput {
   workspace: string;
@@ -25,6 +26,11 @@ export interface ChatSelectorInput {
   sensors: HarnessControllerInput["sensors"];
   runMaker: HarnessControllerInput["runMaker"];
   requestApproval?: HarnessMakerInput["requestApproval"];
+  onActivity?: HarnessMakerInput["onActivity"];
+  onModelOutput?: HarnessMakerInput["onModelOutput"];
+  onSelectorUsage?: import("./selector-model").ChoiceRequest["onUsage"];
+  onArtifact?: (relativePath: string) => Promise<void> | void;
+  onCheck?: (line: string) => Promise<void> | void;
   onProgress?: (line: string) => Promise<void> | void;
   files?: WorkspaceFiles;
   fetch?: typeof fetch;
@@ -40,6 +46,8 @@ export interface ChatSelectorInput {
     objective: string;
     model: string;
     startedAt: string;
+    /** Optional isolated durable store for recovery/tests; defaults to the server journal. */
+    dbPath?: string;
   };
 }
 
@@ -47,8 +55,13 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   const flags = resolveSelectorFlags(input.flags);
   const audit = isAuditTurn(input.message) && !isPlanningRequest(input.message);
   const readOnly = input.readOnly ?? isReadOnlyTurn(input.message);
-  const plan = buildCheckPlan(input.workspace, input.message, input.files ?? diskFiles(input.workspace), readOnly, audit);
+  const files = input.files ?? diskFiles(input.workspace);
+  const plan = buildCheckPlan(input.workspace, input.message, files, readOnly, audit);
+  const newWorkspaceBuild = !readOnly && !audit && !isPlanningRequest(input.message) && isArtifactRequest(input.message) && files.files().length === 0;
+  let startWithWorker = newWorkspaceBuild;
   const checkAudit = audit && plan.manifest.sensors.length > 0;
+  let attachmentCount = 0;
+  let selectorCalls = 0;
   let auditBatch: HarnessSensorBatch | undefined;
   const artifact = plan.artifactPath ? artifactEvidence(input.workspace, plan.artifactPath) : undefined;
   const reads: string[] = [];
@@ -73,6 +86,12 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     requiredIds: plan.requiredIds,
     ...(artifact ? { artifact } : {}),
     ...(contract ? { contract } : {}),
+    ...(contract?.requirements.some((item) => item.verifierIds.includes("browser_interaction")) ? {
+      browserFiles: () => input.files ? input.files.files().slice(0, 500).flatMap((file) => {
+        const text = input.files?.read(file);
+        return typeof text === "string" && text.length <= 200_000 ? [{ path: file, text }] : [];
+      }) : diskBrowserFiles(input.workspace),
+    } : {}),
     provenBasenames: () => [...proven],
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
@@ -80,31 +99,66 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}),
     ...(input.now ? { now: input.now } : {}),
     signal: input.signal,
+    onCheck: async (summary: string) => {
+      journal?.record({ kind: "check", eventKey: "browser:" + attachmentCount + ":" + summary, payload: { summary } });
+      await input.onCheck?.(summary);
+    },
     ...(input.onProgress ? { onProgress: input.onProgress } : {}),
-    choose: (snapshot, allowed) => requestHarnessChoice({
+    choose: async (snapshot, allowed) => {
+      if (startWithWorker && allowed.includes("worker")) {
+        startWithWorker = false;
+        await input.onProgress?.("New workspace build · starting worker");
+        return JSON.stringify({ choice: "worker" });
+      }
+      return requestHarnessChoice({
       url: choiceUrl(input.baseUrl),
       model: input.model,
       system: SELECTOR_SYSTEM,
+      onUsage: async (usage) => {
+        const requestKey = "selector:" + ++selectorCalls;
+        journal?.record({ kind: "maker_activity", eventKey: requestKey, payload: {
+          activityType: "usage", requestKey, inputCount: usage.prompt, completionCount: usage.completion,
+        } });
+        await input.onSelectorUsage?.(usage);
+      },
       snapshot,
       allowed,
       signal: input.signal,
       ...(flags.fusedFirstAction ? { fusedFirstAction: true } : {}),
       ...(input.fetch ? { fetch: input.fetch } : {}),
-    }),
+      });
+    },
     runAttachment: async (harnessId, brief) => {
       const deadlineAt = input.liveDeadlineAt?.() ?? input.deadlineAt;
       const remaining = Math.max(1, deadlineAt - (input.now ?? Date.now)());
+      const attachment = ++attachmentCount;
+      const recordCheck = async (summary: string): Promise<void> => {
+        journal?.record({ kind: "check", eventKey: `check:${attachment}:${summary}`, payload: { summary } });
+        await input.onCheck?.(summary);
+      };
       const result = await runEngine({
         manifest: plan.manifest,
         store: new HarnessStore({ dbPath: ":memory:" }),
         admission: { acquire: async () => ({ release() {} }) },
-        sensors: checkAudit ? async (request) => auditBatch ??= await input.sensors(request) : input.sensors,
+        sensors: async (request) => {
+          if (checkAudit && auditBatch) return auditBatch;
+          if (plan.manifest.sensors.length) await recordCheck("Running " + plan.manifest.sensors.map(sensor => sensor.id).join(", "));
+          const batch = await input.sensors(request);
+          if (checkAudit) auditBatch = batch;
+          for (const sensor of batch.sensors) await recordCheck(sensor.sensor_id + " · " + sensor.status);
+          return batch;
+        },
         runMaker: (makerInput) => input.runMaker({
           ...makerInput,
           chat_authority: true,
+          ...(input.onModelOutput ? { onModelOutput: input.onModelOutput } : {}),
           ...(flags.stableCache ? { stableCache: true } : { stableCache: false }),
           ...(flags.readBundle ? { readBundle: true } : {}),
-          ...(reserve !== undefined ? { workDeadlineAt: deadlineAt - reserve } : {}),
+          ...(reserve !== undefined ? { workDeadlineAt: () => (input.liveDeadlineAt?.() ?? deadlineAt) - reserve } : {}),
+          onActivity: async (event) => {
+            await input.onActivity?.(event);
+            recordMakerActivity(journal, event, attachment);
+          },
           onWriteIntent: (intent) => {
             journal?.record({
               kind: "intent",
@@ -139,7 +193,11 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           ...(input.requestApproval ? { requestApproval: input.requestApproval } : {}),
         }),
         runChecker: async () => { throw new Error("selector does not run a checker"); },
-        briefValues: { task: brief },
+        briefValues: { task: newWorkspaceBuild && attachment === 1
+          ? [brief, "This is an empty workspace. Write the usable entry point first. Put implementation and presentation into that first runnable slice; add supporting files only when the deliverable needs them.",
+            contract?.requirements.some(item => item.id === "R-entry")
+              ? "The harness has already checked that this workspace is empty. Start with write_file for index.html containing a complete usable interaction and its styling. Use local classic scripts or inline the behavior and styling so opening the file works offline. A package manifest, development server, and build step are unnecessary unless the user requested them." : ""].filter(Boolean).join("\n")
+          : brief },
         initial: { id: harnessId },
         singleAttachment: true,
         ...(audit ? { audit: true } : {}),
@@ -166,7 +224,15 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       return { ...result, harnessId, reads: [...new Set(reads)] };
     },
     });
-    const text = withLandedChanges(selected.text, journal);
+    let text = withLandedChanges(selected.text, journal);
+    if (selected.subtype === "success" && contract?.requirements.some(item => item.verifierIds.includes("browser_interaction"))) {
+      const entries = (input.files?.files() ?? walk(input.workspace, input.workspace, [])).filter(file => /(?:^|\/)index\.html$/i.test(file));
+      if (entries.length === 1) {
+        const entry = entries[0]!;
+        await input.onArtifact?.(entry);
+        text += "\nOpen in browser: " + entry;
+      }
+    }
     const persisted = input.handoff ? persistSelectorHandoff(input, journal, selected, text) : text;
     return { ...selected, text: persisted };
   } finally {
@@ -174,12 +240,29 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   }
 }
 
+function diskBrowserFiles(root: string): Array<{ path: string; text: string }> {
+  const canonical = realpathSync(root);
+  let bytesLeft = 4 * 1024 * 1024;
+  const result: Array<{ path: string; text: string }> = [];
+  for (const file of walk(canonical, canonical, []).slice(0, 500)) {
+    if (!/\.(?:html|css|[cm]?js|tsx?)$/i.test(file)) continue;
+    const target = path.join(canonical, file);
+    try {
+      const info = lstatSync(target);
+      if (!info.isFile() || info.size > 200_000 || info.size > bytesLeft || realpathSync(target) !== target) continue;
+      bytesLeft -= info.size;
+      result.push({ path: file, text: readFileSync(target, "utf8") });
+    } catch { /* The next check sees files that changed during the snapshot. */ }
+  }
+  return result;
+}
+
 function openSelectorJournal(input: ChatSelectorInput): TurnJournal {
   const sessionId = input.sessionId ?? "selector";
   const turnId = input.turnId ?? sessionId;
-  if (!input.sessionId) return createTurnJournal({ sessionId, turnId });
+  if (!input.sessionId && !input.handoff?.dbPath) return createTurnJournal({ sessionId, turnId });
   try {
-    return createTurnJournal({ sessionId, turnId, dbPath: serverStateDbPath() });
+    return createTurnJournal({ sessionId, turnId, dbPath: input.handoff?.dbPath ?? serverStateDbPath() });
   } catch {
     return createTurnJournal({ sessionId, turnId });
   }
@@ -193,34 +276,96 @@ function persistSelectorHandoff(
 ): string {
   const handoff = input.handoff;
   if (!handoff) return text;
-  const observed = (journal?.checkpoint().effects ?? [])
+  const checkpoint = journal?.checkpoint();
+  const observed = (checkpoint?.effects ?? [])
     .filter((effect) => effect.afterSha256)
     .map((effect) => ({ path: effect.path, sha256: effect.afterSha256! }));
+  const explicitMissing = inputMissingFromText(selected.text);
+  if (selected.subtype === "partial" && !input.files && deriveBrowserContract(input.message)) {
+    const snapshot = diskBrowserFiles(input.workspace);
+    if (!snapshot.some(file => /(?:^|\/)index\.html$/i.test(file.path))) explicitMissing.push("index.html");
+    explicitMissing.push(...missingBrowserDependencies(snapshot));
+  }
+  const missing = selected.subtype === "partial"
+    ? explicitMissing.length > 0 ? [...new Set(explicitMissing)] : observed.length === 0 ? ["requested work"] : []
+    : [];
+  const metrics = checkpoint?.makerActivity;
   const record = {
     workId: handoff.workId,
     sessionId: input.sessionId ?? "selector",
     objective: handoff.objective,
     workspace: input.workspace,
-    completed: [],
+    completed: observed.map((file) => file.path),
     observed,
-    lastCheck: null,
-    nextAction: selected.reason ?? "Continue the unfinished objective.",
+    lastCheck: [...(checkpoint?.checks ?? [])].reverse().map((check) => typeof check.summary === "string" ? check.summary : "").find(Boolean) ?? null,
+    nextAction: missing.length > 0
+      ? `Complete ${missing.join(", ")}, then verify the result.`
+      : selected.subtype === "partial" ? "Continue the unfinished objective, then verify it." : "Review the completed result.",
     stopReason: selected.code ?? selected.subtype,
     startedAt: handoff.startedAt,
     endedAt: new Date().toISOString(),
+    ...(handoff.dbPath ? { dbPath: handoff.dbPath } : {}),
     model: handoff.model,
-    toolCount: observed.length,
-    tokenUsage: "unavailable" as const,
-    missing: [],
-    unverified: [],
+    toolCount: metrics?.toolCalls ?? 0,
+    modelRequestCount: metrics?.requests ?? 0,
+    tokenUsage: metrics && (metrics.promptTokens !== null || metrics.completionTokens !== null)
+      ? { prompt: metrics.promptTokens, completion: metrics.completionTokens }
+      : "unavailable" as const,
+    missing,
+    unverified: selected.subtype === "partial" ? observed.map(file => file.path) : [],
   };
   try {
     recordWorkHandoff(record);
   } catch {
     return text;
   }
+  if (selected.subtype === "success") return text;
   const rendered = projectWorkHandoff(record).rendered;
   return text.includes(rendered) ? text : `${text}\n${rendered}`;
+}
+
+function recordMakerActivity(journal: TurnJournal | undefined, event: HarnessMakerActivityEvent, attachment: number): void {
+  if (!journal) return;
+  const keyBase = `${attachment}:${event.round}:${event.request}:${event.type}`;
+  const payload: Record<string, unknown> = { activityType: event.type, round: event.round, request: event.request };
+  if (event.type === "progress") payload.phase = event.phase;
+  else if (event.type === "tool_started") {
+    payload.callId = event.call_id;
+    payload.tool = event.tool;
+    if (event.target) payload.target = event.target;
+  } else if (event.type === "tool_result") {
+    payload.callId = event.call_id;
+    payload.tool = event.tool;
+    payload.ok = event.ok;
+    if (event.changed !== undefined) payload.changed = event.changed;
+    if (event.target) payload.target = event.target;
+    payload.summary = event.summary;
+  } else if (event.type === "usage") {
+    payload.requestKey = `${attachment}:${event.round}:${event.request}`;
+    payload.modelId = event.model_id;
+    if (event.prefill_tokens !== null) payload.inputCount = event.prefill_tokens + (event.cached_tokens ?? 0);
+    if (event.generated_tokens !== null) payload.completionCount = event.generated_tokens;
+  } else if (event.type === "message") {
+    payload.role = event.role;
+    payload.final = event.final;
+    // Preserve only the maker's user-facing final report; raw reasoning is never in this event type.
+    payload.summary = event.content;
+  }
+  const suffix = event.type === "tool_started" || event.type === "tool_result"
+    ? event.call_id
+    : event.type === "progress" ? event.phase : "";
+  journal.record({ kind: "maker_activity", eventKey: `activity:${keyBase}:${suffix}`, payload });
+}
+
+function inputMissingFromText(text: string): string[] {
+  const explicit = [...text.matchAll(/(?:Missing|Open):\s*([^\n.]+)/gi)]
+    .flatMap((match) => match[1]?.split(/[,;]/) ?? [])
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const reported = [...text.matchAll(/([^\n.!?]{1,240}\b(?:is|are|was|were)\s+(?:not\s+implemented|missing|incomplete))\b/gi)]
+    .map((match) => match[1]?.trim())
+    .filter((item): item is string => Boolean(item));
+  return [...new Set([...explicit, ...reported])].slice(0, 10);
 }
 
 function withLandedChanges(text: string, journal: TurnJournal | undefined): string {

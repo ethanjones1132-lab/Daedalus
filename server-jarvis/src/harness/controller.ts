@@ -90,6 +90,8 @@ export interface HarnessMakerInput {
    * runs leave this unset and keep the pre-authorized maker gate.
    */
   chat_authority?: boolean;
+  onModelOutput?: (snapshot: import("./inkling-maker").LocalModelOutput) => void | Promise<void>;
+  onActivity?: (event: import("./inkling-maker").HarnessMakerActivityEvent) => void | Promise<void>;
   /** Scoped tool receipts used for artifact read-back in a chat turn. */
   onFileEvidence?: (kind: "read" | "write", file: ContentFingerprint) => void;
   onWriteIntent?: import("../tool-runtime").ExecutionContext["onWriteIntent"];
@@ -99,7 +101,7 @@ export interface HarnessMakerInput {
   /** Offer the scoped multi-file read. */
   readBundle?: boolean;
   /** Stop admitting another model reply after a write once this time is reached. */
-  workDeadlineAt?: number;
+  workDeadlineAt?: number | (() => number);
   /** Chat approval hook. Present only when this turn can prompt the user. */
   requestApproval?: (req: {
     call_id: string;

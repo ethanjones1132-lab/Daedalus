@@ -18,6 +18,7 @@ export interface ChoiceRequest {
   fetch?: typeof fetch;
   /** When set, the schema also accepts one optional read in the same object. */
   fusedFirstAction?: boolean;
+  onUsage?: (usage: { prompt: number | null; completion: number | null }) => Promise<void> | void;
 }
 
 /**
@@ -94,6 +95,10 @@ export async function requestHarnessChoice(input: ChoiceRequest): Promise<string
   const timings = body?.timings;
   const cached = timings?.cache_n ?? extractCachedTokensFromUsage(body?.usage);
   console.log(`[selector] choice complete ms=${Date.now() - dispatchedAt} prefill_tokens=${timings?.prompt_n ?? "unknown"} cached_tokens=${cached ?? "unknown"} prefill_ms=${timings?.prompt_ms ?? "unknown"}`);
+  if (input.onUsage) {
+    const usage = body?.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined;
+    await input.onUsage({ prompt: usage?.prompt_tokens ?? null, completion: usage?.completion_tokens ?? null });
+  }
   const choice = body?.choices?.[0];
   if (choice?.finish_reason === "length") return "";
   return typeof choice?.message?.content === "string" ? choice.message.content : "";
@@ -103,6 +108,7 @@ export const SELECTOR_SYSTEM = [
   LOCAL_HARNESS_PREFIX,
   "Pick the smallest eligible role for the next gap.",
   "worker implements; retry fixes a known check failure; planner scopes uncertain work read-only; verify inspects outcomes read-only.",
+  "For a new user-facing artifact, choose worker directly; planning is for explicit plans or genuinely uncertain work. Use verify only after a deliverable exists.",
   "For an audit select a read-only role. For a simple edit go straight to worker.",
   "Select answer for an ordinary question. Select request_complete only with current evidence.",
   'Reply with one JSON object {"choice":"<id>"} and nothing else.',

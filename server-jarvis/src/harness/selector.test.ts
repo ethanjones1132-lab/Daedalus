@@ -6,7 +6,7 @@ import { defaultConfig } from "../config";
 import type { HarnessSensorBatch } from "./controller";
 import { runEngine, type EngineInput } from "./engine";
 import { parsePythonUnittest, getHarnessCommand } from "./commands";
-import { requestHarnessChoice } from "./selector-model";
+import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import {
   applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isAuditTurn, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
@@ -16,6 +16,7 @@ import { runChatHarnessSelector } from "./chat-selector";
 import { createHarnessMakerTools } from "./maker-tools";
 import { deriveContract } from "./selector-contract";
 import { HarnessStore } from "./store";
+import { readWorkHandoff } from "./selector-checkpoints";
 
 const ROOT = "/workspace/project";
 
@@ -76,15 +77,17 @@ test("a saved finding survives the cap and the deadline", async () => {
     narrative: "receive overwrites the quantity",
   });
   let calls = 0;
+  let attachments = 0;
   const capped = await runSelectorLoop({
     request: "fix stock.py", readOnly: false, planning: false, gaps: [], requiredIds: [],
     deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
     choose: async () => { calls += 1; return JSON.stringify({ choice: "worker" }); },
-    runAttachment: async () => evidence(),
+    runAttachment: async () => { attachments += 1; return evidence(); },
   });
-  expect(capped.code).toBe("attachment_cap");
+  expect(capped.code).toBe("missing_deliverable");
   expect(capped.text).toContain("receive overwrites the quantity");
-  expect(calls).toBe(5);
+  expect(calls).toBe(1);
+  expect(attachments).toBe(2);
 
   let clock = 0;
   const expired = await runSelectorLoop({
@@ -95,6 +98,29 @@ test("a saved finding survives the cap and the deadline", async () => {
   });
   expect(expired.code).toBe("turn_deadline");
   expect(expired.text).toContain("receive overwrites the quantity");
+});
+
+test("an implementation retry that still makes no write stops with its blocker", async () => {
+  let choices = 0;
+  let attachments = 0;
+  const result = await runSelectorLoop({
+    request: "Create a useful app.", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => { choices += 1; return JSON.stringify({ choice: "worker" }); },
+    runAttachment: async (harnessId): Promise<AttachmentEvidence> => {
+      attachments += 1;
+      return {
+        harnessId, run_id: `r${attachments}`, stop_reason: "harness_stop", rounds: 1,
+        narrative: attachments === 1
+          ? "Inspected the project; no app code has been written."
+          : "The app remains unimplemented because the workspace has no writable entry point.",
+      };
+    },
+  });
+  expect(choices).toBe(1);
+  expect(attachments).toBe(2);
+  expect(result.code).toBe("missing_deliverable");
+  expect(result.text).toContain("The app remains unimplemented because the workspace has no writable entry point.");
 });
 
 test("an audit finishes on findings and a missed read stays open", async () => {
@@ -191,6 +217,45 @@ test("chat stops at the first complete worker batch without another model choice
   expect([makers, batches, choices]).toEqual([1, 1, 1]);
   expect(result.subtype).toBe("success");
   expect(result.text).toContain("low includes the threshold");
+});
+
+test("a seven-read zero-write partial result persists real activity and an honest next action", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "jarvis-selector-handoff-"));
+  const dbPath = path.join(dir, "state.db");
+  let recordedActivity = false;
+  const result = await runChatHarnessSelector({
+      workspace: ROOT, message: "Build a complete browser game", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      files: files({}),
+      handoff: { workId: "work-seven-reads", objective: "Build a complete browser game", model: "maker-fixture", startedAt: "2026-12-06T00:00:00.000Z", dbPath },
+      fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] })) as typeof fetch,
+      runMaker: async ({ onActivity, onFileEvidence }) => {
+        if (!recordedActivity) {
+          recordedActivity = true;
+          for (let index = 1; index <= 7; index += 1) {
+            onActivity?.({ type: "tool_started", round: 1, request: 1, call_id: `read-${index}`, tool: "read_file", target: `src/file-${index}.ts` });
+            onFileEvidence?.("read", { path: `${ROOT}/src/file-${index}.ts`, exists: true, bytes: 20, sha256: `hash-${index}` });
+          }
+          onActivity?.({ type: "usage", round: 1, request: 1, model_id: "maker-fixture", generated_tokens: 5482, prefill_tokens: 0, cached_tokens: null, decode_tokens_per_second: null });
+        }
+        return { narrative: "Inspected seven files. The requested game engine and interactive controls are not implemented." };
+      },
+      sensors: async () => ({ sensors: [] }),
+  });
+  const handoff = readWorkHandoff("work-seven-reads", dbPath);
+  expect(result.subtype).toBe("partial");
+  expect(handoff).toMatchObject({
+    toolCount: 7,
+    tokenUsage: { prompt: 0, completion: 5482 },
+    observed: [],
+    completed: [],
+    missing: ["The requested game engine and interactive controls are not implemented"],
+  });
+  expect(handoff?.modelRequestCount).toBeGreaterThan(0);
+  expect(handoff?.lastCheck).toMatch(/Browser interaction.*missing.*index\.html/i);
+  expect(handoff?.nextAction).toContain("Complete The requested game engine and interactive controls are not implemented");
+  expect(result.text).toContain("Tool calls: 7");
+  expect(result.text).toContain("Missing: The requested game engine and interactive controls are not implemented");
 });
 
 test("a slow approval that crosses the snapshot deadline still delivers the edit", async () => {
@@ -384,7 +449,7 @@ test("the selector keeps a large transcript out of the next choice", async () =>
   expect(prompts[1]).toContain("receive accumulates");
 });
 
-test("the first answer choice starts no harness and a bad choice gets one correction", async () => {
+test("the first answer choice starts no harness and two bad choices recover to worker", async () => {
   let attachments = 0;
   const direct = await runSelectorLoop({
     request: "fix the tests", readOnly: false, planning: false, gaps: [], requiredIds: [],
@@ -396,15 +461,78 @@ test("the first answer choice starts no harness and a bad choice gets one correc
   expect(attachments).toBe(0);
 
   let calls = 0;
+  const roles: string[] = [];
   const invalid = await runSelectorLoop({
-    request: "fix the tests", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    request: "fix the tests", readOnly: false, planning: false, gaps: [], requiredIds: ["tests"],
     deadlineAt: Date.now() + 60_000 * 10, signal: new AbortController().signal,
     choose: async () => { calls += 1; return "not json"; },
-    runAttachment: async () => { throw new Error("no harness"); },
+    runAttachment: async (harnessId): Promise<AttachmentEvidence> => {
+      roles.push(harnessId);
+      return {
+        harnessId, run_id: "r", stop_reason: "passed", rounds: 1,
+        narrative: "Done D1: repaired the requested behavior.", written_paths: ["src/app.ts"],
+        sensors: { counter_vector: { tests: 0 }, sensors: [passed("tests")] },
+      };
+    },
   });
   expect(calls).toBe(2);
-  expect(invalid.code).toBe("invalid_choice");
+  expect(roles).toEqual(["worker"]);
+  expect(invalid.subtype).toBe("success");
   expect(parseChoice('{"choice":"worker","extra":1}', ["worker"])).toBeUndefined();
+});
+
+test("an audit recovers invalid selector replies with a read-only role", async () => {
+  let calls = 0;
+  const roles: string[] = [];
+  const result = await runSelectorLoop({
+    request: "Audit stock.ts. Do not edit it.", readOnly: true, audit: true, planning: false,
+    gaps: [], requiredIds: [], deadlineAt: Date.now() + 600_000,
+    signal: new AbortController().signal,
+    choose: async () => { calls += 1; return "not json"; },
+    runAttachment: async (harnessId): Promise<AttachmentEvidence> => {
+      roles.push(harnessId);
+      return {
+        harnessId, run_id: "r", stop_reason: "harness_stop", rounds: 1,
+        narrative: "Defect: stock.ts drops the last item. Later change: preserve the final row.",
+        reads: ["stock.ts"],
+      };
+    },
+  });
+  expect(calls).toBe(2);
+  expect(roles).toEqual(["planner"]);
+  expect(result.subtype).toBe("success");
+});
+
+test("an unfinished worker gets one bounded implementation retry with its prior report", async () => {
+  let choices = 0;
+  const briefs: string[] = [];
+  const result = await runSelectorLoop({
+    request: "Create an interactive dashboard.", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    artifact: { path: "index.html", verified: async () => true },
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => { choices += 1; return JSON.stringify({ choice: "worker" }); },
+    runAttachment: async (harnessId, brief): Promise<AttachmentEvidence> => {
+      briefs.push(brief);
+      if (briefs.length === 1) {
+        return {
+          harnessId, run_id: "r1", stop_reason: "harness_stop", rounds: 1,
+          narrative: "The project was inspected; the requested interface has not been implemented.",
+        };
+      }
+      return {
+        harnessId, run_id: "r2", stop_reason: "harness_stop", rounds: 1,
+        narrative: "Done D1: created the requested interface.", written_paths: ["index.html"],
+      };
+    },
+  });
+  expect(choices).toBe(1);
+  expect(briefs).toHaveLength(2);
+  expect(briefs[0]).toContain("Do not conduct a broad inventory");
+  expect(briefs[0]).toContain("smallest runnable or directly usable end-to-end slice");
+  expect(briefs[1]).toContain("The project was inspected; the requested interface has not been implemented.");
+  expect(briefs[1]).toContain("Do not return another survey, plan, or probe");
+  expect(result.subtype).toBe("success");
+  expect(result.text).toContain("Verified read-back: index.html.");
 });
 
 test("a role choice turns thinking off and does not send a reasoning effort", async () => {
@@ -427,6 +555,22 @@ test("a role choice turns thinking off and does not send a reasoning effort", as
   expect(content).toContain("worker");
   expect(bodies[0]?.chat_template_kwargs).toEqual({ enable_thinking: false });
   expect(JSON.stringify(bodies[0])).not.toContain("reasoning_effort");
+});
+
+test("the selector prompt sends new artifact work directly to the worker", async () => {
+  let system = "";
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
+    system = body.messages.find((message) => message.role === "system")?.content ?? "";
+    return Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] });
+  }) as typeof fetch;
+  await requestHarnessChoice({
+    url: "http://127.0.0.1:8080/v1/chat/completions", model: "qwen", system: SELECTOR_SYSTEM,
+    snapshot: "Request: create a useful app", allowed: ["planner", "worker", "verify"],
+    signal: new AbortController().signal, fetch: fetchImpl,
+  });
+  expect(system).toContain("For a new user-facing artifact, choose worker directly");
+  expect(system).toContain("verify only after a deliverable exists");
 });
 
 test("a template error is reported once and is not retried", async () => {

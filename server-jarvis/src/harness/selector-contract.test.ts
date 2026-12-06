@@ -51,6 +51,44 @@ test("the same suite without a contract is the recorded false success", () => {
   }).ok).toBe(true);
 });
 
+test("a fully verified browser contract can close without command sensors", () => {
+  const contract = deriveContract({
+    request: "Create a browser game.", audit: false, readOnly: false, requiredVerifierIds: [],
+  });
+  const complete = evaluateContract(contract, {
+    writes: ["index.html", "game.js"], reads: [], findings: "Done D1: created the playable game.",
+    provenBasenames: ["index.html"],
+  }, [
+    pass("browser_entry", ["R-entry"]),
+    pass("browser_dependencies", ["R-deps"]),
+    pass("browser_interaction", ["R-interaction"]),
+  ]);
+  expect(decideCompletion({
+    deliverables: [{ id: "D1", text: "created the playable game", status: "done" }],
+    readOnly: false, planning: false, wrote: true, gaps: ["this workspace has no supported check"],
+    fullPass: false, requiredChecks: false, contract: complete,
+  })).toEqual({ ok: true });
+});
+
+test("a browser contract without an interaction receipt stays incomplete", () => {
+  const contract = deriveContract({
+    request: "Create a browser game.", audit: false, readOnly: false, requiredVerifierIds: [],
+  });
+  const missingInteraction = evaluateContract(contract, {
+    writes: ["index.html", "game.js"], reads: [], findings: "Done D1: created the game.",
+    provenBasenames: ["index.html"],
+  }, [
+    pass("browser_entry", ["R-entry"]),
+    pass("browser_dependencies", ["R-deps"]),
+  ]);
+  expect(missingInteraction.terminal).toBe("partial");
+  expect(decideCompletion({
+    deliverables: [{ id: "D1", text: "created the game", status: "done" }],
+    readOnly: false, planning: false, wrote: true, gaps: [], fullPass: false,
+    requiredChecks: false, contract: missingInteraction,
+  }).ok).toBe(false);
+});
+
 test("a fabricated verifier or a rewritten id cannot close an item", () => {
   const contract = pricingContract();
   const fabricated = evaluateContract(contract, { writes: [], reads: [], findings: "" }, [

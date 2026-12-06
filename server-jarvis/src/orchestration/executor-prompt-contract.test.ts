@@ -13,6 +13,8 @@ describe("executor prompt contract", () => {
     expect(prompt).toContain(`>=${DEEP_READ_MIN_CONTENT_READS} distinct source-file reads`);
     expect(prompt).toContain("listings/manifests do not count");
     expect(prompt).toContain("never repeat a call");
+    expect(prompt).toContain("scan the entire repository before the first change");
+    expect(prompt).toContain("smallest runnable end-to-end slice");
     // Tool names are no longer hand-listed in the prose (P2.4) — they are
     // rendered from the live registry via this marker, so `grep` and every
     // other tool appear in the resolved prompt without drifting here.

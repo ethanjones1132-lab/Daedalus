@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../config";
-import { runInklingMaker, type HarnessMakerEvent, type HarnessMakerTool } from "./inkling-maker";
+import { runInklingMaker, type HarnessMakerActivityEvent, type HarnessMakerEvent, type HarnessMakerTool } from "./inkling-maker";
 import { stableMakerProfile } from "./maker-profile";
 import { createHarnessMakerTools, isScratchProbePath } from "./maker-tools";
 
@@ -83,6 +83,141 @@ describe("Inkling maker tool loop", () => {
     expect(format.json_schema.schema.anyOf[1].properties).toMatchObject({
       tool: { const: "read_file" }, arguments: { required: ["path"], additionalProperties: false },
     });
+  });
+
+  test("a confirmed large write is replaced by a concise read-back receipt in model history", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const events: HarnessMakerEvent[] = [];
+    const activity: HarnessMakerActivityEvent[] = [];
+    const content = "x".repeat(4_775);
+    const write = {
+      action: "tool_call", tool: "write_file",
+      arguments: { path: "game.js", content },
+    };
+    let writes = 0;
+    let readPath = "";
+    const result = await runInklingMaker({
+      prompt: "Build a browser game", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1,
+      tools: [{
+        definition: {
+          name: "write_file", description: "write",
+          parameters: { type: "object", properties: {
+            path: { type: "string" }, content: { type: "string" },
+          }, required: ["path", "content"] },
+        },
+        execute: async () => { writes++; return { ok: true, changed: true, path: "game.js", output: "Wrote 1 line to game.js" }; },
+      }, {
+        definition: {
+          name: "read_file", description: "read back",
+          parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+        },
+        execute: async (args) => { readPath = String(args.path); return { ok: true, output: "current game source" }; },
+      }],
+      recordEvent: (event) => { events.push(event); },
+      onActivity: (event) => { activity.push(event); },
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        const reply = requests.length === 1 ? write : requests.length === 2
+          ? { action: "tool_call", tool: "read_file", arguments: { path: "game.js" } }
+          : finish;
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
+      },
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(writes).toBe(1);
+    expect(readPath).toBe("game.js");
+    const nextHistory = requests[1]!.messages as Array<{ role: string; content: string }>;
+    const assistant = nextHistory.find((message) => message.role === "assistant")!;
+    expect(assistant.content).not.toContain(content);
+    expect(assistant.content).toContain("write_file");
+    expect(assistant.content).toContain("game.js");
+    expect(assistant.content).toContain("4,775 bytes");
+    expect(assistant.content).toContain("read_file");
+    expect(assistant.content).toContain("game.js");
+    expect(events.find((event) => event.event_type === "maker_round")?.payload).toMatchObject({ tool_calls: 2 });
+    expect(activity.find((event) => event.type === "tool_result" && event.tool === "write_file"))
+      .toMatchObject({ target: "game.js", ok: true, changed: true, summary: "Changed game.js." });
+  });
+
+  test("small and failed writes keep their original action payload in model history", async () => {
+    for (const scenario of [
+      { name: "small success", content: "short", ok: true, changed: true },
+      { name: "large failure", content: "x".repeat(4_775), ok: false, changed: false },
+    ]) {
+      const requests: Array<Record<string, any>> = [];
+      const write = { action: "tool_call", tool: "write_file", arguments: { path: "game.js", content: scenario.content } };
+      const maker = await runInklingMaker({
+        prompt: "Write the file", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+        signal: new AbortController().signal, round: 1,
+        tools: [{
+          definition: {
+            name: "write_file", description: "write",
+            parameters: { type: "object", properties: {
+              path: { type: "string" }, content: { type: "string" },
+            }, required: ["path", "content"] },
+          },
+          execute: async () => ({ ok: scenario.ok, changed: scenario.changed, path: "game.js", output: scenario.ok ? "Wrote 1 line to game.js" : "write failed" }),
+        }],
+        recordEvent: () => {},
+        request: async (_url, init) => {
+          requests.push(JSON.parse(String(init.body)));
+          const reply = requests.length === 1 ? write : finish;
+          return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
+        },
+      });
+      expect(maker.ok, scenario.name).toBe(true);
+      expect((requests[1]!.messages as Array<{ role: string; content: string }>).find((message) => message.role === "assistant")?.content)
+        .toBe(JSON.stringify(write));
+    }
+  });
+
+  test("one non-first truncated action gets a bounded smaller-slice correction without replaying prior reads", async () => {
+    const requests: Array<Record<string, any>> = [];
+    let readCalls = 0;
+    const tools: HarnessMakerTool[] = [
+      {
+        definition: {
+          name: "read_file", description: "read",
+          parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+        },
+        execute: async () => { readCalls++; return { ok: true, output: "existing source" }; },
+      },
+      {
+        definition: {
+          name: "write_file", description: "write",
+          parameters: { type: "object", properties: {
+            path: { type: "string" }, content: { type: "string" },
+          }, required: ["path", "content"] },
+        },
+        execute: async () => ({ ok: true, changed: true, path: "game.js", output: "Wrote 1 line to game.js" }),
+      },
+    ];
+    const result = await runInklingMaker({
+      prompt: "Build a browser game", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, appRunsChecks: true, tools, recordEvent: () => {},
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        if (requests.length === 1) {
+          const action = { action: "tool_call", tool: "read_file", arguments: { path: "index.html" } };
+          return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(action) } }] });
+        }
+        if (requests.length === 2 || requests.length === 3) {
+          return Response.json({ choices: [{ finish_reason: "length", message: { content: '{"action":"tool_call","tool":"write_file","arguments":' } }] });
+        }
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(finish) } }] });
+      },
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(requests).toHaveLength(4);
+    expect(readCalls).toBe(1);
+    const thirdHistory = requests[2]!.messages as Array<{ role: string; content: string }>;
+    expect(thirdHistory.at(-1)?.content).toContain("smaller runnable slice");
+    const fourthHistory = requests[3]!.messages as Array<{ role: string; content: string }>;
+    expect(fourthHistory.filter((message) => message.content.includes("smaller runnable slice"))).toHaveLength(1);
+    expect(fourthHistory.at(-1)?.content).toContain("No complete maker action was returned");
   });
 
   test("an audit finish names each defect and its proposed change", async () => {
@@ -404,8 +539,8 @@ describe("Inkling maker tool loop", () => {
     });
     expect(requests.map((body) => body.reasoning_effort)).toEqual(["high", "high", "high"]);
     expect(requests.map((body) => body.chat_template_kwargs.reasoning_effort)).toEqual(["high", "high", "high"]);
-    expect(requests.map((body) => body.reasoning_budget_tokens)).toEqual([768, 2560, 768]);
-    expect(requests.map((body) => body.max_tokens)).toEqual([1024, 3072, 1024]);
+    expect(requests.map((body) => body.reasoning_budget_tokens)).toEqual([256, 256, 256]);
+    expect(requests.map((body) => body.max_tokens)).toEqual([8192, 12288, 8192]);
     expect(events.find((event) => event.event_type === "maker_round")?.payload).toMatchObject({ profile_id: "qwen4-high-stable", effort: "high" });
   });
 

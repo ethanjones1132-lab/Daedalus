@@ -1,0 +1,661 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { CheckReceipt } from "./selector-contract";
+
+const MAX_BROWSER_MS = 15_000;
+const MAX_FILES = 96;
+const MAX_FILE_BYTES = 256_000;
+const MAX_TOTAL_BYTES = 2_000_000;
+const MAX_ERRORS = 5;
+const ALLOWED_EXTENSIONS = new Set([
+  ".html", ".css", ".js", ".mjs", ".cjs", ".json", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico",
+  ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".wav", ".ogg", ".mp4", ".webm",
+]);
+
+export interface BrowserProjectFile {
+  path: string;
+  text: string;
+}
+
+export interface BrowserRuntimeReceipts {
+  entry: CheckReceipt;
+  interaction: CheckReceipt;
+}
+
+export interface BrowserRuntimeInput {
+  files: readonly BrowserProjectFile[];
+  fingerprint: string;
+  budgetMs: number;
+  signal?: AbortSignal;
+  /** Test seam; production resolves only an installed Edge or Chromium binary. */
+  browserPath?: string;
+}
+
+interface SafeFile {
+  path: string;
+  text: string;
+  bytes: number;
+}
+
+interface PageState {
+  text: string;
+  controls: Array<Record<string, unknown>>;
+  canvases: Array<{ width: number; height: number; pixels: string[] }>;
+}
+
+interface ClickTarget {
+  tag: string;
+  type: string;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  disabled: boolean;
+}
+
+function receipt(
+  id: "browser_entry" | "browser_interaction",
+  requirementId: "R-entry" | "R-interaction",
+  fingerprint: string,
+  outcome: CheckReceipt["outcome"],
+  evidenceRef: string,
+): CheckReceipt {
+  return {
+    verifierId: id,
+    requirementIds: [requirementId],
+    inputFingerprint: fingerprint,
+    outcome,
+    fresh: outcome === "pass",
+    evidenceRef: evidenceRef.slice(0, 500),
+  };
+}
+
+function missingReceipts(fingerprint: string, reason: string): BrowserRuntimeReceipts {
+  return {
+    entry: receipt("browser_entry", "R-entry", fingerprint, "missing", reason),
+    interaction: receipt("browser_interaction", "R-interaction", fingerprint, "missing", reason),
+  };
+}
+
+function safeProjectPath(value: string): string | undefined {
+  const slash = value.replace(/\\/g, "/").trim();
+  if (!slash || slash.startsWith("/") || /^[a-z]:\//i.test(slash) || slash.includes("\0")) return;
+  const parts = slash.split("/").filter((part) => part && part !== ".");
+  if (parts.some((part) => part === "..")) return;
+  return parts.join("/") || undefined;
+}
+
+function boundedSnapshot(files: readonly BrowserProjectFile[]): { files: Map<string, SafeFile>; entry?: string; error?: string } {
+  const candidates = new Map<string, SafeFile>();
+  for (const file of files) {
+    const relative = safeProjectPath(file.path);
+    if (!relative) continue;
+    const extension = path.posix.extname(relative).toLowerCase();
+    const bytes = Buffer.byteLength(file.text, "utf8");
+    if (!ALLOWED_EXTENSIONS.has(extension) || bytes > MAX_FILE_BYTES) continue;
+    candidates.set(relative, { path: relative, text: file.text, bytes });
+  }
+  const entries = [...candidates.keys()].filter((file) => /(?:^|\/)index\.html$/i.test(file));
+  if (!entries.length) return { files: new Map(), error: "No index.html entry is available to load." };
+  entries.sort((a, b) => Number(a.includes("/")) - Number(b.includes("/")) || a.localeCompare(b));
+  const entry = entries[0]!;
+  const ordered = [candidates.get(entry)!, ...[...candidates.values()].filter((file) => file.path !== entry)
+    .sort((a, b) => a.path.localeCompare(b.path))];
+  const selected = new Map<string, SafeFile>();
+  let total = 0;
+  for (const file of ordered) {
+    if (selected.size >= MAX_FILES || total + file.bytes > MAX_TOTAL_BYTES) continue;
+    selected.set(file.path, file);
+    total += file.bytes;
+  }
+  if (!selected.has(entry)) return { files: new Map(), error: "The bounded browser snapshot could not include index.html." };
+  return { files: selected, entry };
+}
+
+function findBrowserExecutable(): string | undefined {
+  const candidates = process.platform === "win32" ? [
+    path.join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "Microsoft", "Edge", "Application", "msedge.exe"),
+    path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Microsoft", "Edge", "Application", "msedge.exe"),
+    path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Google", "Chrome", "Application", "chrome.exe"),
+    path.join(process.env.LOCALAPPDATA ?? "", "Microsoft", "Edge", "Application", "msedge.exe"),
+    path.join(process.env.LOCALAPPDATA ?? "", "Google", "Chrome", "Application", "chrome.exe"),
+  ] : process.platform === "darwin" ? [
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  ] : ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
+  for (const candidate of candidates) if (candidate && existsSync(candidate)) return candidate;
+  const command = process.platform === "win32" ? "where.exe" : "which";
+  const names = process.platform === "win32" ? ["msedge.exe", "chrome.exe"] : ["microsoft-edge", "google-chrome", "chromium"];
+  const found = spawnSync(command, names, { encoding: "utf8", windowsHide: true, timeout: 500 });
+  const first = found.status === 0 ? found.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean) : undefined;
+  return first && existsSync(first) ? first : undefined;
+}
+
+function contentType(filePath: string): string {
+  const extension = path.posix.extname(filePath).toLowerCase();
+  return ({
+    ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8", ".cjs": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+    ".gif": "image/gif", ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
+    ".otf": "font/otf", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".mp4": "video/mp4", ".webm": "video/webm",
+  } as Record<string, string>)[extension] ?? "application/octet-stream";
+}
+
+function createOfflineServer(files: Map<string, SafeFile>, entry: string): Server {
+  const server = createServer((request, response) => {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      response.writeHead(405, { Allow: "GET, HEAD" }).end();
+      return;
+    }
+    let url: URL;
+    try { url = new URL(request.url ?? "/", "http://127.0.0.1"); }
+    catch { response.writeHead(400).end(); return; }
+    let relative: string;
+    try { relative = decodeURIComponent(url.pathname.replace(/^\//, "")); }
+    catch { response.writeHead(400).end(); return; }
+    if (relative.toLowerCase() === "favicon.ico") { response.writeHead(204, { "Cache-Control": "no-store" }).end(); return; }
+    const key = relative ? safeProjectPath(relative) : entry;
+    const file = key ? files.get(key) : undefined;
+    if (!file) { response.writeHead(404, { "Cache-Control": "no-store" }).end(); return; }
+    response.writeHead(200, {
+      "Content-Type": contentType(file.path),
+      "Content-Length": String(file.bytes),
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": [
+        "default-src 'self' data: blob:",
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob:",
+        "font-src 'self' data:",
+        "connect-src 'self'",
+        "media-src 'self' data: blob:",
+        "object-src 'none'",
+        "frame-src 'none'",
+        "worker-src 'none'",
+        "form-action 'none'",
+        "base-uri 'self'",
+        "sandbox allow-scripts allow-same-origin",
+      ].join("; "),
+    });
+    response.end(request.method === "HEAD" ? undefined : file.text);
+  });
+  server.on("upgrade", (_request, socket) => socket.destroy());
+  return server;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForDevToolsPort(profile: string, deadline: number, browser: ChildProcess, signal?: AbortSignal): Promise<number> {
+  const activePort = path.join(profile, "DevToolsActivePort");
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted();
+    if (browser.exitCode !== null) throw new Error("Browser exited before opening its local debugging port.");
+    try {
+      const [rawPort] = (await readFile(activePort, "utf8")).split(/\r?\n/);
+      const port = Number(rawPort);
+      if (Number.isInteger(port) && port > 0 && port < 65_536) return port;
+    } catch { /* Edge/Chromium creates the port file after starting the profile. */ }
+    await delay(50);
+  }
+  throw new Error("Browser did not start within the bounded runtime window.");
+}
+
+interface CdpMessage {
+  id?: number;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: { message?: string };
+}
+
+class CdpSession {
+  private nextId = 0;
+  private readonly pending = new Map<number, { resolve(value: Record<string, unknown>): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
+  private readonly listeners = new Map<string, Set<(params: Record<string, unknown>) => void>>();
+
+  constructor(private readonly socket: WebSocket, private readonly deadline: number) {
+    socket.addEventListener("message", (event) => {
+      let message: CdpMessage;
+      try { message = JSON.parse(typeof event.data === "string" ? event.data : String(event.data)) as CdpMessage; }
+      catch { return; }
+      if (message.id !== undefined) {
+        const pending = this.pending.get(message.id);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        this.pending.delete(message.id);
+        if (message.error) pending.reject(new Error(message.error.message ?? "Chrome DevTools command failed."));
+        else pending.resolve(message.result ?? {});
+      } else if (message.method) {
+        for (const listener of this.listeners.get(message.method) ?? []) {
+          try { listener(message.params ?? {}); } catch { /* Event observation cannot break the browser session. */ }
+        }
+      }
+    });
+    socket.addEventListener("close", () => this.rejectPending("Browser DevTools connection closed."));
+    socket.addEventListener("error", () => this.rejectPending("Browser DevTools connection failed."));
+  }
+
+  on(method: string, listener: (params: Record<string, unknown>) => void): () => void {
+    const listeners = this.listeners.get(method) ?? new Set();
+    listeners.add(listener);
+    this.listeners.set(method, listeners);
+    return () => listeners.delete(listener);
+  }
+
+  once(method: string, timeoutMs: number): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      const remove = this.on(method, (params) => { clearTimeout(timer); remove(); resolve(params); });
+      const timer = setTimeout(() => { remove(); reject(new Error(`Timed out waiting for ${method}.`)); }, timeoutMs);
+    });
+  }
+
+  send(method: string, params: Record<string, unknown> = {}, timeoutMs = 4_000): Promise<Record<string, unknown>> {
+    const remaining = this.deadline - Date.now();
+    if (remaining <= 0) return Promise.reject(new Error("Browser verification budget ended."));
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timed out running ${method}.`));
+      }, Math.max(1, Math.min(timeoutMs, remaining)));
+      this.pending.set(id, { resolve, reject, timer });
+      try { this.socket.send(JSON.stringify({ id, method, params })); }
+      catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  close(): void {
+    try { this.socket.close(); } catch { /* The browser may already have exited. */ }
+    this.rejectPending("Browser DevTools connection closed.");
+    this.listeners.clear();
+  }
+
+  private rejectPending(message: string): void {
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(message));
+    }
+    this.pending.clear();
+  }
+}
+
+async function openCdpSocket(url: string, timeoutMs: number, deadline: number): Promise<CdpSession> {
+  const endpoint = new URL(url);
+  if (endpoint.protocol !== "ws:" || !["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)) {
+    throw new Error("The browser debugging endpoint was not loopback.");
+  }
+  endpoint.hostname = "127.0.0.1";
+  const socket = new WebSocket(endpoint);
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { socket.close(); reject(new Error("Timed out connecting to browser DevTools.")); }, timeoutMs);
+    socket.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
+    socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error("Could not connect to browser DevTools.")); }, { once: true });
+  });
+  return new CdpSession(socket, deadline);
+}
+
+async function createPageTarget(port: number, timeoutMs: number): Promise<{ webSocketDebuggerUrl: string }> {
+  const url = `http://127.0.0.1:${port}/json/new?about:blank`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { method: "PUT", signal: controller.signal });
+    if (!response.ok) throw new Error("Browser did not create an isolated page target.");
+    const target = await response.json() as { webSocketDebuggerUrl?: unknown };
+    if (typeof target.webSocketDebuggerUrl !== "string") throw new Error("Browser returned no page debugging endpoint.");
+    return { webSocketDebuggerUrl: target.webSocketDebuggerUrl };
+  } finally { clearTimeout(timer); }
+}
+
+const STATE_EXPRESSION = `(() => {
+  const visible = (element) => {
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) > 0;
+  };
+  const shorten = (value) => String(value || '').replace(/\\s+/g, ' ').trim().slice(0, 300);
+  const controls = [...document.querySelectorAll('button,input,select,textarea,[role="button"],[tabindex="0"]')]
+    .filter(visible).slice(0, 24).map((element) => ({
+      tag: element.tagName.toLowerCase(), type: element.type || '',
+      text: shorten(element.getAttribute('aria-label') || element.innerText || element.value),
+      value: shorten(element.value), checked: Boolean(element.checked), disabled: Boolean(element.disabled),
+      pressed: element.getAttribute('aria-pressed'), selectedIndex: Number(element.selectedIndex ?? -1),
+      className: shorten(typeof element.className === 'string' ? element.className : ''),
+    }));
+  const canvases = [...document.querySelectorAll('canvas')].filter(visible).slice(0, 4).map((canvas) => {
+    const pixels = [];
+    try {
+      const context = canvas.getContext('2d', { willReadFrequently: true });
+      if (context && canvas.width > 0 && canvas.height > 0) {
+        for (let y = 0; y < 12; y++) for (let x = 0; x < 12; x++) {
+          const px = context.getImageData(Math.min(canvas.width - 1, Math.floor((x + .5) * canvas.width / 12)), Math.min(canvas.height - 1, Math.floor((y + .5) * canvas.height / 12)), 1, 1).data;
+          pixels.push([px[0], px[1], px[2], px[3]].join(','));
+        }
+      }
+    } catch { pixels.push('unreadable'); }
+    return { width: canvas.width, height: canvas.height, pixels };
+  });
+  return JSON.stringify({ text: shorten(document.body?.innerText), controls, canvases });
+})()`;
+
+const TARGETS_EXPRESSION = `(() => {
+  const visible = (element) => {
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) > 0;
+  };
+  return [...document.querySelectorAll('button,input,select,textarea,[role="button"],canvas')]
+    .filter((element) => visible(element) && !element.disabled).slice(0, 8).map((element) => {
+      const rect = element.getBoundingClientRect();
+      return {
+        tag: element.tagName.toLowerCase(), type: element.type || '',
+        text: String(element.getAttribute('aria-label') || element.innerText || element.value || '').replace(/\\s+/g, ' ').trim().slice(0, 80),
+        x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height,
+        disabled: Boolean(element.disabled),
+      };
+    });
+})()`;
+
+function parseState(value: unknown): PageState | undefined {
+  if (typeof value !== "string") return;
+  try {
+    const parsed = JSON.parse(value) as PageState;
+    if (typeof parsed.text !== "string" || !Array.isArray(parsed.controls) || !Array.isArray(parsed.canvases)) return;
+    return parsed;
+  } catch { return; }
+}
+
+async function evaluate(cdp: CdpSession, expression: string): Promise<unknown> {
+  const response = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, timeout: 2_000 });
+  if (response.exceptionDetails) throw new Error("Browser page could not be inspected.");
+  return (response.result as { value?: unknown } | undefined)?.value;
+}
+
+async function readPageState(cdp: CdpSession): Promise<PageState | undefined> {
+  return parseState(await evaluate(cdp, STATE_EXPRESSION));
+}
+
+function semanticState(state: PageState): string {
+  return JSON.stringify({ text: state.text, controls: state.controls });
+}
+
+function canvasDistance(left: PageState, right: PageState): number {
+  let compared = 0;
+  let different = 0;
+  const canvasCount = Math.max(left.canvases.length, right.canvases.length);
+  for (let index = 0; index < canvasCount; index++) {
+    const a = left.canvases[index];
+    const b = right.canvases[index];
+    if (!a || !b || a.width !== b.width || a.height !== b.height) { different += 144; compared += 144; continue; }
+    const pixelCount = Math.max(a.pixels.length, b.pixels.length);
+    for (let pixel = 0; pixel < pixelCount; pixel++) {
+      compared++;
+      if (a.pixels[pixel] !== b.pixels[pixel]) different++;
+    }
+  }
+  return compared === 0 ? 0 : different / compared;
+}
+
+function visibleChange(idleA: PageState, idleB: PageState, afterA: PageState, afterB: PageState): boolean {
+  const baselineA = semanticState(idleA);
+  const baselineB = semanticState(idleB);
+  const changedSemantic = semanticState(afterA) === semanticState(afterB) &&
+    semanticState(afterA) !== baselineA && semanticState(afterA) !== baselineB;
+  const idleMotion = canvasDistance(idleA, idleB);
+  const threshold = Math.max(2 / 144, idleMotion * 1.5 + 1 / 144);
+  const changesAfterInput = Math.min(canvasDistance(idleA, afterA), canvasDistance(idleB, afterA),
+    canvasDistance(idleA, afterB), canvasDistance(idleB, afterB));
+  return changedSemantic || changesAfterInput > threshold;
+}
+
+async function clickAt(cdp: CdpSession, target: ClickTarget): Promise<void> {
+  const x = Math.max(1, Math.min(10_000, target.x));
+  const y = Math.max(1, Math.min(10_000, target.y));
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+}
+
+async function pressKey(cdp: CdpSession, key: string, code: string, keyCode: number): Promise<void> {
+  const params = { key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode };
+  await cdp.send("Input.dispatchKeyEvent", { ...params, type: "keyDown" });
+  await cdp.send("Input.dispatchKeyEvent", { ...params, type: "keyUp" });
+}
+
+async function sampleAfterInput(cdp: CdpSession): Promise<[PageState, PageState] | undefined> {
+  await delay(100);
+  const first = await readPageState(cdp);
+  await delay(120);
+  const second = await readPageState(cdp);
+  return first && second ? [first, second] : undefined;
+}
+
+async function tryVisibleInput(cdp: CdpSession, idleA: PageState, idleB: PageState): Promise<string | undefined> {
+  const rawTargets = await evaluate(cdp, TARGETS_EXPRESSION);
+  const targets = Array.isArray(rawTargets) ? rawTargets as ClickTarget[] : [];
+  for (const target of targets.slice(0, 4)) {
+    await clickAt(cdp, target);
+    if (target.tag === "input" && !["checkbox", "radio", "button", "submit", "reset", "range"].includes(target.type)) {
+      await pressKey(cdp, "a", "KeyA", 65);
+      await cdp.send("Input.insertText", { text: "1" });
+    } else if (target.tag === "select") {
+      await pressKey(cdp, "ArrowDown", "ArrowDown", 40);
+      await pressKey(cdp, "Enter", "Enter", 13);
+    }
+    const after = await sampleAfterInput(cdp);
+    if (after && visibleChange(idleA, idleB, after[0], after[1])) {
+      const kind = target.tag === "canvas" ? "canvas" : target.tag;
+      return `${kind} input changed the visible page state`;
+    }
+  }
+  return;
+}
+
+async function tryKeyboardInput(cdp: CdpSession, idleA: PageState, idleB: PageState): Promise<string | undefined> {
+  const keys: Array<[string, string, number]> = [
+    ["ArrowLeft", "ArrowLeft", 37], ["ArrowRight", "ArrowRight", 39], ["Space", "Space", 32], ["Enter", "Enter", 13],
+  ];
+  for (const [key, code, keyCode] of keys) {
+    await pressKey(cdp, key === "Space" ? " " : key, code, keyCode);
+    const after = await sampleAfterInput(cdp);
+    if (after && visibleChange(idleA, idleB, after[0], after[1])) return `${key} input changed the visible page state`;
+  }
+  return;
+}
+
+function boundedError(value: unknown): string {
+  const firstLine = String(value ?? "Browser error").split(/\r?\n/, 1)[0]!.replace(/\s+/g, " ").trim();
+  return Array.from(firstLine).slice(0, 180).join("");
+}
+
+async function stopBrowser(browser: ChildProcess | undefined): Promise<void> {
+  if (!browser || browser.exitCode !== null) return;
+  try { browser.kill(); } catch { return; }
+  await Promise.race([
+    new Promise<void>((resolve) => browser.once("exit", () => resolve())),
+    delay(1_000),
+  ]);
+  if (browser.exitCode === null) try { browser.kill("SIGKILL"); } catch { /* Already gone. */ }
+}
+
+async function removeDisposableProfile(profile: string): Promise<void> {
+  const tempRoot = path.resolve(tmpdir());
+  const target = path.resolve(profile);
+  const relative = path.relative(tempRoot, target);
+  if (!path.basename(target).startsWith("jarvis-browser-check-") || !relative || relative === ".." ||
+      relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return;
+  await delay(150);
+  await rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 }).catch(() => {});
+}
+
+export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput): Promise<BrowserRuntimeReceipts> {
+  const unavailable = (reason: string) => missingReceipts(input.fingerprint, reason);
+  const snapshot = boundedSnapshot(input.files);
+  if (snapshot.error || !snapshot.entry) return unavailable(snapshot.error ?? "No browser entry was selected.");
+  const browserPath = input.browserPath ?? findBrowserExecutable();
+  if (!browserPath || !existsSync(browserPath)) return unavailable("No installed Edge or Chromium browser; browser interaction is unverified.");
+  if (input.signal?.aborted) return unavailable("Browser check was cancelled before launch; interaction is unverified.");
+  const budgetMs = Math.min(MAX_BROWSER_MS, Math.max(0, input.budgetMs));
+  if (budgetMs < 500) return unavailable("No browser check budget remained; interaction is unverified.");
+  const deadline = Date.now() + budgetMs;
+
+  let server: Server | undefined;
+  let profile: string | undefined;
+  let browser: ChildProcess | undefined;
+  let cdp: CdpSession | undefined;
+  try {
+    server = createOfflineServer(snapshot.files, snapshot.entry);
+    await new Promise<void>((resolve, reject) => {
+      server!.once("error", reject);
+      server!.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address() as AddressInfo;
+    const origin = `http://127.0.0.1:${address.port}`;
+    profile = await mkdtemp(path.join(tmpdir(), "jarvis-browser-check-"));
+    const args = [
+      `--user-data-dir=${profile}`,
+      "--remote-debugging-address=127.0.0.1",
+      "--remote-debugging-port=0",
+      "--headless=new",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--disable-sync",
+      "--disable-extensions",
+      "--disable-default-apps",
+      "--disable-translate",
+      "--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication",
+      "--metrics-recording-only",
+      "--window-size=1024,768",
+    ];
+    browser = spawn(browserPath, args, { stdio: "ignore", windowsHide: true });
+    const port = await waitForDevToolsPort(profile, deadline, browser, input.signal);
+    if (Date.now() >= deadline) throw new Error("Browser startup used the full verification budget.");
+    const target = await createPageTarget(port, Math.min(2_000, deadline - Date.now()));
+    cdp = await openCdpSocket(target.webSocketDebuggerUrl, Math.min(2_000, deadline - Date.now()), deadline);
+
+    const pageErrors: string[] = [];
+    let blockedRequests = 0;
+    let failedResources = 0;
+    const allowedOrigin = origin;
+    cdp.on("Runtime.exceptionThrown", (params) => {
+      const details = params.exceptionDetails as { text?: unknown; exception?: { description?: unknown } } | undefined;
+      if (pageErrors.length < MAX_ERRORS) pageErrors.push(boundedError(details?.exception?.description ?? details?.text));
+    });
+    cdp.on("Log.entryAdded", (params) => {
+      const entry = params.entry as { level?: unknown; source?: unknown; text?: unknown } | undefined;
+      if (entry?.level === "error" && entry.source !== "network" && pageErrors.length < MAX_ERRORS) pageErrors.push(boundedError(entry.text));
+    });
+    cdp.on("Network.loadingFailed", () => { failedResources++; });
+    cdp.on("Network.responseReceived", (params) => {
+      const response = params.response as { status?: unknown; url?: unknown } | undefined;
+      if (typeof response?.status === "number" && response.status >= 400 &&
+          !(typeof response.url === "string" && response.url.endsWith("/favicon.ico"))) failedResources++;
+    });
+    cdp.on("Fetch.requestPaused", (params) => {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      const rawUrl = typeof (params.request as { url?: unknown } | undefined)?.url === "string"
+        ? (params.request as { url: string }).url : "";
+      let allow = false;
+      try { allow = new URL(rawUrl).origin === allowedOrigin; } catch { /* Fail closed. */ }
+      if (allow) void cdp?.send("Fetch.continueRequest", { requestId }).catch(() => {});
+      else {
+        blockedRequests++;
+        void cdp?.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }).catch(() => {});
+      }
+    });
+
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Log.enable");
+    await cdp.send("Network.enable", { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 256_000 });
+    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+      const denied = () => { throw new DOMException('This disposable check has no network access.', 'NotAllowedError'); };
+      for (const name of ['WebSocket', 'EventSource']) {
+        try { Object.defineProperty(window, name, { value: class { constructor() { denied(); } }, configurable: false, writable: false }); } catch {}
+      }
+      for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {
+        try { Object.defineProperty(window, name, { value: undefined, configurable: false, writable: false }); } catch {}
+      }
+      try { Object.defineProperty(window, 'open', { value: () => null, configurable: false, writable: false }); } catch {}
+      try { Object.defineProperty(navigator, 'sendBeacon', { value: () => false, configurable: false, writable: false }); } catch {}
+      try { if (navigator.serviceWorker) Object.defineProperty(navigator.serviceWorker, 'register', { value: () => Promise.reject(new DOMException('Workers are disabled.', 'NotAllowedError')) }); } catch {}
+    })()` });
+    const load = cdp.once("Page.loadEventFired", Math.max(1, Math.min(4_000, deadline - Date.now())));
+    const encodedEntry = snapshot.entry.split("/").map(encodeURIComponent).join("/");
+    await cdp.send("Page.navigate", { url: `${origin}/${encodedEntry}` }, Math.min(3_000, deadline - Date.now()));
+    await load;
+    await delay(Math.min(250, Math.max(0, deadline - Date.now())));
+    input.signal?.throwIfAborted();
+
+    const documentState = await evaluate(cdp, `JSON.stringify({ready: document.readyState, path: location.pathname, hasBody: Boolean(document.body)})`);
+    let entryLoaded = false;
+    try {
+      const state = JSON.parse(String(documentState)) as { ready?: string; path?: string; hasBody?: boolean };
+      entryLoaded = state.ready === "complete" && state.path === `/${snapshot.entry}` && state.hasBody === true;
+    } catch { /* Not a loaded entry. */ }
+    const entryReceipt = receipt(
+      "browser_entry", "R-entry", input.fingerprint,
+      entryLoaded ? "pass" : "fail",
+      entryLoaded ? `Loaded ${snapshot.entry} in an isolated local ${path.basename(browserPath)} page.` : "The selected index.html did not load as the active page.",
+    );
+    if (!entryLoaded) return { entry: entryReceipt, interaction: receipt(
+      "browser_interaction", "R-interaction", input.fingerprint, "missing", "Browser entry did not load; interaction was not verified.",
+    ) };
+
+    const idleA = await readPageState(cdp);
+    await delay(Math.min(180, Math.max(0, deadline - Date.now())));
+    const idleB = await readPageState(cdp);
+    if (!idleA || !idleB) return { entry: entryReceipt, interaction: receipt(
+      "browser_interaction", "R-interaction", input.fingerprint, "fail", "The browser could not inspect the visible page state.",
+    ) };
+    let changedBy: string | undefined;
+    if (Date.now() < deadline) changedBy = await tryVisibleInput(cdp, idleA, idleB);
+    if (!changedBy && Date.now() < deadline) changedBy = await tryKeyboardInput(cdp, idleA, idleB);
+    await delay(Math.min(150, Math.max(0, deadline - Date.now())));
+
+    const error = pageErrors[0];
+    const outcome: CheckReceipt["outcome"] = error || blockedRequests > 0 || failedResources > 0 || !changedBy ? "fail" : "pass";
+    const detail = error
+      ? `Browser captured a page error: ${error}`
+      : blockedRequests > 0
+        ? `Browser blocked ${blockedRequests} non-local network request(s); interaction is not accepted offline.`
+        : failedResources > 0
+          ? `Browser failed to load ${Math.min(failedResources, 99)} local resource(s).`
+          : changedBy ?? "No visible page state changed after real pointer and keyboard input.";
+    const interactionReceipt = receipt("browser_interaction", "R-interaction", input.fingerprint, outcome,
+      `${detail}; blocked=${blockedRequests}; resourceErrors=${Math.min(failedResources, 99)}.`);
+    return { entry: entryReceipt, interaction: interactionReceipt };
+  } catch (error) {
+    const reason = input.signal?.aborted
+      ? "Browser check was cancelled; interaction is unverified."
+      : `Browser runtime unavailable; interaction is unverified (${boundedError(error)}).`;
+    return unavailable(reason);
+  } finally {
+    cdp?.close();
+    await stopBrowser(browser);
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    if (profile) await removeDisposableProfile(profile);
+  }
+}

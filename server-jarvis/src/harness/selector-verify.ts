@@ -1,5 +1,8 @@
 import { createHash } from "crypto";
 import type { CheckReceipt, ReceiptOutcome } from "./selector-contract";
+import { runBrowserInteractionVerifier, type BrowserProjectFile, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-browser-runtime";
+
+export { runBrowserInteractionVerifier, type BrowserProjectFile, type BrowserRuntimeInput, type BrowserRuntimeReceipts };
 
 const IGNORED_INPUT = /(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|dist|build)(?:\/|$)|(?:\.pyc|\.pyo)$/i;
 
@@ -22,6 +25,13 @@ export function fingerprintVerifierInput(files: readonly VerifierFile[]): string
     .map((file) => `${file.path.replace(/\\/g, "/").toLowerCase()}\0${file.sha256}`)
     .sort();
   return createHash("sha256").update(lines.join("\n")).digest("hex");
+}
+
+export function fingerprintTextFiles(files: readonly BrowserProjectFile[]): string {
+  return fingerprintVerifierInput(files.map((file) => ({
+    path: file.path,
+    sha256: createHash("sha256").update(file.text).digest("hex"),
+  })));
 }
 
 /**

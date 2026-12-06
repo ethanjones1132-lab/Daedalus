@@ -5,14 +5,15 @@ import {
   type Deliverable,
 } from "./selector-gate";
 import { renderMakerHandoff, renderSelectorSnapshot, renderSensorEvidence, type HandoffInput } from "./selector-handoff";
-import { evaluateContract, receiptsFromSensors, type TaskContract } from "./selector-contract";
+import { browserDependencyReceipt, evaluateContract, receiptsFromSensors, type CheckReceipt, type TaskContract } from "./selector-contract";
+import { fingerprintTextFiles, runBrowserInteractionVerifier } from "./selector-verify";
 
 export const MAX_ATTACHMENTS = 4;
 export const MIN_ATTACHMENT_MS = 60_000;
 
 const ROLE_GUIDES: Record<string, string> = {
   planner: "Read relevant instructions and code, then return an ordered plan with concrete paths and acceptance checks.",
-  worker: "Implement every requested behavior through its normal entry point. Inspect and batch known hunks in one multi_edit per file. Preserve regression coverage.",
+  worker: "Inspect only the normal entry point and project manifest; read one close example only when needed, then write. Do not conduct a broad inventory. First create the smallest runnable or directly usable end-to-end slice that visibly satisfies the request. Add remaining requested behavior and focused checks after that slice exists. If the request is too large, keep the slice working and report what remains. Batch known hunks in one multi_edit per file.",
   retry: "Use the actual failure excerpt. Fix the cause narrowly and preserve the intended assertion and test coverage.",
   verify: "Read back the changed paths and check them against every requested requirement. Report missing behavior or weakened tests.",
 };
@@ -37,8 +38,10 @@ export interface SelectorLoopInput {
   signal: AbortSignal;
   choose(snapshot: string, allowed: readonly string[]): Promise<string>;
   runAttachment(harnessId: string, brief: string): Promise<AttachmentEvidence>;
+  onCheck?(line: string): Promise<void> | void;
   onProgress?(line: string): Promise<void> | void;
   contract?: TaskContract;
+  browserFiles?: () => ReadonlyArray<{ path: string; text: string }>;
   provenBasenames?: () => string[];
   /** Remaining time kept for checks. A new harness is not started inside this window. */
   finalizationReserveMs?: number;
@@ -75,6 +78,8 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
   let lastReport = "";
   let reads: string[] = [];
   let primedRead = "";
+  let missingWorkRecoveryUsed = false;
+  let recoveryDirective: string | undefined;
   const requested = input.audit ? requestedScope(input.request) : [];
 
   const finish = (subtype: "success" | "partial", text: string, code?: string): SelectorLoopResult => ({
@@ -107,34 +112,66 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         ...entries.map((entry) => entry.id),
         ...(attachments === 0 ? ["answer"] : ["request_complete"]),
       ];
+      const automaticRecovery = recoveryDirective;
       const snapshot = [
         `Request: ${input.request}`,
         renderSelectorSnapshot(handoff()),
         `Eligible choices: ${allowed.join(", ")}.`,
         choiceCorrected ? `The previous reply was not one of: ${allowed.join(", ")}.` : "",
       ].filter(Boolean).join("\n\n");
-      const raw = await input.choose(snapshot, allowed);
+      const raw = automaticRecovery ? "" : await input.choose(snapshot, allowed);
       if (input.signal.aborted || now() >= deadline()) continue;
-      const fused = input.fusedFirstAction ? parseFusedChoice(raw, allowed) : undefined;
-      const choice = input.fusedFirstAction ? fused?.choice : parseChoice(raw, allowed);
+      const fused = !automaticRecovery && input.fusedFirstAction ? parseFusedChoice(raw, allowed) : undefined;
+      let choice = automaticRecovery && allowed.includes("worker")
+        ? "worker"
+        : input.fusedFirstAction ? fused?.choice : parseChoice(raw, allowed);
       if (!choice) {
-        if (choiceCorrected) return finish("partial", finalText(input, deliverables, paths, sensors, "The harness choice was not valid.", "invalid_choice", lastReport), "invalid_choice");
-        choiceCorrected = true;
-        continue;
-      }
-      primedRead = "";
-      if (fused?.readPath) {
-        if (!input.readFile) {
-          if (choiceCorrected) return finish("partial", finalText(input, deliverables, paths, sensors, "The harness choice was not valid.", "invalid_choice", lastReport), "invalid_choice");
+        if (!choiceCorrected) {
           choiceCorrected = true;
           continue;
         }
-        try {
-          primedRead = await input.readFile(fused.readPath);
-        } catch {
-          if (choiceCorrected) return finish("partial", finalText(input, deliverables, paths, sensors, "The harness choice was not valid.", "invalid_choice", lastReport), "invalid_choice");
-          choiceCorrected = true;
-          continue;
+        choice = fallbackChoice(allowed, {
+          audit: input.audit === true,
+          readOnly: input.readOnly,
+          planning: input.planning,
+          actionableFailure: actionable,
+        });
+        if (!choice) return finish("partial", finalText(input, deliverables, paths, sensors, "The harness choice was not valid.", "invalid_choice", lastReport), "invalid_choice");
+      }
+      primedRead = "";
+      recoveryDirective = undefined;
+      if (fused?.readPath) {
+        if (!input.readFile) {
+          if (!choiceCorrected) {
+            choiceCorrected = true;
+            continue;
+          }
+          const fallback = fallbackChoice(allowed, {
+            audit: input.audit === true,
+            readOnly: input.readOnly,
+            planning: input.planning,
+            actionableFailure: actionable,
+          });
+          if (!fallback) return finish("partial", finalText(input, deliverables, paths, sensors, "The harness choice was not valid.", "invalid_choice", lastReport), "invalid_choice");
+          choice = fallback;
+        }
+        if (input.readFile) {
+          try {
+            primedRead = await input.readFile(fused.readPath);
+          } catch {
+            if (!choiceCorrected) {
+              choiceCorrected = true;
+              continue;
+            }
+            const fallback = fallbackChoice(allowed, {
+              audit: input.audit === true,
+              readOnly: input.readOnly,
+              planning: input.planning,
+              actionableFailure: actionable,
+            });
+            if (!fallback) return finish("partial", finalText(input, deliverables, paths, sensors, "The harness choice was not valid.", "invalid_choice", lastReport), "invalid_choice");
+            choice = fallback;
+          }
         }
       }
       choiceCorrected = false;
@@ -160,10 +197,11 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       const guide = input.audit
         ? "Return grounded findings now. For each defect, give its location and failure in one sentence, then give the later change in one sentence. Quote the exact replacement expression for a localized fix. Use supplied check evidence. Do not edit."
         : ROLE_GUIDES[choice] ?? "";
+      const recoveryGuide = automaticRecovery ?? "";
       const artifactGuide = input.artifact
         ? `Read back ${input.artifact.path} after writing it, and compare the content with the source data and the request.`
         : "";
-      const brief = renderMakerHandoff(handoff(), [guide, artifactGuide, primedRead ? `Already read:\n${primedRead}` : "", !input.audit && REPORT_GUIDE, `Request: ${input.request}`].filter(Boolean).join("\n\n"));
+      const brief = renderMakerHandoff(handoff(), [guide, recoveryGuide, artifactGuide, primedRead ? `Already read:\n${primedRead}` : "", !input.audit && REPORT_GUIDE, `Request: ${input.request}`].filter(Boolean).join("\n\n"));
       await input.onProgress?.(`Harness: ${choice}`);
       const evidence = await input.runAttachment(choice, brief);
       attachments += 1;
@@ -210,7 +248,20 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       const decision = await completion();
       if (input.signal.aborted || now() >= deadline()) continue;
       if (decision.ok) return delivered();
+      if (automaticRecovery && paths.length === 0) {
+        const open = deliverables.filter((item) => item.status === "open").map((item) => item.text);
+        const blocker = open.length > 0 ? open.join("; ") : lastReport || decision.refusal;
+        return finish("partial", finalText(input, deliverables, paths, sensors, blocker, "missing_deliverable", lastReport), "missing_deliverable");
+      }
       refusal = decision.refusal;
+      if (!missingWorkRecoveryUsed && !input.audit && !input.readOnly && !input.planning && paths.length === 0 && attachments < MAX_ATTACHMENTS) {
+        missingWorkRecoveryUsed = true;
+        recoveryDirective = [
+          "Recovery for the missing deliverable: the previous attachment did not record a workspace write.",
+          lastReport ? `Previous attachment report (context only):\n${lastReport}` : "No prior report was returned.",
+          "Do not return another survey, plan, or probe. Use at most one targeted read if needed, then write the smallest runnable or directly usable end-to-end slice now. If a concrete blocker prevents a write, report that blocker plainly.",
+        ].join("\n\n");
+      }
     }
   } catch (error) {
     if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
@@ -220,6 +271,24 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
   }
 
   async function completion() {
+    const browserFiles = input.browserFiles?.();
+    const browserReceipts: CheckReceipt[] = [];
+    if (input.contract?.requirements.some((item) => item.verifierIds.includes("browser_interaction")) && browserFiles) {
+      const fingerprint = fingerprintTextFiles(browserFiles);
+      const dependencies = browserDependencyReceipt(browserFiles, fingerprint);
+      browserReceipts.push(dependencies);
+      await emitCheck(`Browser dependencies · ${dependencies.outcome} · ${dependencies.evidenceRef}`);
+      await emitCheck("Browser interaction · running in an isolated local Chromium session.");
+      const runtime = await runBrowserInteractionVerifier({
+        files: browserFiles,
+        fingerprint,
+        signal: input.signal,
+        budgetMs: Math.min(12_000, Math.max(0, deadline() - now())),
+      });
+      browserReceipts.push(runtime.entry, runtime.interaction);
+      await emitCheck(`Browser entry · ${runtime.entry.outcome} · ${runtime.entry.evidenceRef}`);
+      await emitCheck(`Browser interaction · ${runtime.interaction.outcome} · ${runtime.interaction.evidenceRef}`);
+    }
     const contractDecision = input.contract
       ? evaluateContract(input.contract, {
           writes: paths,
@@ -229,7 +298,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
             ...(input.provenBasenames?.() ?? []),
             ...(input.artifact && paths.length === 1 && await input.artifact.verified() ? [baseName(input.artifact.path)] : []),
           ],
-        }, receiptsFromSensors(input.contract, sensors))
+        }, [...receiptsFromSensors(input.contract, sensors), ...browserReceipts])
       : undefined;
     if (contractDecision && contractDecision.terminal !== "success") {
       const visible = contractDecision.visible.length > 0 ? ` Visible: ${contractDecision.visible.join("; ")}.` : "";
@@ -267,6 +336,11 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       : report);
   }
 
+  async function emitCheck(line: string): Promise<void> {
+    try { await input.onCheck?.(line.slice(0, 800)); }
+    catch { /* Check display is observational and cannot change the contract result. */ }
+  }
+
   function handoff(): HandoffInput {
     const openRequirements = input.contract
       ? evaluateContract(input.contract, {
@@ -294,6 +368,18 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
 
 function baseName(file: string): string {
   return file.replace(/\\/g, "/").split("/").pop() || file;
+}
+
+function fallbackChoice(
+  allowed: readonly string[],
+  input: { audit: boolean; readOnly: boolean; planning: boolean; actionableFailure: boolean },
+): string | undefined {
+  const preferred = input.audit || input.readOnly || input.planning
+    ? ["planner", "verify"]
+    : input.actionableFailure
+      ? ["retry", "worker", "planner", "verify"]
+      : ["worker", "planner", "verify", "retry"];
+  return preferred.find((id) => allowed.includes(id)) ?? (allowed.includes("answer") ? "answer" : undefined);
 }
 
 function finalText(

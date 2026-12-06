@@ -214,7 +214,7 @@ function stateFor(
 }
 
 const BROWSER_ARTIFACT = /\b(?:build|remake|make|create)\b[\s\S]{0,160}\b(?:game|browser)\b/i;
-const SCRIPT_SRC = /<script[^>]+src=["']([^"']+)["']/gi;
+const HTML_ENTRY = /(?:^|\/)index\.html$/i;
 
 /** A browser deliverable has an entry, local dependencies, and an interaction that files alone cannot close. */
 export function deriveBrowserContract(request: string): TaskContract | undefined {
@@ -230,18 +230,30 @@ export function deriveBrowserContract(request: string): TaskContract | undefined
   };
 }
 
-export function browserDependencyReceipt(files: ReadonlyArray<{ path: string; text: string }>, fingerprint: string): CheckReceipt {
-  const present = new Set(files.map((file) => file.path.replace(/\\/g, "/")));
-  const missing: string[] = [];
-  for (const file of files) {
-    if (!file.path.endsWith(".html")) continue;
-    for (const match of file.text.matchAll(SCRIPT_SRC)) {
-      const src = match[1] ?? "";
-      if (/^https?:/i.test(src)) continue;
-      const resolved = file.path.replace(/\\/g, "/").split("/").slice(0, -1).concat(src).join("/");
-      if (!present.has(resolved)) missing.push(resolved);
+export function missingBrowserDependencies(files: ReadonlyArray<{ path: string; text: string }>): string[] {
+  const present = new Set(files.map(file => file.path.replace(/\\/g, "/")));
+  const missing = new Set<string>();
+  for (const file of files.filter(file => file.path.endsWith(".html"))) {
+    const base = new URL(file.path.replace(/\\/g, "/"), "https://workspace.invalid/");
+    for (const tag of file.text.matchAll(/<(script|link)\b([^>]+)>/gi)) {
+      const attrs = tag[2] ?? "";
+      const script = tag[1]?.toLowerCase() === "script";
+      if (!script && !/\brel\s*=\s*["']stylesheet["']/i.test(attrs)) continue;
+      const ref = attrs.match(script ? /\bsrc\s*=\s*["']([^"']+)["']/i : /\bhref\s*=\s*["']([^"']+)["']/i)?.[1];
+      if (!ref) continue;
+      try {
+        const url = new URL(ref, base);
+        if (url.origin !== base.origin) continue;
+        const target = decodeURIComponent(url.pathname.slice(1));
+        if (!present.has(target)) missing.add(target);
+      } catch { missing.add(ref.slice(0, 200)); }
     }
   }
+  return [...missing];
+}
+
+export function browserDependencyReceipt(files: ReadonlyArray<{ path: string; text: string }>, fingerprint: string): CheckReceipt {
+  const missing = missingBrowserDependencies(files);
   const html = files.some((file) => file.path.endsWith(".html"));
   return {
     verifierId: "browser_dependencies",
@@ -250,6 +262,21 @@ export function browserDependencyReceipt(files: ReadonlyArray<{ path: string; te
     outcome: html && missing.length === 0 ? "pass" : "missing",
     fresh: true,
     evidenceRef: missing.join(", ") || "resolved",
+  };
+}
+
+/** Source inspection cannot certify that a generated browser interaction works. */
+export function browserInteractionReceipt(files: ReadonlyArray<{ path: string; text: string }>, fingerprint: string): CheckReceipt {
+  const entries = files.filter((file) => HTML_ENTRY.test(file.path.replace(/\\/g, "/")));
+  return {
+    verifierId: "browser_interaction",
+    requirementIds: ["R-interaction"],
+    inputFingerprint: fingerprint,
+    outcome: "missing",
+    fresh: false,
+    evidenceRef: entries.length > 0
+      ? "Source inspected; isolated browser interaction was not run, so the control behavior is unverified."
+      : "No index.html entry; isolated browser interaction was not run.",
   };
 }
 

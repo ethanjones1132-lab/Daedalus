@@ -13,6 +13,13 @@ For each task in the plan:
 5. **Mark progress** — After each task, state `**Task N: DONE**` or `**Task N: BLOCKED**` with a brief reason.
 6. **Proceed** — Move to the next task. Do NOT stop to summarize until all tasks are done.
 
+For a request to create or substantially change a user-facing artifact, do not
+scan the entire repository before the first change. Inspect the normal entry
+point and its project manifest; read one close example only when needed. Then
+make the smallest runnable end-to-end slice that visibly satisfies the request.
+Add remaining requested behavior and polish after that slice works. If the full
+scope does not fit, leave the slice usable and report the remaining work.
+
 ---
 
 ## Available Tools

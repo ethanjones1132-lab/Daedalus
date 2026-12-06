@@ -56,6 +56,27 @@ test("a cancelled hash stays unverified and a matching after-hash is only observ
   expect(observed.checkpoint().effects).toHaveLength(1);
 });
 
+test("maker activity aggregates tool calls and real usage without retaining token-like payload fields", () => {
+  const journal = createTurnJournal({ sessionId: "s", turnId: "activity" });
+  journal.record({
+    kind: "maker_activity",
+    eventKey: "activity:tool:one",
+    payload: { activityType: "tool_started", callId: "call-1", tool: "read_file", target: "src/a.ts" },
+  });
+  journal.record({
+    kind: "maker_activity",
+    eventKey: "activity:usage:one",
+    payload: { activityType: "usage", requestKey: "1:1", inputCount: 1200, completionCount: 5482, generated_tokens: 5482 },
+  });
+  journal.record({
+    kind: "maker_activity",
+    eventKey: "activity:usage:two",
+    payload: { activityType: "usage", requestKey: "1:2", inputCount: 300, completionCount: 10 },
+  });
+  expect(journal.checkpoint().makerActivity).toEqual({ toolCalls: 1, requests: 2, promptTokens: 1500, completionTokens: 5492 });
+  expect(journal.read().some((row) => "generated_tokens" in row.payload)).toBe(false);
+});
+
 test("sessions, denials, and same basenames stay distinct across a restart", () => {
   const dir = mkdtempSync(join(tmpdir(), "jarvis-journal-"));
   const dbPath = join(dir, "server-state.db");

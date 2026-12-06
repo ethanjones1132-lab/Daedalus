@@ -1,3 +1,4 @@
+import { bufferLocalModelOutput } from "./harness/local-model-output";
 // ═══════════════════════════════════════════════════════════════
 // ── Jarvis Bun Server v2.0 ──
 // ═══════════════════════════════════════════════════════════════
@@ -86,8 +87,9 @@ import { handleAgentRequest, isAgentRoute, reportAgentsRoot } from "./agent-rout
 import { handleTuningProposalsRequest } from "./tuning-routes";
 import { createCheckerModelCall, createDelegateMakerTurn, createHarnessExecution } from "./harness/execution";
 import { runChatHarnessSelector } from "./harness/chat-selector";
-import { recoverUnfinishedWork, recordDispatchRoute } from "./harness/selector-checkpoints";
-import { decideWorkspaceRoute } from "./harness/selector-gate";
+import { createSelectorTranscript } from "./harness/selector-transcript";
+import { readWorkHandoff, recoverUnfinishedWork, recordDispatchRoute } from "./harness/selector-checkpoints";
+import { isArtifactRequest, decideWorkspaceRoute } from "./harness/selector-gate";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
 import { createKnownProjectRootResolver } from "./harness/project-roots";
 import { HarnessStore } from "./harness/store";
@@ -1852,6 +1854,14 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         return false;
       }
     };
+    const localTextDisplay = (model: string) => {
+      let sequence = 0;
+      return bufferLocalModelOutput(async ({ requestId, channel, text }) => {
+        await streamWrite("data: " + JSON.stringify({ type: "selector_model_output", source: "local_inference", model,
+          session_id: sessionId, request_id: requestId, event_id: requestId + ":" + ++sequence,
+          occurred_at: new Date().toISOString(), channel, text }) + "\n\n");
+      });
+    };
     const withLlamaWarmup = (
       stage: string,
       signal: AbortSignal,
@@ -2514,10 +2524,22 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         selectorDirect = true;
       } else if (selectorEligible && activeWorkspacePath) {
         extendForLocalInference(turnBudget, cfg.active_backend);
+        // Empty-project delivery on the local 35B model needs both a code-sized
+        // generation and independent verification after prompt processing.
+        if (!decision.readOnly && isArtifactRequest(decision.objective ?? message) && turnBudget.turn_ms < 600_000) {
+          turnBudget.extendForLocalModelWarmup("executor", 600_000 - turnBudget.turn_ms);
+        }
+        let lastChangedAt = 0;
         const execution = serverHarnessExecution();
+        const prior = decision.reason === "resume_unfinished" && recorded.workId ? readWorkHandoff(recorded.workId) : undefined;
         const selectorMessage = decision.reason === "resume_unfinished" && decision.objective
-          ? `${decision.objective}\n\nResume note: ${message}`
+          ? [decision.objective, prior?.nextAction, ...(prior?.missing ?? []), "Resume note: " + message].filter(Boolean).join("\n\n")
           : message;
+        const transcript = createSelectorTranscript({
+          sessionId, model: cfg.llama_cpp.model, startedAt: turnBudget.startedAt,
+          write: async (frame) => { await streamWrite("data: " + JSON.stringify(frame) + "\n\n"); },
+        });
+        await transcript.start();
         const envSelectorFlag = (name: string, fallback: boolean): boolean => {
           const value = process.env[name];
           if (value === "1") return true;
@@ -2553,10 +2575,24 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           sensors: execution.sensors,
           runMaker: execution.runMaker,
           ...(ctx.requestApproval ? { requestApproval: ctx.requestApproval } : {}),
-          onProgress: async (line) => {
-            await streamWrite(`data: ${JSON.stringify({ type: "stream_event", delta: { text: `${line}\n` }, session_id: sessionId })}\n\n`);
+          onProgress: transcript.progress,
+          onModelOutput: transcript.modelOutput,
+          onCheck: transcript.check,
+          onArtifact: transcript.artifact,
+          onActivity: async (event) => {
+            // At the observed 16 tok/s, a valid multi-thousand-token tool argument
+            // can outlive the initial local window. Give an active edit time to
+            // finish, with a firm cap and no extensions for repeated inspections.
+            if (event.type === "tool_result" && event.ok && event.changed) lastChangedAt = Date.now();
+            const productive = (event.type === "progress" && Date.now() - lastChangedAt < 120_000) || (event.type === "progress" && event.phase === "generating" && (event.output_chars ?? 0) >= 2048)
+              || (event.type === "tool_result" && event.ok && event.changed);
+            if (!decision.readOnly && productive && turnBudget.remainingMs() < 90_000 && turnBudget.turn_ms < 900_000) {
+              turnBudget.extendForLocalModelWarmup("executor", Math.min(90_000, 900_000 - turnBudget.turn_ms));
+            }
+            await transcript.activity(event);
           },
-        });
+          onSelectorUsage: transcript.selectorUsage,
+        }).finally(transcript.finish);
         if (selected.kind === "direct") selectorDirect = true;
         else {
           recordMemoryTerminal(selected.subtype === "success" ? "completed" : "partial", selected.code ?? null);
@@ -3400,6 +3436,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           let degenerateCheckCounter = 0;
           let degenerateStreamDetected = false;
           const stageName = callOptions?.stageLabel ?? "agent";
+          const localDisplay = actualProviderUsed === "llama_cpp" ? localTextDisplay(actualModelUsed) : undefined;
           const localReasoning = actualProviderUsed === "llama_cpp"
             ? createLocalReasoningGuard(requestBody.reasoning_budget_tokens) : undefined;
           let localReasoningLimitExceeded = false;
@@ -3602,6 +3639,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 if (deltaText.reasoning) {
                   markTransportProgress();
                   if (localReasoning) {
+                    await localDisplay?.push("reasoning", deltaText.reasoning);
                     const status = localReasoning.push(deltaText.reasoning);
                     if (status === "repeating" || status === "over_budget") {
                       degenerateStreamDetected = status === "repeating";
@@ -3617,7 +3655,10 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                     }
                   }
                 }
-                if (deltaText.visible || choice.delta?.tool_calls?.length) localReasoning?.finishPhase();
+                if (deltaText.visible || choice.delta?.tool_calls?.length) {
+                  localReasoning?.finishPhase();
+                  await localDisplay?.flush();
+                }
                 let chunkText = deltaText.visible;
                 if (chunkText) {
                   chunkText = chunkText.replace(/<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|<\|im_sep\|>/g, "");
@@ -6137,6 +6178,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         let visibleProgressTimeoutFired = false;
         let localReasoningLimitExceeded = false;
         let localFinishReason: string | undefined;
+        const localDisplay = isLlamaCpp ? localTextDisplay(actualModelUsed) : undefined;
         const localReasoning = isLlamaCpp ? createLocalReasoningGuard(requestBody.reasoning_budget_tokens) : undefined;
         const streamLiveness = createStreamLivenessTracker({
           interTokenMs: MODEL_INTER_TOKEN_TIMEOUT_MS,
@@ -6268,6 +6310,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 if (agentDelta.reasoning) {
                   markSemanticProgress(false);
                   if (localReasoning) {
+                    await localDisplay?.push("reasoning", agentDelta.reasoning);
                     const status = localReasoning.push(agentDelta.reasoning);
                     if (status === "repeating" || status === "over_budget") {
                       degenerateStreamDetected = status === "repeating";
@@ -6281,7 +6324,10 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                     }
                   }
                 }
-                if (agentDelta.visible || choice?.delta?.tool_calls?.length) localReasoning?.finishPhase();
+                if (agentDelta.visible || choice?.delta?.tool_calls?.length) {
+                  localReasoning?.finishPhase();
+                  await localDisplay?.flush();
+                }
                 let content: string | undefined = agentDelta.visible || undefined;
                 if (content) {
                   // Strip ChatML leakage tokens
