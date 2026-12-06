@@ -29,3 +29,11 @@ The screenshot shows two different terminal states. The first turn was explicitl
 The workspace's explicit write-approval policy applies in live acceptance. Each requested tool decision and each continuation prompt is counted separately. The local model authors the game in an empty directory. The reviewer operates it independently and leaves the generated source as produced.
 
 The first desktop integration run (813a780d-8a53-4138-97de-0920d705951f) exposed a further gap. Real activity appeared, but labels replaced the local model's words. It spent 51 seconds selecting its initial worker, created a package manifest and HTML shell, and finished partial after 8 minutes. The entry referenced six missing CSS and JavaScript files. The follow-up adds incremental text from the configured local API, skips the redundant role-selection call for a newly verified empty project, and gives the worker the direct-open entry as its first concrete action.
+
+## Desktop verification
+
+On December 6, 2026, Session `c063d16f-3549-4da8-b075-652e73cb8414` ran the unchanged Night Shift prompt in an empty bound directory on desktop build `cd06a1e`. Its thinking panel changed 73 seconds into the turn and its response panel at 87 seconds. Both panels initially grew below the visible viewport. The follow-up follows activity while pinned, respects upward scrolling, keeps the active channel expanded, and keeps interim token counts in the composer. The last 8,192 characters of each local output channel are retained per request subject to the Session ledger's bounds.
+
+That run finished partial at 15 minutes. SQLite recorded 21,124 input and output tokens, three calls and one user message. Five local output panels were restored after reloading the desktop. The first 8,192-token reply was truncated before it formed a valid tool call. The retry wrote a 9,967-byte HTML file whose inline script ended inside a function. The isolated browser loaded the page and failed the interaction check. The fixture and captures are under `D:/jarvis-lab/Night-Shift`.
+
+The follow-up gives the initial selector write the larger output allowance previously available only after truncation, asks for a compact but complete runnable slice, and requires the browser's own load receipt for the entry. A source read-back alone cannot certify browser loading.
