@@ -32,6 +32,8 @@ export interface ChatSelectorInput {
   onSelectorUsage?: import("./selector-model").ChoiceRequest["onUsage"];
   onArtifact?: (relativePath: string) => Promise<void> | void;
   onCheck?: (line: string) => Promise<void> | void;
+  /** One-time turn-budget repair request after the runtime proves browser interaction failed. */
+  onBrowserRepairRequested?: (receipt: CheckReceipt) => Promise<void> | void;
   onProgress?: (line: string) => Promise<void> | void;
   files?: WorkspaceFiles;
   fetch?: typeof fetch;
@@ -64,6 +66,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   let startWithWorker = newWorkspaceBuild;
   const checkAudit = audit && plan.manifest.sensors.length > 0;
   const browserChecks = new Map<string, string>();
+  let browserRepairRequested = false;
   let attachmentCount = 0;
   let selectorCalls = 0;
   let auditBatch: HarnessSensorBatch | undefined;
@@ -176,6 +179,13 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               const runtime = await verify({ files: currentFiles, fingerprint, signal: input.signal, budgetMs });
               await recordCheck(`Browser entry · ${runtime.entry.outcome} · ${runtime.entry.evidenceRef}`);
               await recordCheck(`Browser interaction · ${runtime.interaction.outcome} · ${runtime.interaction.evidenceRef}`);
+              if (!browserRepairRequested && input.onBrowserRepairRequested &&
+                runtime.interaction.verifierId === "browser_interaction" && runtime.interaction.outcome === "fail" &&
+                runtime.interaction.requirementIds.includes("R-interaction")) {
+                browserRepairRequested = true;
+                try { await input.onBrowserRepairRequested(runtime.interaction); }
+                catch { /* Budget escalation is best-effort; final verification still gates completion. */ }
+              }
               const feedback = renderBrowserWriteFeedback(entryPath, dependencies, runtime);
               if (runtime.interaction.outcome === "fail") {
                 const entry = currentFiles.find(file => file.path === entryPath);

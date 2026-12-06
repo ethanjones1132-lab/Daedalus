@@ -423,6 +423,8 @@ const TOTAL_TURN_TIMEOUT_MS = Math.min(
   3_600_000,
   Math.max(60_000, Number(process.env.JARVIS_TOTAL_TURN_TIMEOUT_MS ?? 480_000) || 480_000),
 );
+const LOCAL_BROWSER_REPAIR_WINDOW_MS = 6 * 60_000;
+const LOCAL_BROWSER_REPAIR_TURN_CAP_MS = 21 * 60_000;
 const CRON_EXECUTION_DEADLINE_MS = Math.min(
   3_600_000,
   Math.max(1_000, Number(process.env.JARVIS_CRON_DEADLINE_MS ?? 240_000) || 240_000),
@@ -2530,6 +2532,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           turnBudget.extendForLocalModelWarmup("executor", 600_000 - turnBudget.turn_ms);
         }
         let lastChangedAt = 0;
+        let browserRepairExtensionGranted = false;
         const execution = serverHarnessExecution();
         const prior = decision.reason === "resume_unfinished" && recorded.workId ? readWorkHandoff(recorded.workId) : undefined;
         const selectorMessage = decision.reason === "resume_unfinished" && decision.objective
@@ -2579,6 +2582,15 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           onModelOutput: transcript.modelOutput,
           onCheck: transcript.check,
           onArtifact: transcript.artifact,
+          onBrowserRepairRequested: (receipt) => {
+            if (browserRepairExtensionGranted || decision.readOnly ||
+              receipt.verifierId !== "browser_interaction" || receipt.outcome !== "fail" ||
+              !receipt.requirementIds.includes("R-interaction")) return;
+            browserRepairExtensionGranted = true;
+            const remainingRepairWindow = Math.max(0, LOCAL_BROWSER_REPAIR_TURN_CAP_MS - turnBudget.turn_ms);
+            const grantMs = Math.min(LOCAL_BROWSER_REPAIR_WINDOW_MS, remainingRepairWindow);
+            if (grantMs > 0) turnBudget.extendForLocalModelWarmup("executor", grantMs);
+          },
           onActivity: async (event) => {
             // At the observed 16 tok/s, a valid multi-thousand-token tool argument
             // can outlive the initial local window. Give an active edit time to

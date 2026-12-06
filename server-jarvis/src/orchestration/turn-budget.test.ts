@@ -51,6 +51,21 @@ describe("turn budgets", () => {
     expect(budget.finalStreamDeadlineAt()).toBe(240_000);
   });
 
+  test("a first browser repair window adds at most six minutes and caps the total at 21 minutes", () => {
+    const budget = createTurnBudget("full_execution", "high", 0);
+    budget.extendForLocalModelWarmup("executor", 15 * 60_000 - budget.turn_ms);
+    expect(budget.turn_ms).toBe(15 * 60_000);
+
+    const grant = Math.min(6 * 60_000, 21 * 60_000 - budget.turn_ms);
+    budget.extendForLocalModelWarmup("executor", grant);
+    expect(grant).toBe(6 * 60_000);
+    expect(budget.turn_ms).toBe(21 * 60_000);
+    expect(budget.deadlineAt).toBe(21 * 60_000);
+
+    const repeatedFailureGrant = Math.min(6 * 60_000, Math.max(0, 21 * 60_000 - budget.turn_ms));
+    expect(repeatedFailureGrant).toBe(0);
+  });
+
   test("a local backend gets a window sized for local latency, cloud backends do not", () => {
     // Installed app, 2026-12-04: a plain question died at the 45s answer_only
     // window, 26s of which was routing.
