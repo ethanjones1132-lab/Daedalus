@@ -30,16 +30,18 @@ const externalPage = `<!doctype html>
 const touchWorkingPage = `<!doctype html><html><head><meta charset="utf-8"><title>Touch controls</title>
 <style>#touch-controls{display:none}@media (pointer: coarse){#touch-controls{display:flex}}</style></head>
 <body><button id="desktop-start">Start</button><output id="state">Idle</output>
-<div id="touch-controls"><button id="rotate-left" aria-label="Rotate left">Rotate left</button></div>
-<script>document.querySelector('#desktop-start').addEventListener('click',()=>{document.querySelector('#state').textContent='Started'});
-document.querySelector('#rotate-left').addEventListener('click',()=>{document.querySelector('#state').textContent='Rotated left'});</script></body></html>`;
+<div id="fillers">${Array.from({ length: 10 }, (_, index) => `<button id="filler-${index}">Filler ${index}</button>`).join("")}</div>
+<div style="height:1100px"></div><div id="touch-controls"><button id="rotate-left" aria-label="Rotate left">Rotate left</button></div>
+<script>let paused=false;document.querySelector('#desktop-start').addEventListener('click',()=>{paused=true;document.querySelector('#state').textContent='Paused'});
+document.querySelector('#rotate-left').addEventListener('pointerdown',e=>{e.preventDefault();if(paused)throw new Error('desktop probe paused the game');document.querySelector('#state').textContent='Rotated left'});</script></body></html>`;
 
 const touchBrokenPage = `<!doctype html><html><head><meta charset="utf-8"><title>Broken touch control</title>
 <style>#touch-controls{display:none}@media (pointer: coarse){#touch-controls{display:flex}}</style></head>
 <body><button id="desktop-start">Start</button><output id="state">Idle</output>
-<div id="touch-controls"><button id="rotate-left" aria-label="Rotate left">Rotate left</button></div>
+<div id="fillers">${Array.from({ length: 10 }, (_, index) => `<button id="broken-filler-${index}">Filler ${index}</button>`).join("")}</div>
+<div style="height:1100px"></div><div id="touch-controls"><button id="rotate-left" aria-label="Rotate left">Rotate left</button></div>
 <script>document.querySelector('#desktop-start').addEventListener('click',()=>{document.querySelector('#state').textContent='Started'});
-document.querySelector('#rotate-left').addEventListener('click',()=>rotateCCW());</script></body></html>`;
+document.querySelector('#rotate-left').addEventListener('pointerdown',e=>{e.preventDefault();rotateCCW()});</script></body></html>`;
 
 describe("isolated browser runtime verifier", () => {
   test("a missing browser leaves both browser requirements explicitly unverified", async () => {
@@ -87,7 +89,8 @@ describe("isolated browser runtime verifier", () => {
     });
     expect(working.entry.outcome).toBe("pass");
     expect(working.interaction.outcome).toBe("pass");
-    expect(working.interaction.evidenceRef).toContain("Touch-only controls tested with touch input: Rotate left");
+    expect(working.interaction.evidenceRef).toContain("Coarse-pointer controls exercised:");
+    expect(working.interaction.evidenceRef).toContain("Rotate left (touch)");
 
     const brokenFiles = [{ path: "index.html", text: touchBrokenPage }];
     const broken = await runBrowserInteractionVerifier({
