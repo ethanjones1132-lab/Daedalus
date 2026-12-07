@@ -5,6 +5,14 @@ import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 const REQUEST = "Hey bud, I want you to try and build me a remake of tetris that is fully comprehensive and plays in the browser.";
 
 describe("browser deliverable requirements", () => {
+  test("repairing an existing browser game keeps the browser checks", () => {
+    const contract = deriveContract({
+      request: "Repair the existing Night Shift browser game for phones.",
+      audit: false, readOnly: false, requiredVerifierIds: [],
+    });
+    expect(contract.requirements.flatMap(item => item.verifierIds)).toContain("browser_interaction");
+  });
+
   test("a fresh static browser project selects the browser contract instead of claiming no supported check", () => {
     const source: Record<string, string> = {};
     const files: WorkspaceFiles = {

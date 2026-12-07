@@ -27,6 +27,22 @@ const externalPage = `<!doctype html>
 <body><main><h1>Counter</h1><button id="start">Start</button><output id="state">Idle</output></main>
 <script>document.querySelector('#start').addEventListener('click', () => { document.querySelector('#state').textContent = 'Running'; });</script></body></html>`;
 
+const touchWorkingPage = `<!doctype html><html><head><meta charset="utf-8"><title>Touch controls</title>
+<style>#touch-controls{display:none}@media (pointer: coarse){#touch-controls{display:flex}}</style></head>
+<body><button id="desktop-start">Start</button><output id="state">Idle</output>
+<div id="fillers">${Array.from({ length: 10 }, (_, index) => `<button id="filler-${index}">Filler ${index}</button>`).join("")}</div>
+<div style="height:1100px"></div><div id="touch-controls"><button id="rotate-left" aria-label="Rotate left">Rotate left</button></div>
+<script>let paused=false;document.querySelector('#desktop-start').addEventListener('click',()=>{paused=true;document.querySelector('#state').textContent='Paused'});
+document.querySelector('#rotate-left').addEventListener('pointerdown',e=>{e.preventDefault();if(paused)throw new Error('desktop probe paused the game');document.querySelector('#state').textContent='Rotated left'});</script></body></html>`;
+
+const touchBrokenPage = `<!doctype html><html><head><meta charset="utf-8"><title>Broken touch control</title>
+<style>#touch-controls{display:none}@media (pointer: coarse){#touch-controls{display:flex}}</style></head>
+<body><button id="desktop-start">Start</button><output id="state">Idle</output>
+<div id="fillers">${Array.from({ length: 10 }, (_, index) => `<button id="broken-filler-${index}">Filler ${index}</button>`).join("")}</div>
+<div style="height:1100px"></div><div id="touch-controls"><button id="rotate-left" aria-label="Rotate left">Rotate left</button></div>
+<script>document.querySelector('#desktop-start').addEventListener('click',()=>{document.querySelector('#state').textContent='Started'});
+document.querySelector('#rotate-left').addEventListener('pointerdown',e=>{e.preventDefault();rotateCCW()});</script></body></html>`;
+
 describe("isolated browser runtime verifier", () => {
   test("a missing browser leaves both browser requirements explicitly unverified", async () => {
     const files = [{ path: "index.html", text: workingPage }];
@@ -63,6 +79,32 @@ describe("isolated browser runtime verifier", () => {
     expect(broken.interaction.outcome).toBe("fail");
     expect(broken.interaction.evidenceRef).toContain("No visible page state changed");
   }, 30_000);
+
+  test.skipIf(!hasInstalledBrowser())("coarse-pointer-only buttons are tapped and runtime errors name their source and control", async () => {
+    const workingFiles = [{ path: "index.html", text: touchWorkingPage }];
+    const working = await runBrowserInteractionVerifier({
+      files: workingFiles,
+      fingerprint: fingerprintTextFiles(workingFiles),
+      budgetMs: 12_000,
+    });
+    expect(working.entry.outcome).toBe("pass");
+    expect(working.interaction.outcome).toBe("pass");
+    expect(working.interaction.evidenceRef).toContain("Coarse-pointer controls exercised:");
+    expect(working.interaction.evidenceRef).toContain("Rotate left (touch)");
+
+    const brokenFiles = [{ path: "index.html", text: touchBrokenPage }];
+    const broken = await runBrowserInteractionVerifier({
+      files: brokenFiles,
+      fingerprint: fingerprintTextFiles(brokenFiles),
+      budgetMs: 12_000,
+    });
+    expect(broken.entry.outcome).toBe("pass");
+    expect(broken.interaction.outcome).toBe("fail");
+    expect(broken.interaction.evidenceRef).toContain('touch control "Rotate left"');
+    expect(broken.interaction.evidenceRef).toContain("rotateCCW is not defined");
+    expect(broken.interaction.evidenceRef).toContain("index.html:");
+    expect(broken.errorSource).toMatchObject({ path: "index.html", line: expect.any(Number) });
+  }, 45_000);
 
   test.skipIf(!hasInstalledBrowser())("an HTML entry truncated inside its script reports a repairable location", async () => {
     const files = [{ path: "index.html", text: "<button>Play</button>\n<script>function start() {}" }];

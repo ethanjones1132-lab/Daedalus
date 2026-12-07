@@ -287,7 +287,7 @@ export function projectWorkHandoff(handoff: WorkHandoff): { journal: string; nat
     `Files observed on disk: ${handoff.observed.map((file) => file.path).join(", ") || "none"}.`,
     handoff.missing.length > 0 ? `Missing: ${handoff.missing.join(", ")}.` : "",
     handoff.unverified.length > 0 ? `Unverified: ${handoff.unverified.join(", ")}.` : "",
-    handoff.lastCheck ? `Last check: ${handoff.lastCheck}.` : "",
+    handoff.lastCheck ? `Last check: ${handoff.lastCheck.replace(/[.]$/, "")}.` : "",
     `Model requests: ${handoff.modelRequestCount ?? 0}.`,
     `Tool calls: ${handoff.toolCount ?? 0}.`,
     `Next: ${handoff.nextAction}`,

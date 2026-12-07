@@ -489,6 +489,49 @@ function requestTimedOut(error: unknown): boolean {
     value === "TimeoutError" || value === "UND_ERR_HEADERS_TIMEOUT" || value === "UND_ERR_BODY_TIMEOUT");
 }
 
+function createModelRequestSignal(
+  parent: AbortSignal,
+  workDeadlineAt: () => number | undefined,
+  now: () => number,
+): { signal: AbortSignal; workDeadlineExpired(): boolean; dispose(): void } {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onParentAbort = () => controller.abort(parent.reason);
+  if (parent.aborted) onParentAbort();
+  else parent.addEventListener("abort", onParentAbort, { once: true });
+  const expire = () => {
+    timer = undefined;
+    if (parent.aborted) return;
+    const deadlineAt = workDeadlineAt();
+    if (deadlineAt === undefined) return;
+    const remaining = deadlineAt - now();
+    if (remaining > 0) {
+      timer = setTimeout(expire, remaining);
+      return;
+    }
+    timedOut = true;
+    controller.abort(new DOMException("Maker work deadline reached", "TimeoutError"));
+  };
+  const initialDeadline = workDeadlineAt();
+  if (initialDeadline !== undefined) {
+    const remaining = initialDeadline - now();
+    if (remaining <= 0) expire();
+    else timer = setTimeout(expire, remaining);
+  }
+  return {
+    signal: controller.signal,
+    workDeadlineExpired: () => {
+      const deadlineAt = workDeadlineAt();
+      return timedOut || (deadlineAt !== undefined && now() >= deadlineAt);
+    },
+    dispose: () => {
+      if (timer !== undefined) clearTimeout(timer);
+      parent.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
 function boundedPath(value: unknown): string {
   const raw = typeof value === "string" ? value.replace(/\\/g, "/").trim() : "";
   const relative = raw.split("/").filter((part) => part && part !== "." && part !== "..").join("/");
@@ -569,6 +612,20 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
   let profileRetried = false;
   const guard = guardByRun.get(signal) ?? { failures: new Map<string, number>() };
   guardByRun.set(signal, guard);
+  const clock = input.now ?? Date.now;
+  const workDeadline = (): number | undefined => typeof input.workDeadlineAt === "function"
+    ? input.workDeadlineAt()
+    : input.workDeadlineAt;
+  const workWindowClosed = (): boolean => {
+    const deadlineAt = workDeadline();
+    return deadlineAt !== undefined && clock() >= deadlineAt;
+  };
+  const finalizeForChecks = (): InklingMakerResult => {
+    const narrative = "Work time ended; the app is checking the current workspace now.";
+    evidence.outcome = "finished";
+    evidence.report = narrative;
+    return { ok: true, narrative };
+  };
 
   try {
     const endpoint = modelEndpoint(backend.base_url);
@@ -579,16 +636,29 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         model: backend.model,
         fallback_attempt: fallbackAttempt,
       });
+      const requestDeadline = createModelRequestSignal(signal, workDeadline, clock);
+      if (requestDeadline.workDeadlineExpired()) {
+        finishAttempt(signal.aborted ? "cancelled" : "request_timeout");
+        requestDeadline.dispose();
+        throw requestDeadline.signal.reason ?? new DOMException("Maker work deadline reached", "TimeoutError");
+      }
       try {
-        const response = await request(endpoint, init);
+        const response = await request(endpoint, { ...init, signal: requestDeadline.signal });
         if (!response.ok) finishAttempt("http_error");
-        return { response, finishAttempt };
+        return {
+          response,
+          finishAttempt,
+          signal: requestDeadline.signal,
+          workDeadlineExpired: requestDeadline.workDeadlineExpired,
+          dispose: requestDeadline.dispose,
+        };
       } catch (error) {
         finishAttempt(signal.aborted
           ? "cancelled"
-          : requestTimedOut(error)
+          : requestDeadline.workDeadlineExpired() || requestTimedOut(error)
             ? "request_timeout"
             : "network_error");
+        requestDeadline.dispose();
         throw error;
       }
     };
@@ -622,14 +692,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
     let truncatedActionCorrectionUsed = false;
     for (let step = 0; step < MAX_REQUESTS_PER_ROUND; step++) {
       signal.throwIfAborted();
-      const clock = input.now ?? Date.now;
-      const workDeadline = typeof input.workDeadlineAt === "function" ? input.workDeadlineAt() : input.workDeadlineAt;
-      if (wroteThisRound && workDeadline !== undefined && clock() >= workDeadline) {
-        evidence.outcome = "finished";
-        const narrative = findings || "A write landed. The app is checking it before another reply.";
-        evidence.report = narrative;
-        return { ok: true, narrative };
-      }
+      if (workWindowClosed()) return finalizeForChecks();
       if (step === MAX_REQUESTS_PER_ROUND - 1) {
         messages.push({
           role: "user",
@@ -669,6 +732,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       let activityRequest = await startActivityRequest(evidence.requests);
       let response: Response | undefined;
       let finishAttempt: ReturnType<typeof startInferenceAttempt> | undefined;
+      let requestSignal = signal;
+      let requestDeadlineExpired: (() => boolean) | undefined;
+      let disposeRequest = () => {};
       let fallbackAttempt = 0;
       try {
         const tracked = await sendModelRequest({
@@ -682,8 +748,12 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         });
         response = tracked.response;
         finishAttempt = tracked.finishAttempt;
+        requestSignal = tracked.signal;
+        requestDeadlineExpired = tracked.workDeadlineExpired;
+        disposeRequest = tracked.dispose;
       } catch (error) {
         signal.throwIfAborted();
+        if (workWindowClosed()) return finalizeForChecks();
         // An unreachable backend is an outage on every round and step. Gating
         // this on round 1 made a later round fail outright instead of reaching
         // the caller's fallback, so the outage is reported wherever it happens.
@@ -696,10 +766,16 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           };
         } else throw error;
       }
+      if (workWindowClosed() || requestDeadlineExpired?.()) {
+        await response?.body?.cancel();
+        disposeRequest();
+        return finalizeForChecks();
+      }
       // llama.cpp answers 502/503/504 while a proxy or the model loader is not
       // ready; that is the same outage regardless of which round or step saw it.
       if (!response || [502, 503, 504].includes(response.status)) {
         await response?.body?.cancel();
+        disposeRequest();
         evidence.outcome = "unavailable";
         return { ok: false, unavailable: true };
       }
@@ -707,6 +783,8 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       // it, so this retry only fires when that effort was what the server saw.
       if (response.status === 500 && effort === "medium") {
         const errText = await response.text().catch(() => "");
+        disposeRequest();
+        if (workWindowClosed()) return finalizeForChecks();
         if (!/reasoning|effort|medium/i.test(errText)) {
           evidence.outcome = "error";
           return {
@@ -729,9 +807,14 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         }, fallbackAttempt);
         response = tracked.response;
         finishAttempt = tracked.finishAttempt;
+        requestSignal = tracked.signal;
+        requestDeadlineExpired = tracked.workDeadlineExpired;
+        disposeRequest = tracked.dispose;
       }
       if (response.status === 500 && input.profile && !profileRetried && evidence.tool_calls === 0) {
         const errText = await response.text().catch(() => "");
+        disposeRequest();
+        if (workWindowClosed()) return finalizeForChecks();
         if (/template|reasoning|effort|thinking/i.test(errText)) {
           profileRetried = true;
           evidence.profile_transition = `${input.profile.id}->legacy`;
@@ -751,6 +834,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           }, fallbackAttempt);
           response = tracked.response;
           finishAttempt = tracked.finishAttempt;
+          requestSignal = tracked.signal;
+          requestDeadlineExpired = tracked.workDeadlineExpired;
+          disposeRequest = tracked.dispose;
         } else {
           evidence.outcome = "error";
           return { ok: false, errorCode: "http_500", failureDetail: "llama.cpp returned HTTP 500" };
@@ -759,6 +845,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       if (!response.ok) {
         const status = response.status;
         await response.body?.cancel();
+        disposeRequest();
         evidence.outcome = "error";
         return {
           ok: false,
@@ -769,16 +856,18 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
 
       let completion: Awaited<ReturnType<typeof readCompletion>>;
       try {
-        completion = await readCompletion(response, signal, activityRequest.onDelta);
+        completion = await readCompletion(response, requestSignal, activityRequest.onDelta);
       } catch (error) {
-        finishAttempt?.(signal.aborted
-          ? "cancelled"
-          : requestTimedOut(error)
-            ? "request_timeout"
-            : "degenerate_stream");
+        signal.throwIfAborted();
+        if (workWindowClosed() || requestDeadlineExpired?.()) {
+          finishAttempt?.("request_timeout");
+          return finalizeForChecks();
+        }
+        finishAttempt?.(requestTimedOut(error) ? "request_timeout" : "degenerate_stream");
         throw error;
       } finally {
         await activityRequest.flush();
+        disposeRequest();
       }
       const completedChoice = completion.choices?.[0];
       const completedContent = completedChoice?.message?.content;
@@ -788,6 +877,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           ? "success"
           : "empty_completion");
       signal.throwIfAborted();
+      if (workWindowClosed() || requestDeadlineExpired?.()) return finalizeForChecks();
       const cached = completion.timings?.cache_n ?? completion.usage?.prompt_tokens_details?.cached_tokens;
       const promptTokens = completion.usage?.prompt_tokens;
       const requestPrefillTokens = completion.timings?.prompt_n ??
@@ -960,6 +1050,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       errorCode: "request_limit",
       failureDetail: `the maker used all ${MAX_REQUESTS_PER_ROUND} requests in round ${round} without finishing`,
     };
+  } catch (error) {
+    if (!signal.aborted && workWindowClosed()) return finalizeForChecks();
+    throw error;
   } finally {
     if (signal.aborted) evidence.outcome = "cancelled";
     evidence.wall_ms = Math.round(performance.now() - startedAt);

@@ -12,6 +12,8 @@ const MAX_FILES = 96;
 const MAX_FILE_BYTES = 256_000;
 const MAX_TOTAL_BYTES = 2_000_000;
 const MAX_ERRORS = 5;
+const MAX_INTERACTION_TARGETS = 96;
+const MAX_TOUCH_CONTROLS = 12;
 const ALLOWED_EXTENSIONS = new Set([
   ".html", ".css", ".js", ".mjs", ".cjs", ".json", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico",
   ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".wav", ".ogg", ".mp4", ".webm",
@@ -52,11 +54,16 @@ interface PageState {
 interface ClickTarget {
   tag: string;
   type: string;
+  id: string;
+  role: string;
+  index: number;
   text: string;
   x: number;
   y: number;
   width: number;
   height: number;
+  viewportWidth: number;
+  viewportHeight: number;
   disabled: boolean;
 }
 
@@ -358,10 +365,12 @@ const TARGETS_EXPRESSION = `(() => {
     return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) > 0;
   };
   return [...document.querySelectorAll('button,input,select,textarea,[role="button"],canvas')]
-    .filter((element) => visible(element) && !element.disabled).slice(0, 8).map((element) => {
+    .map((element, index) => ({ element, index }))
+    .filter(({ element }) => visible(element) && !element.disabled).slice(0, ${MAX_INTERACTION_TARGETS}).map(({ element, index }) => {
       const rect = element.getBoundingClientRect();
       return {
-        tag: element.tagName.toLowerCase(), type: element.type || '',
+        tag: element.tagName.toLowerCase(), type: element.type || '', id: element.id || '', role: element.getAttribute('role') || '',
+        index, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
         text: String(element.getAttribute('aria-label') || element.innerText || element.value || '').replace(/\\s+/g, ' ').trim().slice(0, 80),
         x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height,
         disabled: Boolean(element.disabled),
@@ -386,6 +395,63 @@ async function evaluate(cdp: CdpSession, expression: string): Promise<unknown> {
 
 async function readPageState(cdp: CdpSession): Promise<PageState | undefined> {
   return parseState(await evaluate(cdp, STATE_EXPRESSION));
+}
+
+async function readVisibleTargets(cdp: CdpSession): Promise<ClickTarget[]> {
+  const rawTargets = await evaluate(cdp, TARGETS_EXPRESSION);
+  return Array.isArray(rawTargets) ? rawTargets as ClickTarget[] : [];
+}
+
+function targetKey(target: ClickTarget): string {
+  return Number.isInteger(target.index) ? `dom-index:${target.index}`
+    : target.id ? `id:${target.id}` : `${target.tag}:${target.role}:${target.type}:${target.text.toLowerCase()}`;
+}
+
+function targetLabel(target: ClickTarget): string {
+  return target.text || (target.id ? `#${target.id}` : `${target.tag}${target.type ? ` (${target.type})` : ""}`);
+}
+
+function isButtonTarget(target: ClickTarget): boolean {
+  return target.tag === "button" || target.role === "button" ||
+    (target.tag === "input" && ["button", "submit", "reset"].includes(target.type));
+}
+
+async function prepareTarget(cdp: CdpSession, target: ClickTarget): Promise<ClickTarget | undefined> {
+  if (!Number.isInteger(target.index) || target.index < 0 || target.index >= 10_000) return;
+  const expression = `(async () => {
+    const element = document.querySelectorAll('button,input,select,textarea,[role="button"],canvas')[${target.index}];
+    if (!element || !element.isConnected || element.disabled) return null;
+    const style = getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) <= 0) return null;
+    element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const rect = element.getBoundingClientRect();
+    const left = Math.max(0, rect.left), right = Math.min(window.innerWidth, rect.right);
+    const top = Math.max(0, rect.top), bottom = Math.min(window.innerHeight, rect.bottom);
+    if (rect.width <= 0 || rect.height <= 0 || right <= left || bottom <= top) return null;
+    const points = [
+      [(left + right) / 2, (top + bottom) / 2],
+      [left + Math.min(12, (right - left) / 2), top + Math.min(12, (bottom - top) / 2)],
+      [right - Math.min(12, (right - left) / 2), bottom - Math.min(12, (bottom - top) / 2)],
+    ];
+    const point = points.find(([x, y]) => {
+      const hit = document.elementFromPoint(x, y);
+      return hit === element || Boolean(hit && element.contains(hit));
+    });
+    if (!point) return null;
+    return {
+      tag: element.tagName.toLowerCase(), type: element.type || '', id: element.id || '', role: element.getAttribute('role') || '',
+      index: ${target.index}, text: String(element.getAttribute('aria-label') || element.innerText || element.value || '').replace(/\\s+/g, ' ').trim().slice(0, 80),
+      x: point[0], y: point[1], width: rect.width, height: rect.height,
+      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, disabled: Boolean(element.disabled),
+    };
+  })()`;
+  const result = await evaluate(cdp, expression);
+  return result && typeof result === "object" ? result as ClickTarget : undefined;
+}
+
+function sourceHasCoarsePointerControls(files: Map<string, SafeFile>): boolean {
+  return [...files.values()].some((file) => /(?:pointer|any-pointer)\s*:\s*coarse/i.test(file.text));
 }
 
 function semanticState(state: PageState): string {
@@ -422,8 +488,8 @@ function visibleChange(idleA: PageState, idleB: PageState, afterA: PageState, af
 }
 
 async function clickAt(cdp: CdpSession, target: ClickTarget): Promise<void> {
-  const x = Math.max(1, Math.min(10_000, target.x));
-  const y = Math.max(1, Math.min(10_000, target.y));
+  const x = Math.max(1, Math.min(Math.max(1, target.viewportWidth - 1), target.x));
+  const y = Math.max(1, Math.min(Math.max(1, target.viewportHeight - 1), target.y));
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
   await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
@@ -443,37 +509,158 @@ async function sampleAfterInput(cdp: CdpSession): Promise<[PageState, PageState]
   return first && second ? [first, second] : undefined;
 }
 
-async function tryVisibleInput(cdp: CdpSession, idleA: PageState, idleB: PageState): Promise<string | undefined> {
-  const rawTargets = await evaluate(cdp, TARGETS_EXPRESSION);
-  const targets = Array.isArray(rawTargets) ? rawTargets as ClickTarget[] : [];
+async function tryVisibleInput(
+  cdp: CdpSession,
+  idleA: PageState,
+  idleB: PageState,
+  setActiveControl: (value: string | undefined) => void,
+  deadline: number,
+): Promise<string | undefined> {
+  const targets = await readVisibleTargets(cdp);
   for (const target of targets.slice(0, 4)) {
-    await clickAt(cdp, target);
-    if (target.tag === "input" && !["checkbox", "radio", "button", "submit", "reset", "range"].includes(target.type)) {
-      await pressKey(cdp, "a", "KeyA", 65);
-      await cdp.send("Input.insertText", { text: "1" });
-    } else if (target.tag === "select") {
-      await pressKey(cdp, "ArrowDown", "ArrowDown", 40);
-      await pressKey(cdp, "Enter", "Enter", 13);
-    }
-    const after = await sampleAfterInput(cdp);
-    if (after && visibleChange(idleA, idleB, after[0], after[1])) {
-      const kind = target.tag === "canvas" ? "canvas" : target.tag;
-      return `${kind} input changed the visible page state`;
+    if (Date.now() >= deadline) break;
+    setActiveControl(`mouse control "${targetLabel(target)}"`);
+    try {
+      const positioned = await prepareTarget(cdp, target);
+      if (!positioned) continue;
+      await clickAt(cdp, positioned);
+      if (positioned.tag === "input" && !["checkbox", "radio", "button", "submit", "reset", "range"].includes(positioned.type)) {
+        await pressKey(cdp, "a", "KeyA", 65);
+        await cdp.send("Input.insertText", { text: "1" });
+      } else if (positioned.tag === "select") {
+        await pressKey(cdp, "ArrowDown", "ArrowDown", 40);
+        await pressKey(cdp, "Enter", "Enter", 13);
+      }
+      const after = await sampleAfterInput(cdp);
+      if (after && visibleChange(idleA, idleB, after[0], after[1])) {
+        const kind = positioned.tag === "canvas" ? "canvas" : positioned.tag;
+        return `${kind} input changed the visible page state`;
+      }
+    } finally {
+      setActiveControl(undefined);
     }
   }
   return;
 }
 
-async function tryKeyboardInput(cdp: CdpSession, idleA: PageState, idleB: PageState): Promise<string | undefined> {
+async function tryKeyboardInput(
+  cdp: CdpSession,
+  idleA: PageState,
+  idleB: PageState,
+  setActiveControl: (value: string | undefined) => void,
+  deadline: number,
+): Promise<string | undefined> {
   const keys: Array<[string, string, number]> = [
     ["ArrowLeft", "ArrowLeft", 37], ["ArrowRight", "ArrowRight", 39], ["Space", "Space", 32], ["Enter", "Enter", 13],
   ];
   for (const [key, code, keyCode] of keys) {
-    await pressKey(cdp, key === "Space" ? " " : key, code, keyCode);
-    const after = await sampleAfterInput(cdp);
-    if (after && visibleChange(idleA, idleB, after[0], after[1])) return `${key} input changed the visible page state`;
+    if (Date.now() >= deadline) break;
+    setActiveControl(`${key} keyboard input`);
+    try {
+      await pressKey(cdp, key === "Space" ? " " : key, code, keyCode);
+      const after = await sampleAfterInput(cdp);
+      if (after && visibleChange(idleA, idleB, after[0], after[1])) return `${key} input changed the visible page state`;
+    } finally {
+      setActiveControl(undefined);
+    }
   }
   return;
+}
+
+async function touchAt(cdp: CdpSession, target: ClickTarget): Promise<void> {
+  const x = Math.max(1, Math.min(Math.max(1, target.viewportWidth - 1), target.x));
+  const y = Math.max(1, Math.min(Math.max(1, target.viewportHeight - 1), target.y));
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart", touchPoints: [{ x, y, id: 1, radiusX: 1, radiusY: 1, force: 1 }],
+  });
+  await delay(50);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+}
+
+interface InputTraceEvent {
+  type?: string;
+  index?: number;
+}
+
+async function installInputTrace(cdp: CdpSession): Promise<void> {
+  await evaluate(cdp, `(() => {
+    const key = '__jarvisBrowserInputTrace';
+    const selector = 'button,input,select,textarea,[role="button"],canvas';
+    const trace = [];
+    try { Object.defineProperty(window, key, { value: trace, configurable: true }); } catch { window[key] = trace; }
+    for (const type of ['pointerdown', 'touchstart', 'click']) document.addEventListener(type, (event) => {
+      const raw = event.target;
+      const element = raw instanceof Element ? raw.closest(selector) : null;
+      const index = element ? [...document.querySelectorAll(selector)].indexOf(element) : -1;
+      trace.push({ type, index });
+    }, true);
+    return true;
+  })()`);
+}
+
+async function inputTraceLength(cdp: CdpSession): Promise<number> {
+  const value = await evaluate(cdp, "window.__jarvisBrowserInputTrace?.length ?? 0");
+  return Number.isInteger(value) ? value as number : 0;
+}
+
+async function readInputTrace(cdp: CdpSession, from: number): Promise<InputTraceEvent[]> {
+  const value = await evaluate(cdp, `JSON.stringify((window.__jarvisBrowserInputTrace || []).slice(${Math.max(0, Math.floor(from))}))`);
+  if (typeof value !== "string") return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed) ? parsed as InputTraceEvent[] : [];
+  } catch { return []; }
+}
+
+async function tryTouchOnlyButtons(
+  cdp: CdpSession,
+  desktopTargetKeys: ReadonlySet<string>,
+  idleA: PageState,
+  idleB: PageState,
+  setActiveControl: (value: string | undefined) => void,
+  pageErrorCount: () => number,
+  deadline: number,
+): Promise<{ tested: string[]; changed: string[]; unreachable: string[]; total: number }> {
+  const allTouchTargets = (await readVisibleTargets(cdp))
+    .filter((target) => isButtonTarget(target) && !desktopTargetKeys.has(targetKey(target)));
+  const touchTargets = allTouchTargets.slice(0, MAX_TOUCH_CONTROLS);
+  const tested: string[] = [];
+  const changed: string[] = [];
+  const unreachable: string[] = [];
+  for (const target of touchTargets) {
+    if (Date.now() >= deadline) break;
+    const label = targetLabel(target);
+    setActiveControl(`touch control "${label}"`);
+    try {
+      const positioned = await prepareTarget(cdp, target);
+      if (!positioned) { unreachable.push(label); continue; }
+      const traceStart = await inputTraceLength(cdp);
+      const errorsBeforeInput = pageErrorCount();
+      await touchAt(cdp, positioned);
+      let after = await sampleAfterInput(cdp);
+      const touchEvents = await readInputTrace(cdp, traceStart);
+      const touchPointerDown = touchEvents.some((event) => event.type === "pointerdown" && event.index === positioned.index);
+      let method = "touch";
+      let fallbackEvents: InputTraceEvent[] = [];
+      if (!touchPointerDown && !(after && visibleChange(idleA, idleB, after[0], after[1])) &&
+          pageErrorCount() === errorsBeforeInput && Date.now() < deadline) {
+        method = "mouse fallback";
+        const fallbackTraceStart = await inputTraceLength(cdp);
+        await clickAt(cdp, positioned);
+        after = await sampleAfterInput(cdp);
+        fallbackEvents = await readInputTrace(cdp, fallbackTraceStart);
+      }
+      if (process.env.JARVIS_TOUCH_DEBUG === "1") console.log("touch-debug", JSON.stringify({
+        label, index: positioned.index, point: [positioned.x, positioned.y], viewport: [positioned.viewportWidth, positioned.viewportHeight],
+        touchEvents, fallbackEvents, changed: Boolean(after && visibleChange(idleA, idleB, after[0], after[1])),
+      }));
+      tested.push(`${label} (${method})`);
+      if (after && visibleChange(idleA, idleB, after[0], after[1])) changed.push(label);
+    } finally {
+      setActiveControl(undefined);
+    }
+  }
+  return { tested, changed, unreachable, total: allTouchTargets.length };
 }
 
 function boundedError(value: unknown): string {
@@ -551,7 +738,9 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
     const target = await createPageTarget(port, Math.min(2_000, deadline - Date.now()));
     cdp = await openCdpSocket(target.webSocketDebuggerUrl, Math.min(2_000, deadline - Date.now()), deadline);
 
-    const pageErrors: { text: string; source?: BrowserRuntimeReceipts["errorSource"] }[] = [];
+    const pageErrors: { text: string; source?: BrowserRuntimeReceipts["errorSource"]; control?: string }[] = [];
+    let activeControl: string | undefined;
+    const setActiveControl = (value: string | undefined) => { activeControl = value; };
     let blockedRequests = 0;
     let failedResources = 0;
     const allowedOrigin = origin;
@@ -570,11 +759,13 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
           }
         } catch { /* Missing or external locations have no workspace source. */ }
       }
-      pageErrors.push({ text: message, source });
+      pageErrors.push({ text: message, source, ...(activeControl ? { control: activeControl } : {}) });
     });
     cdp.on("Log.entryAdded", (params) => {
       const entry = params.entry as { level?: unknown; source?: unknown; text?: unknown } | undefined;
-      if (entry?.level === "error" && entry.source !== "network" && pageErrors.length < MAX_ERRORS) pageErrors.push({ text: boundedError(entry.text) });
+      if (entry?.level === "error" && entry.source !== "network" && pageErrors.length < MAX_ERRORS) {
+        pageErrors.push({ text: boundedError(entry.text), ...(activeControl ? { control: activeControl } : {}) });
+      }
     });
     cdp.on("Network.loadingFailed", () => { failedResources++; });
     cdp.on("Network.responseReceived", (params) => {
@@ -596,6 +787,7 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
     });
 
     await cdp.send("Page.enable");
+    await cdp.send("Page.bringToFront");
     await cdp.send("Runtime.enable");
     await cdp.send("Log.enable");
     await cdp.send("Network.enable", { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 256_000 });
@@ -614,7 +806,8 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
     })()` });
     const load = cdp.once("Page.loadEventFired", Math.max(1, Math.min(4_000, deadline - Date.now())));
     const encodedEntry = snapshot.entry.split("/").map(encodeURIComponent).join("/");
-    await cdp.send("Page.navigate", { url: `${origin}/${encodedEntry}` }, Math.min(3_000, deadline - Date.now()));
+    const entryUrl = `${origin}/${encodedEntry}`;
+    await cdp.send("Page.navigate", { url: entryUrl }, Math.min(3_000, deadline - Date.now()));
     await load;
     await delay(Math.min(250, Math.max(0, deadline - Date.now())));
     input.signal?.throwIfAborted();
@@ -647,28 +840,86 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
       `${snapshot.entry} ends inside an unclosed <script> at line ${html.split("\n").length}. Complete the missing code and initialization at the end of the file and close the script.`,
     ) };
 
+    const desktopTargets = await readVisibleTargets(cdp);
+    const desktopTargetKeys = new Set(desktopTargets.map(targetKey));
+    let touchCheck: { tested: string[]; changed: string[]; unreachable: string[]; total: number } = {
+      tested: [], changed: [], unreachable: [], total: 0,
+    };
+    let touchVerificationError: string | undefined;
+    if (sourceHasCoarsePointerControls(snapshot.files)) {
+      if (Date.now() >= deadline - 600) {
+        touchVerificationError = "Touch controls were not checked because the browser verification deadline was near.";
+      } else {
+        try {
+          await cdp.send("Emulation.setDeviceMetricsOverride", { width: 430, height: 932, deviceScaleFactor: 1, mobile: true });
+          await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1, configuration: "mobile" });
+          await cdp.send("Emulation.setEmulatedMedia", { features: [
+            { name: "pointer", value: "coarse" }, { name: "hover", value: "none" },
+          ] });
+          const touchLoad = cdp.once("Page.loadEventFired", Math.max(1, Math.min(2_500, deadline - Date.now())));
+          await cdp.send("Page.navigate", { url: entryUrl }, Math.min(2_000, deadline - Date.now()));
+          await touchLoad;
+          await delay(Math.min(100, Math.max(0, deadline - Date.now())));
+          const touchIdleA = await readPageState(cdp);
+          await delay(Math.min(120, Math.max(0, deadline - Date.now())));
+          const touchIdleB = await readPageState(cdp);
+          if (touchIdleA && touchIdleB) {
+            await installInputTrace(cdp);
+            touchCheck = await tryTouchOnlyButtons(
+              cdp, desktopTargetKeys, touchIdleA, touchIdleB, setActiveControl, () => pageErrors.length, deadline,
+            );
+          } else touchVerificationError = "Touch controls could not be inspected before input.";
+        } catch (error) {
+          touchVerificationError = `Touch input could not be verified (${boundedError(error)}).`;
+        } finally {
+          await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
+          await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+          await cdp.send("Emulation.setEmulatedMedia", { media: "", features: [] }).catch(() => {});
+          if (Date.now() < deadline) {
+            try {
+              const desktopLoad = cdp.once("Page.loadEventFired", Math.max(1, Math.min(2_500, deadline - Date.now())));
+              await cdp.send("Page.navigate", { url: entryUrl }, Math.min(2_000, deadline - Date.now()));
+              await desktopLoad;
+            } catch (error) {
+              touchVerificationError ??= `Desktop verification could not restart after touch checks (${boundedError(error)}).`;
+            }
+          }
+        }
+      }
+    }
+
     const idleA = await readPageState(cdp);
-    await delay(Math.min(180, Math.max(0, deadline - Date.now())));
+    await delay(Math.min(120, Math.max(0, deadline - Date.now())));
     const idleB = await readPageState(cdp);
     if (!idleA || !idleB) return { entry: entryReceipt, interaction: receipt(
       "browser_interaction", "R-interaction", input.fingerprint, "fail", "The browser could not inspect the visible page state.",
     ) };
     let changedBy: string | undefined;
-    if (Date.now() < deadline) changedBy = await tryVisibleInput(cdp, idleA, idleB);
-    if (!changedBy && Date.now() < deadline) changedBy = await tryKeyboardInput(cdp, idleA, idleB);
+    if (Date.now() < deadline) changedBy = await tryVisibleInput(cdp, idleA, idleB, setActiveControl, deadline);
+    if (!changedBy && Date.now() < deadline) changedBy = await tryKeyboardInput(cdp, idleA, idleB, setActiveControl, deadline);
     await delay(Math.min(150, Math.max(0, deadline - Date.now())));
 
-    const error = pageErrors[0];
-    const outcome: CheckReceipt["outcome"] = error || blockedRequests > 0 || failedResources > 0 || !changedBy ? "fail" : "pass";
+    const error = pageErrors.find((candidate) => candidate.control) ?? pageErrors[0];
+    const attemptedTouchControls = touchCheck.tested.length + touchCheck.unreachable.length;
+    const touchFailure = touchVerificationError
+      ?? (touchCheck.unreachable.length > 0 ? `Touch-only control "${touchCheck.unreachable[0]}" could not be brought into the viewport.` : undefined)
+      ?? (attemptedTouchControls < touchCheck.total
+        ? `Touch controls were only partially tested (${attemptedTouchControls}/${touchCheck.total}) before the verifier bound.` : undefined)
+      ?? (touchCheck.tested.length > 0 && touchCheck.changed.length === 0
+        ? `No tested touch-only controls changed the visible page state (${touchCheck.tested.length} checked).` : undefined);
+    const outcome: CheckReceipt["outcome"] = error || blockedRequests > 0 || failedResources > 0 || (!changedBy && !touchCheck.changed.length) || touchFailure ? "fail" : "pass";
     const detail = error
-      ? `Browser captured a page error: ${error.text}${error.source ? ` at ${error.source.path}:${error.source.line}:${error.source.column}` : ""}`
+      ? `Browser captured a page error${error.control ? ` during ${error.control}` : ""}: ${error.text}${error.source ? ` at ${error.source.path}:${error.source.line}:${error.source.column}` : ""}`
       : blockedRequests > 0
         ? `Browser blocked ${blockedRequests} non-local network request(s); interaction is not accepted offline.`
         : failedResources > 0
           ? `Browser failed to load ${Math.min(failedResources, 99)} local resource(s).`
-          : changedBy ?? "No visible page state changed after real pointer and keyboard input.";
+          : touchFailure ?? changedBy ?? (touchCheck.changed.length ? `Touch input changed the visible page using "${touchCheck.changed[0]}".` : "No visible page state changed after real pointer and keyboard input.");
+    const touchSummary = touchCheck.tested.length
+      ? ` Coarse-pointer controls exercised: ${touchCheck.tested.slice(0, 6).join(", ")}${touchCheck.tested.length > 6 ? ` (+${touchCheck.tested.length - 6} more)` : ""}.`
+      : "";
     const interactionReceipt = receipt("browser_interaction", "R-interaction", input.fingerprint, outcome,
-      `${detail}; blocked=${blockedRequests}; resourceErrors=${Math.min(failedResources, 99)}.`);
+      `${detail}${touchSummary}; blocked=${blockedRequests}; resourceErrors=${Math.min(failedResources, 99)}.`);
     return { entry: entryReceipt, interaction: interactionReceipt, ...(error?.source ? { errorSource: error.source } : {}) };
   } catch (error) {
     const reason = input.signal?.aborted

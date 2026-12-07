@@ -47,7 +47,7 @@ test("a browser write gets immediate interaction feedback, but only the final re
 
   expect(feedback).toHaveLength(1);
   expect(feedback[0]).toContain("Interaction: pass");
-  expect(feedback[0]).toContain("If every requested behavior is already present, finish");
+  expect(feedback[0]).toMatch(/requested behavior.*finish.*how to play/i);
   expect(verifierCalls.length).toBeGreaterThan(1);
   expect(verifierCalls[0]?.budgetMs).toBe(11_250);
   expect(verifierCalls[0]?.files).toContainEqual({ path: "index.html", text: page });
