@@ -107,11 +107,12 @@ describe('Jarvis Session draft ownership', () => {
     await emit(alphaStream.controller, { type: 'scope_notice', allowed_paths: ['alpha-only'] });
     await emit(alphaStream.controller, { type: 'orchestration_metrics', duration_ms: 1200, tokens_total: 42, tool_calls: 1 });
     expect(screen.getByLabelText('Explicit workspace scope')).toHaveTextContent('alpha-only');
-    expect(screen.getByLabelText('Orchestration run metrics')).toBeInTheDocument();
+    // The turn's own activity row and the Inspector both show the run metrics.
+    expect(screen.getAllByLabelText('Orchestration run metrics').length).toBeGreaterThan(0);
 
     await select('Beta');
     await waitFor(() => expect(screen.queryByLabelText('Explicit workspace scope')).not.toBeInTheDocument());
-    expect(screen.queryByLabelText('Orchestration run metrics')).not.toBeInTheDocument();
+    expect(screen.queryAllByLabelText('Orchestration run metrics')).toHaveLength(0);
 
     await emit(alphaStream.controller, { type: 'result', result: 'late alpha answer' });
     await act(async () => { alphaStream.controller.close(); });

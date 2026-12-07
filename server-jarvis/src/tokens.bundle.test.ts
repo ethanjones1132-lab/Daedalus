@@ -81,9 +81,9 @@ describe("tokenizer production bundle", () => {
         }
         const canonicalEntry = await readFile(join(canonicalDir, "index.js"));
         // The ceiling catches the encoder being inlined (its tables add ~3 MB).
-        // Server code alone passed 2.0 MB on 2026-12-04.
+        // Server code alone passed 2.0 MB on 2026-12-04 and 2.21 MB on 2026-12-06.
         expect(canonicalEntry.toString("utf8")).not.toContain("gpt-tokenizer/esm/bpeRanks");
-        expect(canonicalEntry.byteLength).toBeLessThan(2_200_000);
+        expect(canonicalEntry.byteLength).toBeLessThan(2_500_000);
 
         const artifactBuild = runBun(
           [

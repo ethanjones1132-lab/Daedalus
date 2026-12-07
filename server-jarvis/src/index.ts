@@ -1,4 +1,3 @@
-import { bufferLocalModelOutput } from "./harness/local-model-output";
 // ═══════════════════════════════════════════════════════════════
 // ── Jarvis Bun Server v2.0 ──
 // ═══════════════════════════════════════════════════════════════
@@ -17,6 +16,7 @@ import "./startup-mark";
 // every line of this process's life is in the guaranteed log regardless of
 // how the server was spawned (Tauri supervisor, deploy script, manual bun).
 import { installSelfLog, selfLogPath } from "./self-log";
+import { bufferLocalModelOutput } from "./harness/local-model-output";
 import { SERVER_PORT, guardServerBind, installRejectionGuard, resolveBindTarget } from "./server-guards";
 import { protectLocalApi, SERVER_TOKEN_ENV, takeLaunchToken } from "./local-api-auth";
 installSelfLog();

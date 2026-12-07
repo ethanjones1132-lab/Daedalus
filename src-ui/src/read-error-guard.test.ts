@@ -15,10 +15,19 @@ const TURN_FAILURE_SITE = {
   text: 'const claimed = errorCode || error.message === SESSION_CREATION_FAILED ? error.message : undefined;',
 };
 
+// The MCP page reads a rejection only to classify it as a missing project
+// folder; what renders is always its authored LOAD_ERROR or folder copy.
+const MCP_CLASSIFY_SITE = {
+  file: './features/mcp/McpPage.tsx',
+  text: '? error.message',
+};
+
 describe('raw-error guard on the integrated architecture', () => {
   it('permits only the sanitized turn-failure copy; rejected Native reads use authored recovery copy', () => {
     const sites = findReadErrorSites(sources);
-    expect(sites).toEqual([TURN_FAILURE_SITE]);
+    expect(sites).toEqual([MCP_CLASSIFY_SITE, TURN_FAILURE_SITE]);
+    const mcp = sources[MCP_CLASSIFY_SITE.file];
+    expect(mcp).not.toMatch(/setError\((?!LOAD_ERROR|null)/);
     const controller = sources[TURN_FAILURE_SITE.file];
     expect(controller).toContain('const errorCode = e instanceof JarvisStreamError ? e.code : undefined;');
     expect(controller).toContain('const errorMessage = turnFailureCopy(e, errorCode);');

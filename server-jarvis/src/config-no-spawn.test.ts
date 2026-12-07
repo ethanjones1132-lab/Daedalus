@@ -138,9 +138,11 @@ describe("fallback when no Windows profile is visible (DS-26)", () => {
     // which is the shape a Windows-spawned server has today.
     expect(locateConfigDir({ USERPROFILE: "C:\\Users\\example" }, home, neverExists)).toBe(expected);
 
-    // Repeated resolution reuses the memoised value instead of re-resolving.
-    expect(locateConfigDir(undefined, home, neverExists)).toBe(expected);
-    expect(locateConfigDir(undefined, home, neverExists)).toBe(expected);
+    // Under the test preload, ambient resolution is pinned to the isolated
+    // state root, so a test can never read or write the real config dir.
+    const isolated = process.env.JARVIS_TEST_STATE_ROOT;
+    expect(locateConfigDir(undefined, home, neverExists)).toBe(isolated ?? expected);
+    expect(locateConfigDir(undefined, home, neverExists)).toBe(isolated ?? expected);
 
     expect(childProcessCalls).toEqual([]);
   });
