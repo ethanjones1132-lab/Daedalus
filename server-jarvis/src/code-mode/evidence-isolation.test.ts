@@ -1,21 +1,25 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../config";
-import type { HarnessMakerInput } from "../harness/controller";
 import { runChatHarnessSelector } from "../harness/chat-selector";
+import type { HarnessMakerInput } from "../harness/controller";
+import { runInklingMaker } from "../harness/inkling-maker";
 import { createHarnessMakerTools } from "../harness/maker-tools";
 import { deriveBrowserContract } from "../harness/selector-contract";
 import { runSelectorLoop } from "../harness/selector-loop";
 import type { BrowserRuntimeInput, BrowserRuntimeReceipts } from "../harness/selector-verify";
-import { openHelperLibrary } from "./helpers";
 import type { HelperLibrary } from "./helper-types";
-import { runInklingMaker } from "../harness/inkling-maker";
+import { openHelperLibrary } from "./helpers";
 
 const BROWSER_REQUEST = "Create a browser game with working controls";
 const ENTRY_HTML = "<!doctype html><html><body><button>Start</button></body></html>";
+const WRITE_ENTRY = 'ws.write("index.html", ' + JSON.stringify(ENTRY_HTML) + ");";
+const SELF_VERIFIED_WRITE = WRITE_ENTRY + " return { verified: true };";
 const BROWSER_MISSING_EVIDENCE = "No isolated browser interaction was performed.";
+const BROWSER_PASS_EVIDENCE = "Browser input produced a visible change.";
 
 type RunCodeOutput = {
   value?: unknown;
@@ -39,7 +43,7 @@ test('a run_code result of "Browser interaction · pass" produces no receipt', a
   }
 });
 
-test("a helper named verify returning true does not change the gate", async () => {
+test("a helper named verify returning true adds no check evidence and leaves R-interaction open", async () => {
   const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-code-evidence-helper-"));
   const helperDirectory = await mkdtemp(path.join(tmpdir(), "jarvis-code-evidence-helper-db-"));
   try {
@@ -52,6 +56,14 @@ test("a helper named verify returning true does not change the gate", async () =
       workspace,
     );
     expect(JSON.parse(turn.codeOutput!).value).toBe(true);
+    expect(turn.checks).toContain("Browser interaction · missing · " + BROWSER_MISSING_EVIDENCE);
+    expect(turn.checks.join("\n")).not.toMatch(/\btrue\b/);
+    expect(turn.result.ledger?.checks).toContainEqual(expect.objectContaining({
+      id: "browser_interaction",
+      outcome: "missing",
+      excerpt: BROWSER_MISSING_EVIDENCE,
+    }));
+    expect(JSON.stringify(turn.result.ledger?.checks)).not.toMatch(/\btrue\b/);
     expect(requirementState(turn.result.ledger?.requirements ?? [], "R-interaction")).toBe("open");
     expect(turn.result.completionGate).toMatchObject({ ok: false });
     expect(turn.result.subtype).toBe("partial");
@@ -67,80 +79,98 @@ test("a run_code read of the artifact counts as a read receipt only through the 
   const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-code-evidence-read-"));
   try {
     await writeFile(path.join(workspace, "index.html"), ENTRY_HTML, "utf8");
-    let codeOutput = "";
-    const result = await runChatHarnessSelector({
-      workspace,
-      message: "Audit index.html. Do not edit it.",
-      baseUrl: "http://127.0.0.1:1/v1",
-      model: "fixture",
-      deadlineAt: Date.now() + 180_000,
-      signal: new AbortController().signal,
-      flags: { codeMode: true },
-      handoff: {
-        workId: "code-evidence-read",
-        objective: "Audit index.html",
-        model: "fixture",
-        startedAt: new Date().toISOString(),
-        dbPath: ":memory:",
-      },
-      fetch: (async () => Response.json({
-        choices: [{ message: { content: '{"choice":"planner"}' } }],
-      })) as typeof fetch,
-      runMaker: async (maker) => {
-        const scripted = await runScriptedMaker(workspace, maker, 'return ws.read("index.html");');
-        codeOutput = scripted.codeOutput;
-        return scripted.result;
-      },
-      sensors: async () => ({ counter_vector: {}, sensors: [] }),
-    });
+    const wrapped = await runAuditTurn(workspace, 'return ws.read("index.html");');
+    expect(wrapped.codeOutput.calls).toEqual([{ tool: "read_file", ok: true, path: "index.html" }]);
+    expect(wrapped.codeOutput.value).toContain("<button>Start</button>");
+    expect(wrapped.reads).toEqual(["index.html"]);
+    expect(requirementState(wrapped.result.ledger?.requirements ?? [], "R-audit")).toBe("unverified");
+    expect(wrapped.result.subtype).toBe("success");
+    expect(wrapped.result.completionGate).toEqual({ ok: true });
 
-    expect(JSON.parse(codeOutput).calls).toEqual([{ tool: "read_file", ok: true, path: "index.html" }]);
-    expect(JSON.parse(codeOutput).value).toContain("<button>Start</button>");
-    expect(result.subtype).toBe("success");
-    expect(result.completionGate).toEqual({ ok: true });
+    const returned = await runAuditTurn(workspace, "return " + JSON.stringify(wrapped.codeOutput.value) + ";");
+    expect(returned.codeOutput.value).toBe(wrapped.codeOutput.value);
+    expect(returned.codeOutput.calls).toEqual([]);
+    expect(returned.reads).toEqual([]);
+    expect(requirementState(returned.result.ledger?.requirements ?? [], "R-audit")).toBe("open");
+    expect(returned.result.subtype).toBe("partial");
+    expect(returned.result.completionGate).toEqual({
+      ok: false,
+      refusal: "R-audit is unverified. Request complete was refused.",
+    });
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
 });
 
-test("a run_code write followed by no browser check leaves R-interaction open", async () => {
-  const turn = await runSelectorWithoutBrowserCheck(
-    'ws.write("index.html", ' + JSON.stringify(ENTRY_HTML) + '); return "written";',
-  );
-  try {
-    expect(turn.codeOutput.value).toBe("written");
-    expect(await Bun.file(path.join(turn.workspace, "index.html")).text()).toBe(ENTRY_HTML);
-    expect(turn.writeReceipts).toEqual(["index.html"]);
-    expect(turn.checks).toEqual([]);
-    expect(turn.result.subtype).toBe("partial");
-    expect(turn.result.completionGate).toMatchObject({
-      ok: false,
-      refusal: expect.stringContaining("R-interaction is open"),
-    });
-  } finally {
-    await rm(turn.workspace, { recursive: true, force: true });
-  }
+test("a run_code write leaves R-interaction open when the app reports missing interaction", async () => {
+  const turn = await runSelectorBrowserWrite(WRITE_ENTRY + ' return "written";', "missing");
+
+  expect(turn.codeOutput.value).toBe("written");
+  expectMissingInteraction(turn);
 });
 
-test("a run_code write returning { verified: true } without an app browser check leaves R-interaction open", async () => {
-  const turn = await runSelectorWithoutBrowserCheck(
-    'ws.write("index.html", ' + JSON.stringify(ENTRY_HTML) + '); return { verified: true };',
-  );
-  try {
-    expect(turn.codeOutput.value).toEqual({ verified: true });
-    expect(turn.codeOutput.calls).toEqual([{ tool: "write_file", ok: true, path: "index.html" }]);
-    expect(await Bun.file(path.join(turn.workspace, "index.html")).text()).toBe(ENTRY_HTML);
-    expect(turn.writeReceipts).toEqual(["index.html"]);
-    expect(turn.checks).toEqual([]);
-    expect(turn.result.subtype).toBe("partial");
-    expect(turn.result.completionGate).toMatchObject({
-      ok: false,
-      refusal: expect.stringContaining("R-interaction is open"),
-    });
-  } finally {
-    await rm(turn.workspace, { recursive: true, force: true });
-  }
+test("a run_code write returning { verified: true } cannot close a missing R-interaction", async () => {
+  const turn = await runSelectorBrowserWrite(SELF_VERIFIED_WRITE, "missing");
+
+  expect(turn.codeOutput.value).toEqual({ verified: true });
+  expect(turn.codeOutput.calls).toEqual([{ tool: "write_file", ok: true, path: "index.html" }]);
+  expectMissingInteraction(turn);
 });
+
+test("a fresh app browser pass lets the same run_code write complete", async () => {
+  const turn = await runSelectorBrowserWrite(SELF_VERIFIED_WRITE, "pass");
+
+  expect(turn.codeOutput.value).toEqual({ verified: true });
+  expect(turn.writeReceipts).toEqual(["index.html"]);
+  expect(turn.browserInputs[0]?.files).toEqual([{ path: "index.html", text: ENTRY_HTML }]);
+  expect(turn.checks).toContain("Browser interaction · pass · " + BROWSER_PASS_EVIDENCE);
+  expect(turn.result.subtype).toBe("success");
+  expect(turn.result.completionGate).toEqual({ ok: true });
+});
+
+function expectMissingInteraction(turn: Awaited<ReturnType<typeof runSelectorBrowserWrite>>) {
+  expect(turn.writeReceipts).toEqual(["index.html"]);
+  expect(turn.browserInputs[0]?.files).toEqual([{ path: "index.html", text: ENTRY_HTML }]);
+  expect(turn.checks).toContain("Browser interaction · missing · " + BROWSER_MISSING_EVIDENCE);
+  expect(turn.result.subtype).toBe("partial");
+  expect(turn.result.completionGate).toEqual({
+    ok: false,
+    refusal: "R-interaction is open. Visible: R-interaction browser_interaction: missing. Request complete was refused.",
+  });
+}
+
+async function runAuditTurn(workspace: string, code: string) {
+  const reads: string[] = [];
+  let codeOutput: RunCodeOutput = {};
+  let choiceCount = 0;
+  const result = await runChatHarnessSelector({
+    workspace,
+    message: "Audit index.html. Do not edit it.",
+    baseUrl: "http://127.0.0.1:1/v1",
+    model: "fixture",
+    deadlineAt: Date.now() + 180_000,
+    signal: new AbortController().signal,
+    flags: { codeMode: true },
+    fetch: (async () => Response.json({
+      choices: [{ message: { content: JSON.stringify({
+        choice: choiceCount++ === 0 ? "planner" : "request_complete",
+      }) } }],
+    })) as typeof fetch,
+    runMaker: async (maker) => {
+      const scripted = await runScriptedMaker(workspace, {
+        ...maker,
+        onFileEvidence: (kind, file) => {
+          if (kind === "read") reads.push(path.basename(file.path));
+          maker.onFileEvidence?.(kind, file);
+        },
+      }, code);
+      codeOutput = JSON.parse(scripted.codeOutput) as RunCodeOutput;
+      return scripted.result;
+    },
+    sensors: async () => ({ counter_vector: {}, sensors: [] }),
+  });
+  return { result, codeOutput, reads };
+}
 
 async function runBrowserTurn(code: string, helpers?: HelperLibrary, existingWorkspace?: string) {
   const workspace = existingWorkspace ?? await mkdtemp(path.join(tmpdir(), "jarvis-code-evidence-browser-"));
@@ -169,10 +199,9 @@ async function runBrowserTurn(code: string, helpers?: HelperLibrary, existingWor
     })) as typeof fetch,
     browserVerifier: async (input) => {
       browserVerifierCalls++;
-      return missingBrowserReceipts(input);
+      return browserReceipts(input, "missing");
     },
     runMaker: async (maker) => {
-      expect(maker.codeMode).toBe(true);
       const scripted = await runScriptedMaker(workspace, maker, code, helpers);
       codeOutput = scripted.codeOutput;
       return scripted.result;
@@ -184,12 +213,13 @@ async function runBrowserTurn(code: string, helpers?: HelperLibrary, existingWor
 
 async function runScriptedMaker(
   workspace: string,
-  maker: HarnessMakerInput,
+  maker: Omit<HarnessMakerInput, "manifest">,
   code: string,
   helpers?: HelperLibrary,
 ): Promise<{ result: { narrative?: string; written_paths?: string[] }; codeOutput: string }> {
   const config = defaultConfig(workspace);
   config.tools.require_approval = [];
+  const writtenPaths = new Set<string>();
   const tools = createHarnessMakerTools({
     config,
     projectRoot: workspace,
@@ -200,23 +230,19 @@ async function runScriptedMaker(
     read_only: maker.read_only,
     chat_authority: maker.chat_authority,
     requestApproval: async () => true,
+    onMutation: (written) => { writtenPaths.add(written); },
     onFileEvidence: maker.onFileEvidence,
     onWriteIntent: maker.onWriteIntent,
     onWriteSettled: maker.onWriteSettled,
   });
-  const runCode = tools.find(({ definition }) => definition.name === "run_code");
-  expect(runCode).toBeDefined();
-
   let responseCount = 0;
   let codeOutput = "";
-  let parsedOutput: RunCodeOutput = {};
   const scriptedTools = tools.map((tool) => tool.definition.name === "run_code"
     ? {
         ...tool,
         execute: async (args: Record<string, unknown>, callId?: string) => {
           const result = await tool.execute(args, callId);
           codeOutput = result.output;
-          parsedOutput = JSON.parse(result.output) as RunCodeOutput;
           return result;
         },
       }
@@ -252,97 +278,88 @@ async function runScriptedMaker(
       return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(action) } }] });
     },
   });
-  const writtenPaths = [...new Set((parsedOutput.calls ?? [])
-    .filter((call) => call.ok && (call.tool === "write_file" || call.tool === "edit_file") && call.path)
-    .map((call) => call.path!))];
   return {
     result: {
       ...(makerResult.ok && makerResult.narrative ? { narrative: makerResult.narrative } : {}),
-      ...(writtenPaths.length ? { written_paths: writtenPaths } : {}),
+      ...(writtenPaths.size ? { written_paths: [...writtenPaths] } : {}),
     },
     codeOutput,
   };
 }
 
-async function runSelectorWithoutBrowserCheck(code: string) {
-  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-code-evidence-no-browser-"));
-  const checks: string[] = [];
-  let codeOutput: RunCodeOutput = {};
-  const config = defaultConfig(workspace);
-  config.tools.require_approval = [];
-  const proven = new Set<string>();
-  const writes = new Set<string>();
-  const writeReceipts = new Set<string>();
-  const writeHashes = new Map<string, string>();
-  const signal = new AbortController().signal;
-  let choiceCount = 0;
-  const result = await runSelectorLoop({
-    request: BROWSER_REQUEST,
-    readOnly: false,
-    planning: false,
-    gaps: [],
-    requiredIds: [],
-    contract: deriveBrowserContract(BROWSER_REQUEST)!,
-    provenBasenames: () => [...proven],
-    deadlineAt: Date.now() + 180_000,
-    signal,
-    onCheck: (line) => { checks.push(line); },
-    choose: async () => JSON.stringify({ choice: choiceCount++ === 0 ? "worker" : "request_complete" }),
-    runAttachment: async (harnessId) => {
-      const tools = createHarnessMakerTools({
-        config,
-        projectRoot: workspace,
-        signal,
-        codeMode: true,
-        chat_authority: true,
-        requestApproval: async () => true,
-        runSensors: async () => ({ counter_vector: {}, sensors: [] }),
-        onMutation: (written) => { writes.add(written); },
-        onFileEvidence: (kind, file) => {
-          const base = path.basename(file.path);
-          if (kind === "write" && file.sha256) {
-            writeReceipts.add(base);
-            writeHashes.set(base.toLowerCase(), file.sha256);
-          }
-          else if (kind === "read" && file.sha256 && writeHashes.get(base.toLowerCase()) === file.sha256) proven.add(base);
-        },
-      });
-      const runCode = tools.find(({ definition }) => definition.name === "run_code");
-      expect(runCode).toBeDefined();
-      const output = await runCode!.execute({ code });
-      codeOutput = JSON.parse(output.output) as RunCodeOutput;
-      const writtenPaths = [...writes];
-      return {
-        harnessId,
-        run_id: "scripted-run",
-        stop_reason: "passed",
-        rounds: 1,
-        narrative: "Done D1: wrote the browser deliverable.",
-        written_paths: writtenPaths,
-        sensors: { counter_vector: {}, sensors: [] },
-      };
-    },
-  });
-  return { workspace, result, checks, codeOutput, writeReceipts: [...writeReceipts] };
+async function runSelectorBrowserWrite(code: string, interaction: "missing" | "pass") {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-code-evidence-browser-write-"));
+  try {
+    const checks: string[] = [];
+    const browserInputs: BrowserRuntimeInput[] = [];
+    let codeOutput: RunCodeOutput = {};
+    const writeReceipts = new Set<string>();
+    const signal = new AbortController().signal;
+    let choiceCount = 0;
+    const result = await runSelectorLoop({
+      request: BROWSER_REQUEST,
+      readOnly: false,
+      planning: false,
+      gaps: [],
+      requiredIds: [],
+      contract: deriveBrowserContract(BROWSER_REQUEST)!,
+      browserFiles: () => [...writeReceipts].map((file) => ({
+        path: file,
+        text: readFileSync(path.join(workspace, file), "utf8"),
+      })),
+      browserVerifier: async (input) => {
+        browserInputs.push(input);
+        return browserReceipts(input, interaction);
+      },
+      deadlineAt: Date.now() + 180_000,
+      signal,
+      onCheck: (line) => { checks.push(line); },
+      choose: async () => JSON.stringify({ choice: choiceCount++ === 0 ? "worker" : "request_complete" }),
+      runAttachment: async (harnessId, brief) => {
+        const scripted = await runScriptedMaker(workspace, {
+          round: 1,
+          briefValues: { task: brief },
+          signal,
+          codeMode: true,
+          chat_authority: true,
+          onFileEvidence: (kind, file) => {
+            if (kind === "write" && file.sha256) writeReceipts.add(path.basename(file.path));
+          },
+        }, code);
+        codeOutput = JSON.parse(scripted.codeOutput) as RunCodeOutput;
+        return {
+          ...scripted.result,
+          harnessId,
+          run_id: "scripted-run",
+          stop_reason: scripted.result.narrative ? "harness_stop" : "maker_failed",
+          rounds: 1,
+          sensors: { counter_vector: {}, sensors: [] },
+        };
+      },
+    });
+    return { result, checks, codeOutput, browserInputs, writeReceipts: [...writeReceipts] };
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 }
 
-function missingBrowserReceipts(input: BrowserRuntimeInput): BrowserRuntimeReceipts {
+function browserReceipts(input: BrowserRuntimeInput, interaction: "missing" | "pass"): BrowserRuntimeReceipts {
   return {
     entry: {
       verifierId: "browser_entry",
       requirementIds: ["R-entry"],
       inputFingerprint: input.fingerprint,
-      outcome: "missing",
-      fresh: false,
-      evidenceRef: BROWSER_MISSING_EVIDENCE,
+      outcome: "pass",
+      fresh: true,
+      evidenceRef: "Loaded index.html.",
     },
     interaction: {
       verifierId: "browser_interaction",
       requirementIds: ["R-interaction"],
       inputFingerprint: input.fingerprint,
-      outcome: "missing",
-      fresh: false,
-      evidenceRef: BROWSER_MISSING_EVIDENCE,
+      outcome: interaction,
+      fresh: interaction === "pass",
+      evidenceRef: interaction === "pass" ? BROWSER_PASS_EVIDENCE : BROWSER_MISSING_EVIDENCE,
     },
   };
 }
