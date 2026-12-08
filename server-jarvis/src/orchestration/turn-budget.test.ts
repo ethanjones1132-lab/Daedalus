@@ -20,7 +20,7 @@ import { AgentPool, firstTokenTimeoutFor } from "./agent-pool";
 import { resolveTurnRequirement } from "./turn-requirements";
 
 describe("turn budgets", () => {
-  test("local generation tolerates slow prefill and classifies semantic-idle, segment, and user stops", () => {
+  test("local generation tolerates slow prefill and classifies idle, budget, and cancellation stops", () => {
     const clock = {
       startedAt: 0,
       now: 89_000,
@@ -33,12 +33,12 @@ describe("turn budgets", () => {
     expect(localGenerationStatus(clock)).toEqual({ state: "prefill" });
     expect(localGenerationStatus({ ...clock, now: 200_000, lastSemanticAt: 190_000 })).toEqual({ state: "generating" });
     expect(localGenerationStatus({ ...clock, now: 236_000, lastSemanticAt: 190_000 })).toEqual({
-      state: "stopped", cause: "stalled_model",
+      state: "stopped", cause: "stalled",
     });
     expect(localGenerationStatus({ ...clock, now: 239_000, lastSemanticAt: 238_000 })).toEqual({
-      state: "stopped", cause: "segment_budget",
+      state: "stopped", cause: "turn_budget",
     });
-    expect(localGenerationStatus({ ...clock, cancelled: true })).toEqual({ state: "stopped", cause: "user_cancelled" });
+    expect(localGenerationStatus({ ...clock, cancelled: true })).toEqual({ state: "stopped", cause: "cancelled" });
   });
 
   test("approval waits pause turn and inflight stage clocks, including overlapping approvals", () => {

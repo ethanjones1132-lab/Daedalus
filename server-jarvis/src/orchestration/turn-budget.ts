@@ -220,7 +220,7 @@ export interface LocalGenerationClock {
 
 export type LocalGenerationStatus =
   | { state: "connecting" | "prefill" | "generating" }
-  | { state: "stopped"; cause: StopCause | "reasoning_limit" };
+  | { state: "stopped"; cause: "stalled" | "turn_budget" | "cancelled" | "reasoning_limit" };
 
 /**
  * Separate connection, prefill, semantic progress, and the absolute turn
@@ -228,7 +228,7 @@ export type LocalGenerationStatus =
  * the turn budget stops the body so the outcome can be recorded.
  */
 export function localGenerationStatus(input: LocalGenerationClock): LocalGenerationStatus {
-  if (input.cancelled) return { state: "stopped", cause: "user_cancelled" };
+  if (input.cancelled) return { state: "stopped", cause: "cancelled" };
   if (input.reasoningLimited) return { state: "stopped", cause: "reasoning_limit" };
   if (input.paused) {
     if (input.lastSemanticAt !== undefined) return { state: "generating" };
@@ -236,19 +236,19 @@ export function localGenerationStatus(input: LocalGenerationClock): LocalGenerat
     return { state: "connecting" };
   }
   const workDeadline = input.turnDeadlineAt - Math.max(0, input.reserveMs);
-  if (input.now >= workDeadline) return { state: "stopped", cause: "segment_budget" };
+  if (input.now >= workDeadline) return { state: "stopped", cause: "turn_budget" };
   const prefillDeadline = input.startedAt + input.prefillBudgetMs;
   if (input.headersAt === undefined) {
     return input.now >= prefillDeadline
-      ? { state: "stopped", cause: "stalled_model" }
+      ? { state: "stopped", cause: "stalled" }
       : { state: "connecting" };
   }
   if (input.lastSemanticAt === undefined) {
     return input.now >= prefillDeadline
-      ? { state: "stopped", cause: "stalled_model" }
+      ? { state: "stopped", cause: "stalled" }
       : { state: "prefill" };
   }
-  if (input.now - input.lastSemanticAt >= input.idleMs) return { state: "stopped", cause: "stalled_model" };
+  if (input.now - input.lastSemanticAt >= input.idleMs) return { state: "stopped", cause: "stalled" };
   return { state: "generating" };
 }
 

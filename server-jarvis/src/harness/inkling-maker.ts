@@ -726,10 +726,11 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
   };
   const stopResult = (cause: StopCause): InklingMakerResult => {
     evidence.stop_cause = cause;
+    if (cause === "segment_budget") return finalizeForChecks();
     evidence.outcome = cause === "user_cancelled" ? "cancelled" : "error";
-    const detail = cause === "stalled_model" ? "The local model stopped producing semantic output." :
-      cause === "segment_budget" ? "The segment budget expired before the model reply completed." :
-      "The user stopped the local model request.";
+    const detail = cause === "stalled_model"
+      ? "The local model stopped producing semantic output."
+      : "The user stopped the local model request.";
     return { ok: false, errorCode: cause, failureDetail: detail };
   };
   const inferenceOutcomeForStop = (cause: StopCause) => cause === "user_cancelled" ? "cancelled" as const : "request_timeout" as const;
@@ -881,16 +882,14 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             ok: false, errorCode: "timeout",
             failureDetail: `llama.cpp request timed out: ${boundedDetail(error)}`,
           };
-        } else {
-          evidence.outcome = "error";
-          return { ok: false, errorCode: "network_error", failureDetail: boundedDetail(error) };
-        }
+        } else throw error;
       }
-      const headerStopCause = requestStopCause?.() ?? (workWindowClosed() ? "segment_budget" : undefined);
-      if (headerStopCause || requestDeadlineExpired?.()) {
-        await response?.body?.cancel();
+      const headerStopCause = requestStopCause?.() ?? (workWindowClosed() || requestDeadlineExpired?.() ? "segment_budget" : undefined);
+      if (headerStopCause) {
+        finishAttempt?.(inferenceOutcomeForStop(headerStopCause));
+        void response?.body?.cancel().catch(() => {});
         disposeRequest();
-        return stopResult(headerStopCause ?? "segment_budget");
+        return stopResult(headerStopCause);
       }
       // llama.cpp answers 502/503/504 while a proxy or the model loader is not
       // ready; that is the same outage regardless of which round or step saw it.
@@ -986,10 +985,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         let lastSemanticSize = 0;
         completion = await readCompletion(response, requestSignal, async (delta) => {
           const semanticSize = delta.outputChars + (delta.toolArgumentChars ?? 0);
-          if (semanticSize > lastSemanticSize) {
-            lastSemanticSize = semanticSize;
-            requestSemanticProgress?.();
-          }
+          const outputGrew = semanticSize > lastSemanticSize;
+          if (outputGrew) lastSemanticSize = semanticSize;
+          if (outputGrew || delta.reasoning) requestSemanticProgress?.();
           await activityRequest.onDelta(delta);
         });
       } catch (error) {
@@ -1000,25 +998,25 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           finishAttempt?.(inferenceOutcomeForStop(cause));
           return stopResult(cause);
         }
-        finishAttempt?.(requestTimedOut(error) ? "request_timeout" : "network_error");
-        evidence.outcome = "error";
-        return requestTimedOut(error)
-          ? { ok: false, errorCode: "timeout", failureDetail: `llama.cpp request timed out: ${boundedDetail(error)}` }
-          : { ok: false, errorCode: "network_error", failureDetail: boundedDetail(error) };
+        finishAttempt?.(requestTimedOut(error) ? "request_timeout" : "degenerate_stream");
+        throw error;
       } finally {
         await activityRequest.flush();
         disposeRequest();
       }
       const completedChoice = completion.choices?.[0];
       const completedContent = completedChoice?.message?.content;
+      const completionStopCause = requestStopCause?.() ?? (workWindowClosed() || requestDeadlineExpired?.() ? "segment_budget" : undefined);
+      if (completionStopCause) {
+        finishAttempt?.(inferenceOutcomeForStop(completionStopCause));
+        return stopResult(completionStopCause);
+      }
       finishAttempt?.(completedChoice?.finish_reason === "length"
         ? "truncated"
         : typeof completedContent === "string" && completedContent.length > 0
           ? "success"
           : "empty_completion");
       signal.throwIfAborted();
-      const completionStopCause = requestStopCause?.() ?? (workWindowClosed() ? "segment_budget" : undefined);
-      if (completionStopCause || requestDeadlineExpired?.()) return stopResult(completionStopCause ?? "segment_budget");
       const cached = completion.timings?.cache_n ?? completion.usage?.prompt_tokens_details?.cached_tokens;
       const promptTokens = completion.usage?.prompt_tokens;
       const requestPrefillTokens = completion.timings?.prompt_n ??

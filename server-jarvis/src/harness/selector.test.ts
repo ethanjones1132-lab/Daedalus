@@ -221,15 +221,19 @@ test("a saved finding survives the cap and the deadline", async () => {
   expect(expired.text).toContain("receive overwrites the quantity");
 });
 
-test("the selector preserves each chooser stop cause in its result code", async () => {
-  for (const cause of ["stalled_model", "segment_budget", "user_cancelled"] as const) {
+test("the selector reports chooser stop causes using its result codes", async () => {
+  for (const [cause, code] of [
+    ["stalled_model", "stalled_model"],
+    ["segment_budget", "segment_budget"],
+    ["user_cancelled", "cancelled"],
+  ] as const) {
     const result = await runSelectorLoop({
       request: "fix stock.py", readOnly: false, planning: false, gaps: [], requiredIds: [],
       deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
       choose: async () => { throw new StopCauseError(cause); },
       runAttachment: async () => { throw new Error("a stopped chooser must not start an attachment"); },
     });
-    expect(result.code).toBe(cause);
+    expect(result).toMatchObject({ subtype: "partial", code, reason: code });
   }
 });
 

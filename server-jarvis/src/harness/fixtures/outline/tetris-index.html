@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NEON TETRIS — Remake</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="bg-grid"></div>
+  <div class="bg-glow bg-glow-1"></div>
+  <div class="bg-glow bg-glow-2"></div>
+
+  <main class="game-shell">
+    <!-- LEFT PANEL -->
+    <aside class="panel panel-left">
+      <div class="card hold-card">
+        <h2 class="card-title">HOLD</h2>
+        <canvas id="holdCanvas" width="120" height="120"></canvas>
+      </div>
+      <div class="card stats-card">
+        <h2 class="card-title">STATS</h2>
+        <div class="stat"><span class="stat-label">SCORE</span><span class="stat-value" id="score">0</span></div>
+        <div class="stat"><span class="stat-label">LEVEL</span><span class="stat-value" id="level">1</span></div>
+        <div class="stat"><span class="stat-label">LINES</span><span class="stat-value" id="lines">0</span></div>
+      </div>
+      <div class="card">
+        <h2 class="card-title">BEST</h2>
+        <div class="stat"><span class="stat-label">HIGH SCORE</span><span class="stat-value" id="highScore">0</span></div>
+      </div>
+    </aside>
+
+    <!-- CENTER: BOARD -->
+    <section class="board-wrap">
+      <div class="board-frame">
+        <canvas id="board" width="300" height="600"></canvas>
+        <div id="flashLayer" class="flash-layer"></div>
+
+        <!-- OVERLAYS -->
+        <div id="overlay" class="overlay">
+          <div class="overlay-content">
+            <h1 id="overlayTitle" class="glitch" data-text="NEON TETRIS">NEON TETRIS</h1>
+            <p id="overlayMsg" class="overlay-msg">Press ENTER to start</p>
+            <div id="overlayStats" class="overlay-stats hidden"></div>
+          </div>
+        </div>
+      </div>
+      <div class="mobile-controls">
+        <button data-action="left" aria-label="Move left">◀</button>
+        <button data-action="rotate" aria-label="Rotate">⟳</button>
+        <button data-action="right" aria-label="Move right">▶</button>
+        <button data-action="down" aria-label="Soft drop">▼</button>
+        <button data-action="harddrop" aria-label="Hard drop">⤓</button>
+        <button data-action="hold" aria-label="Hold">H</button>
+      </div>
+    </section>
+
+    <!-- RIGHT PANEL -->
+    <aside class="panel panel-right">
+      <div class="card next-card">
+        <h2 class="card-title">NEXT</h2>
+        <canvas id="nextCanvas" width="120" height="360"></canvas>
+      </div>
+      <div class="card controls-card">
+        <h2 class="card-title">CONTROLS</h2>
+        <ul class="controls-list">
+          <li><kbd>←</kbd><kbd>→</kbd> Move</li>
+          <li><kbd>↑</kbd> / <kbd>X</kbd> Rotate CW</li>
+          <li><kbd>Z</kbd> Rotate CCW</li>
+          <li><kbd>↓</kbd> Soft drop</li>
+          <li><kbd>Space</kbd> Hard drop</li>
+          <li><kbd>C</kbd> Hold</li>
+          <li><kbd>P</kbd> Pause</li>
+          <li><kbd>R</kbd> Restart</li>
+        </ul>
+      </div>
+    </aside>
+  </main>
+
+  <script src="game.js"></script>
+</body>
+</html>

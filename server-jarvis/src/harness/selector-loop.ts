@@ -104,7 +104,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
 
   try {
     for (;;) {
-      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "user_cancelled", lastReport), "user_cancelled");
+      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
       if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "segment_budget", lastReport), "segment_budget");
       if (input.finalizationReserveMs !== undefined && deadline() - now() <= input.finalizationReserveMs) {
         const decision = attachments > 0
@@ -250,7 +250,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       if (evidence.write_block) {
         return finish("partial", finalText(input, deliverables, paths, sensors, evidence.write_block.reason, evidence.stop_reason, lastReport, evidence.write_block.path), "write_denied");
       }
-      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "user_cancelled", lastReport), "user_cancelled");
+      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
       if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "segment_budget", lastReport), "segment_budget");
       if (evidence.abandoned) return finish("partial", finalText(input, deliverables, paths, sensors, "An attachment did not stop cleanly.", evidence.stop_reason, lastReport), "attachment_abandoned");
       const decision = await completion();
@@ -273,7 +273,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
     }
   } catch (error) {
     const cause: StopCause | undefined = stopCauseFrom(error);
-    if (cause === "user_cancelled" || input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "user_cancelled", lastReport), "user_cancelled");
+    if (cause === "user_cancelled" || input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
     if (cause === "segment_budget" || now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "segment_budget", lastReport), "segment_budget");
     if (cause === "stalled_model") return finish("partial", finalText(input, deliverables, paths, sensors, "The local model stopped producing semantic output.", "stalled_model", lastReport), "stalled_model");
     const message = error instanceof Error ? error.message : String(error);

@@ -82,7 +82,6 @@ function createChoiceRequestSignal(input: ChoiceRequest, parent: AbortSignal) {
  */
 export async function requestHarnessChoice(input: ChoiceRequest): Promise<string> {
   const fetchImpl = input.fetch ?? fetch;
-  const deadlines = createChoiceRequestSignal(input, input.signal);
   const dispatchedAt = Date.now();
   console.log(`[selector] choice dispatch t=${dispatchedAt}`);
   const finishAttempt = startInferenceAttempt({
@@ -114,7 +113,9 @@ export async function requestHarnessChoice(input: ChoiceRequest): Promise<string
     { role: "system", content: system },
     { role: "user", content: input.snapshot },
   ];
+  let deadlines: ReturnType<typeof createChoiceRequestSignal> | undefined;
   try {
+    deadlines = createChoiceRequestSignal(input, input.signal);
     const initialCause = deadlines.cause();
     if (initialCause) throw new StopCauseError(initialCause);
     const response = await fetchImpl(input.url, {
@@ -188,7 +189,7 @@ export async function requestHarnessChoice(input: ChoiceRequest): Promise<string
     if (choice?.finish_reason === "length") return "";
     return typeof content === "string" ? content : "";
   } catch (error) {
-    const cause = deadlines.cause() ?? stopCauseFrom(error) ?? (error instanceof Error && error.name === "TimeoutError" ? "stalled_model" : undefined);
+    const cause = deadlines?.cause() ?? stopCauseFrom(error) ?? (error instanceof Error && error.name === "TimeoutError" ? "stalled_model" : undefined);
     if (cause) {
       finishAttempt(cause === "user_cancelled" ? "cancelled" : "request_timeout");
       throw new StopCauseError(cause, error instanceof Error ? error.message : String(error));
@@ -196,7 +197,7 @@ export async function requestHarnessChoice(input: ChoiceRequest): Promise<string
     finishAttempt(input.signal.aborted ? "cancelled" : "network_error");
     throw error;
   } finally {
-    deadlines.dispose();
+    deadlines?.dispose();
   }
 }
 
