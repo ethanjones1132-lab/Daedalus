@@ -7,6 +7,7 @@ import {
 } from "./selector-gate";
 import { renderMakerHandoff, renderSelectorSnapshot, renderSensorEvidence, type HandoffInput } from "./selector-handoff";
 import { browserDependencyReceipt, evaluateContract, receiptsFromSensors, type CheckReceipt, type TaskContract } from "./selector-contract";
+import type { WorkLedger } from "./work-ledger";
 import {
   fingerprintTextFiles,
   runBrowserInteractionVerifier,
@@ -64,6 +65,7 @@ export interface SelectorLoopResult {
   text: string;
   code?: string;
   reason?: string;
+  ledger?: WorkLedger;
 }
 
 export async function runSelectorLoop(input: SelectorLoopInput): Promise<SelectorLoopResult> {

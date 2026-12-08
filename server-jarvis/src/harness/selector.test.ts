@@ -15,9 +15,11 @@ import {
 import { runSelectorLoop, type AttachmentEvidence } from "./selector-loop";
 import { runChatHarnessSelector } from "./chat-selector";
 import { createHarnessMakerTools } from "./maker-tools";
+import { runInklingMaker } from "./inkling-maker";
 import { deriveContract } from "./selector-contract";
 import { HarnessStore } from "./store";
 import { readWorkHandoff } from "./selector-checkpoints";
+import { createLedger, observeFile, recordRead, renderStateCard } from "./work-ledger";
 
 const ROOT = "/workspace/project";
 
@@ -397,6 +399,207 @@ test("a seven-read zero-write partial result persists real activity and an hones
   expect(handoff?.nextAction).toContain("Complete The requested game engine and interactive controls are not implemented");
   expect(result.text).toContain("Tool calls: 7");
   expect(result.text).toContain("Missing: The requested game engine and interactive controls are not implemented");
+});
+
+test("a scripted segment fills the ledger from receipts", async () => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-selector-ledger-"));
+  const initial = Array.from({ length: 80 }, (_, index) => `<!-- line ${index + 1} -->`).join("\n");
+  const updated = "<!doctype html>\n<body>\n<h1>Updated game</h1>\n<main>ready</main>\n</body>\n";
+  const config = defaultConfig(workspace);
+  config.tools.enabled = true;
+  let choices = 0;
+  const readRanges: unknown[] = [];
+  try {
+    await writeFile(path.join(workspace, "index.html"), initial);
+    const result = await runChatHarnessSelector({
+      workspace, message: "Create a browser game with working controls", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      sessionId: "ledger-session",
+      handoff: { workId: "ledger-work", objective: "Create a browser game", model: "maker-fixture", startedAt: "2026-12-07T00:00:00.000Z" },
+      flags: { checkpoints: true },
+      requestApproval: async () => true,
+      fetch: (async () => {
+        const choice = choices++ === 0 ? "worker" : "request_complete";
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ choice }) } }] });
+      }) as typeof fetch,
+      browserVerifier: async (request) => ({
+        entry: {
+          verifierId: "browser_entry", requirementIds: ["R-entry"], inputFingerprint: request.fingerprint,
+          outcome: "pass", fresh: true, evidenceRef: "Loaded index.html in the isolated browser.",
+        },
+        interaction: {
+          verifierId: "browser_interaction", requirementIds: ["R-interaction"], inputFingerprint: request.fingerprint,
+          outcome: "fail", fresh: false, evidenceRef: "No visible page state changed after real input.",
+        },
+      }),
+      runMaker: async (maker) => {
+        const tools = createHarnessMakerTools({
+          config, projectRoot: workspace, signal: maker.signal, read_only: maker.read_only,
+          chat_authority: maker.chat_authority, requestApproval: maker.requestApproval,
+          onFileEvidence: maker.onFileEvidence, onWriteIntent: maker.onWriteIntent,
+          onWriteSettled: maker.onWriteSettled,
+          runSensors: async () => ({ counter_vector: {}, sensors: [] }),
+        });
+        const replies = [
+          { action: "tool_call", tool: "read_file", arguments: { path: "index.html", offset: 1, limit: 80 } },
+          { action: "tool_call", tool: "multi_edit", arguments: { path: "index.html", edits: [{ old_string: "not present", new_string: "replacement" }] } },
+          { action: "tool_call", tool: "write_file", arguments: { path: "index.html", content: updated } },
+          { action: "finish", summary: "Done D1: updated the entry point." },
+        ];
+        const makerResult = await runInklingMaker({
+          prompt: maker.briefValues?.task ?? "Update index.html",
+          backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" },
+          round: maker.round, signal: maker.signal, tools, recordEvent: () => {},
+          onActivity: async (event) => {
+            if (event.type === "tool_result" && event.tool === "read_file") readRanges.push(event.range);
+            await maker.onActivity?.(event);
+          },
+          request: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(replies.shift()) } }] }),
+        });
+        expect(makerResult).toMatchObject({ ok: true, narrative: "Done D1: updated the entry point." });
+        return { ...makerResult, written_paths: ["index.html"] };
+      },
+      sensors: async () => ({ counter_vector: {}, sensors: [] }),
+    });
+
+    expect(result.ledger).toBeDefined();
+    expect(result.ledger).toMatchObject({
+      workId: "ledger-work", sessionId: "ledger-session", objective: "Create a browser game", workspace,
+    });
+    expect(readRanges).toContainEqual({ from: 1, to: 80, sha256: expect.any(String) });
+    expect(result.ledger?.files).toContainEqual(expect.objectContaining({
+      path: "index.html", written: true, sha256: expect.any(String),
+    }));
+    const file = result.ledger?.files.find(({ path: filePath }) => filePath === "index.html");
+    expect(file?.sha256).toBe((await import("../orchestration/content-fingerprint")).fingerprintBytes(updated, "index.html").sha256);
+    expect(file?.outline.length).toBeGreaterThan(0);
+    expect(file?.seen).toEqual([]);
+    expect(result.ledger?.failedAttempts).toContainEqual(expect.objectContaining({ tool: "multi_edit", reason: "no exact match", count: 1 }));
+    expect(result.ledger?.checks).toContainEqual(expect.objectContaining({ id: "browser_interaction", outcome: "fail" }));
+    expect(result.ledger?.requirements).toContainEqual(expect.objectContaining({ id: "R-entry", state: "verified" }));
+    expect(result.ledger?.requirements).toContainEqual(expect.objectContaining({ id: "R-interaction", state: "open" }));
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("a first range read observes the file before recording its range", async () => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-selector-ledger-read-"));
+  const source = "export function run() {\n  return true;\n}";
+  const config = defaultConfig(workspace);
+  config.tools.enabled = true;
+  try {
+    await writeFile(path.join(workspace, "sample.ts"), source);
+    const result = await runChatHarnessSelector({
+      workspace, message: "Make a plan for sample.ts", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      files: files({}),
+      fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"planner"}' } }] })) as typeof fetch,
+      runMaker: async (maker) => {
+        const tools = createHarnessMakerTools({
+          config, projectRoot: workspace, signal: maker.signal, read_only: maker.read_only,
+          chat_authority: maker.chat_authority, requestApproval: maker.requestApproval,
+          onFileEvidence: maker.onFileEvidence, onWriteIntent: maker.onWriteIntent, onWriteSettled: maker.onWriteSettled,
+          runSensors: async () => ({ counter_vector: {}, sensors: [] }),
+        });
+        const read = tools.find(({ definition }) => definition.name === "read_file")!;
+        const readResult = await read.execute({ path: "sample.ts", offset: 1, limit: 3 }, "read-sample");
+        await maker.onActivity?.({
+          type: "tool_result", round: maker.round, request: 1, call_id: "read-sample", tool: "read_file", ok: readResult.ok,
+          target: "sample.ts", summary: "Read sample.ts.", range: readResult.range,
+        });
+        return { narrative: "Plan: update run() after checking its current behavior." };
+      },
+      sensors: async () => ({ counter_vector: {}, sensors: [] }),
+    });
+
+    expect(result.ledger?.files[0]).toMatchObject({ path: "sample.ts", lines: 3, written: false });
+    expect(result.ledger?.files[0]?.outline.length).toBeGreaterThan(0);
+    expect(result.ledger?.files[0]?.seen).toContainEqual(expect.objectContaining({ from: 1, to: 3 }));
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("an outside edit between segments is detected", async () => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-selector-ledger-external-"));
+  const before = "<body>before</body>\n";
+  try {
+    await writeFile(path.join(workspace, "index.html"), before);
+    let persisted = createLedger({ workId: "ledger-work", sessionId: "ledger-session", objective: "Inspect index.html", workspace });
+    persisted = observeFile(persisted, { path: "index.html", text: before });
+    persisted = recordRead(persisted, { path: "index.html", sha256: persisted.files[0]!.sha256, from: 1, to: 1 });
+    await writeFile(path.join(workspace, "index.html"), "<body>changed elsewhere</body>\n");
+
+    const result = await runChatHarnessSelector({
+      workspace, message: "What is the current workspace state?", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      files: files({}), ledger: persisted,
+      fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"answer"}' } }] })) as typeof fetch,
+      runMaker: async () => { throw new Error("the direct answer must not attach a maker"); },
+      sensors: async () => ({ counter_vector: {}, sensors: [] }),
+    });
+
+    const file = result.ledger?.files.find(({ path: filePath }) => filePath === "index.html");
+    expect(file).toMatchObject({ changedOutside: true, seen: [] });
+    const card = renderStateCard(result.ledger!, {
+      audience: "maker", budget: { segmentsLeft: 1, segmentMsLeft: 1, sessionMsLeft: 1 },
+    });
+    expect(card).toContain("Changed outside this run since you read it.");
+    expect(card).not.toContain("You last saw lines 1-1");
+    expect(card).not.toContain("PASS");
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("a denied write records an approval_denied blocker", async () => {
+  const result = await runChatHarnessSelector({
+    workspace: ROOT, message: "Write note.txt with the requested summary", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    files: files({}),
+    fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] })) as typeof fetch,
+    runMaker: async () => ({
+      narrative: "The write was denied by the approval boundary.",
+      write_block: { code: "approval_rejected", path: "note.txt", reason: "user denied the write" },
+    }),
+    sensors: async () => ({ counter_vector: {}, sensors: [] }),
+  });
+
+  expect(result.ledger?.blockers).toContainEqual(expect.objectContaining({
+    kind: "approval_denied", detail: expect.stringContaining("user denied the write"),
+  }));
+  expect(result.ledger?.blockers[0]?.detail).toContain("note.txt");
+});
+
+test("truncated generations and invalid actions are recorded as failed attempts", async () => {
+  let requestCount = 0;
+  const responses = [
+    { choices: [{ finish_reason: "length", message: { content: '{"action":' } }] },
+    { choices: [{ finish_reason: "stop", message: { content: "not a maker action" } }] },
+    { choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ action: "finish", summary: "Draft a small implementation plan." }) } }] },
+  ];
+  const result = await runChatHarnessSelector({
+    workspace: ROOT, message: "Make a plan for the requested update", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    files: files({}),
+    fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"planner"}' } }] })) as typeof fetch,
+    runMaker: async (maker) => runInklingMaker({
+      prompt: maker.briefValues?.task ?? "Plan the update",
+      backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" },
+      round: maker.round, signal: maker.signal, tools: [], recordEvent: () => {}, onActivity: maker.onActivity,
+      request: async () => Response.json(responses[Math.min(requestCount++, responses.length - 1)]),
+    }),
+    sensors: async () => ({ counter_vector: {}, sensors: [] }),
+  });
+
+  expect(requestCount).toBeGreaterThanOrEqual(3);
+  expect(result.ledger?.failedAttempts).toContainEqual(expect.objectContaining({
+    tool: "maker", path: null, reason: "generation cut off", count: 1,
+  }));
+  expect(result.ledger?.failedAttempts).toContainEqual(expect.objectContaining({
+    tool: "maker", path: null, reason: "invalid action", count: 1,
+  }));
 });
 
 test("a slow approval that crosses the snapshot deadline still delivers the edit", async () => {

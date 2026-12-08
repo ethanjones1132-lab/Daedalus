@@ -9,11 +9,16 @@ import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import { runSelectorLoop, type SelectorLoopResult } from "./selector-loop";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { createTurnJournal, projectWorkHandoff, recordWorkHandoff, type TurnJournal } from "./selector-checkpoints";
-import { browserDependencyReceipt, deriveBrowserContract, deriveContract, missingBrowserDependencies, type CheckReceipt } from "./selector-contract";
+import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evaluateContract, missingBrowserDependencies, receiptsFromSensors, type CheckReceipt, type ReceiptOutcome } from "./selector-contract";
 import { fingerprintTextFiles, runBrowserInteractionVerifier, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-verify";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
 import { HarnessStore, serverStateDbPath } from "./store";
 import type { HarnessMakerActivityEvent } from "./inkling-maker";
+import type { HarnessRunResult } from "./controller";
+import {
+  applyMakerReport, createLedger, observeFile, recordBlocker, recordCheck as recordLedgerCheck,
+  recordFailedAttempt, recordRead, recordWrite, setRequirements, type LedgerCheck, type WorkLedger,
+} from "./work-ledger";
 
 export interface ChatSelectorInput {
   workspace: string;
@@ -43,6 +48,7 @@ export interface ChatSelectorInput {
   flags?: Partial<SelectorTrialFlags>;
   sessionId?: string;
   turnId?: string;
+  ledger?: WorkLedger;
   finalizationReserveMs?: number;
   /** Set when the route decision already locked read-only permission. */
   readOnly?: boolean;
@@ -74,6 +80,16 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   const reads: string[] = [];
   const proven = new Set<string>();
   const writtenSha = new Map<string, string>();
+  let ledger = input.ledger ?? createLedger({
+    workId: input.handoff?.workId ?? "segment",
+    sessionId: input.sessionId ?? "selector",
+    objective: input.handoff?.objective ?? input.message,
+    workspace: input.workspace,
+  });
+  for (const file of [...ledger.files]) {
+    const text = readLedgerFile(input.workspace, file.path);
+    if (text !== undefined) ledger = observeFile(ledger, { path: file.path, text });
+  }
   const journal = flags.checkpoints ? openSelectorJournal(input) : undefined;
   const contract = flags.checkpoints ? deriveContract({
     request: input.message,
@@ -93,6 +109,33 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     dependencies: CheckReceipt;
     runtime: BrowserRuntimeReceipts;
   } | undefined;
+  let latestAttachment: HarnessRunResult | undefined;
+  const updateLedgerRequirements = async (attachment: HarnessRunResult | undefined): Promise<void> => {
+    if (!contract) return;
+    const currentFiles = browserFiles?.();
+    const currentFingerprint = currentFiles ? fingerprintTextFiles(currentFiles) : undefined;
+    const browserReceipts = latestBrowserVerification
+      ? [latestBrowserVerification.dependencies, latestBrowserVerification.runtime.entry, latestBrowserVerification.runtime.interaction]
+      : [];
+    const receipts = [
+      ...receiptsFromSensors(contract, attachment?.sensors),
+      ...browserReceipts,
+    ];
+    const decision = evaluateContract(contract, {
+      writes: ledger.files.filter((file) => file.written).map((file) => file.path),
+      reads,
+      // A maker report is retained as data, never used to verify a requirement.
+      findings: "",
+      provenBasenames: [...proven],
+      ...(currentFingerprint ? { fingerprint: currentFingerprint } : {}),
+    }, receipts);
+    ledger = setRequirements(ledger, contract.requirements.map((requirement) => ({
+      id: requirement.id,
+      text: requirement.verifierIds.join(", "),
+      state: decision.states[requirement.id] ?? "open",
+      evidence: receipts.find((receipt) => receipt.requirementIds.includes(requirement.id))?.evidenceRef ?? null,
+    })));
+  };
   const verifyBrowserAndCapture = async (request: BrowserRuntimeInput): Promise<BrowserRuntimeReceipts> => {
     const dependencies = browserDependencyReceipt(request.files, request.fingerprint);
     const verify = input.browserVerifier ?? runBrowserInteractionVerifier;
@@ -123,6 +166,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     onCheck: async (summary: string) => {
       const check = summary.match(/^(Browser (?:entry|dependencies|interaction)) · (?:pass|fail|missing|stale) · /);
       if (check) browserChecks.set(check[1]!, summary);
+      const ledgerCheck = parseLedgerCheck(summary, latestBrowserVerification?.fingerprint ?? null);
+      if (ledgerCheck) ledger = recordLedgerCheck(ledger, ledgerCheck);
       journal?.record({ kind: "check", eventKey: "browser:" + attachmentCount + ":" + summary, payload: { summary } });
       await input.onCheck?.(summary);
     },
@@ -162,6 +207,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       const recordCheck = async (summary: string): Promise<void> => {
         const browserCheck = summary.match(/^(Browser (?:entry|dependencies|interaction)) · (?:pass|fail|missing|stale) · /);
         if (browserCheck) browserChecks.set(browserCheck[1]!, summary);
+        const check = parseLedgerCheck(summary, latestBrowserVerification?.fingerprint ?? null);
+        if (check) ledger = recordLedgerCheck(ledger, check);
         journal?.record({ kind: "check", eventKey: `check:${attachment}:${summary}`, payload: { summary } });
         await input.onCheck?.(summary);
       };
@@ -233,6 +280,29 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           onActivity: async (event) => {
             await input.onActivity?.(event);
             recordMakerActivity(journal, event, attachment);
+            if (event.type === "tool_result" && event.tool === "read_file" && event.range && event.target) {
+              const known = ledger.files.some((file) => file.path === event.target);
+              if (!known) {
+                const text = readLedgerFile(input.workspace, event.target);
+                if (text === undefined) return;
+                ledger = observeFile(ledger, { path: event.target, text });
+              }
+              ledger = recordRead(ledger, { path: event.target, ...event.range });
+            } else if (event.type === "tool_result" && !event.ok &&
+              (event.tool === "multi_edit" || event.tool === "edit_file") &&
+              /unique exact match|could not match the current file|no exact match/i.test(event.summary)) {
+              ledger = recordFailedAttempt(ledger, {
+                tool: event.tool,
+                path: event.target ?? null,
+                reason: "no exact match",
+              });
+            } else if (event.type === "failed_attempt") {
+              ledger = recordFailedAttempt(ledger, {
+                tool: event.tool,
+                path: event.path ?? null,
+                reason: event.reason,
+              });
+            }
           },
           onWriteIntent: (intent) => {
             journal?.record({
@@ -257,9 +327,19 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
                 toolName: effect.toolName,
               },
             });
+            if (effect.changed) {
+              const relative = workspaceRelativePath(input.workspace, effect.path);
+              const text = relative ? readLedgerFile(input.workspace, relative) : undefined;
+              if (relative && text !== undefined) ledger = recordWrite(ledger, { path: relative, text });
+            }
           },
           onFileEvidence: (kind, file) => {
             artifact?.record(kind, file);
+            if (kind === "read") {
+              const relative = workspaceRelativePath(input.workspace, file.path);
+              const text = relative ? readLedgerFile(input.workspace, relative) : undefined;
+              if (relative && text !== undefined) ledger = observeFile(ledger, { path: relative, text });
+            }
             const base = file.path.replace(/\\/g, "/").split("/").pop();
             if (base && kind === "read") reads.push(base);
             if (base && file.sha256 && kind === "write") writtenSha.set(base.toLowerCase(), file.sha256);
@@ -282,6 +362,15 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         signal: input.signal,
         budget: { max_rounds: 5, max_ms: remaining, max_cloud_usd: 0 },
       });
+      latestAttachment = result;
+      ledger = applyMakerReport(ledger, result.narrative);
+      if (result.write_block) {
+        ledger = recordBlocker(ledger, {
+          kind: "approval_denied",
+          detail: [result.write_block.reason, result.write_block.path].filter(Boolean).join(" "),
+        });
+      }
+      await updateLedgerRequirements(result);
       if (result.write_block) {
         journal?.record({
           kind: "denial",
@@ -299,6 +388,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       return { ...result, harnessId, reads: [...new Set(reads)] };
     },
     });
+    await updateLedgerRequirements(latestAttachment);
     let text = withLandedChanges(selected.text, journal);
     if (browserChecks.size) {
       text = text.replace("Checks: none ran.", "No command checks ran.");
@@ -329,7 +419,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     const persisted = input.handoff
       ? persistSelectorHandoff(input, journal, selected, text, verifiedEntry)
       : text;
-    return { ...selected, text: persisted };
+    return { ...selected, text: persisted, ledger };
   } finally {
     journal?.close();
   }
@@ -441,7 +531,12 @@ function recordMakerActivity(journal: TurnJournal | undefined, event: HarnessMak
     payload.ok = event.ok;
     if (event.changed !== undefined) payload.changed = event.changed;
     if (event.target) payload.target = event.target;
+    if (event.range) payload.range = event.range;
     payload.summary = event.summary;
+  } else if (event.type === "failed_attempt") {
+    payload.tool = event.tool;
+    payload.reason = event.reason;
+    if (event.path) payload.path = event.path;
   } else if (event.type === "usage") {
     payload.requestKey = `${attachment}:${event.round}:${event.request}`;
     payload.modelId = event.model_id;
@@ -457,6 +552,45 @@ function recordMakerActivity(journal: TurnJournal | undefined, event: HarnessMak
     ? event.call_id
     : event.type === "progress" ? event.phase : "";
   journal.record({ kind: "maker_activity", eventKey: `activity:${keyBase}:${suffix}`, payload });
+}
+
+function parseLedgerCheck(summary: string, fingerprint: string | null): Omit<LedgerCheck, "boundary"> | undefined {
+  const match = summary.match(/^(.+?)\s·\s(pass|fail|missing|stale|denied|zero_tests|zero|nonzero|failed|not_applicable|unapproved|skipped)(?:\s·\s(.*))?$/i);
+  if (!match) return undefined;
+  const label = match[1]!.trim();
+  const status = match[2]!.toLowerCase();
+  const outcome: ReceiptOutcome = status === "zero" ? "pass"
+    : status === "nonzero" || status === "failed" ? "fail"
+      : status === "not_applicable" || status === "skipped" ? "missing"
+        : status === "unapproved" ? "denied"
+          : status as ReceiptOutcome;
+  const id = label.toLowerCase().startsWith("browser ")
+    ? `browser_${label.slice("browser ".length).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "")}`
+    : label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+  return { id, outcome, excerpt: (match[3] ?? summary).slice(0, 500), fingerprint };
+}
+
+function workspaceRelativePath(workspace: string, filePath: string): string | undefined {
+  const root = path.resolve(workspace);
+  const target = path.resolve(root, filePath);
+  const relative = path.relative(root, target);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return undefined;
+  return relative.replace(/\\/g, "/");
+}
+
+function readLedgerFile(workspace: string, filePath: string): string | undefined {
+  const relative = workspaceRelativePath(workspace, filePath);
+  if (!relative) return undefined;
+  try {
+    const root = realpathSync(workspace);
+    const target = realpathSync(path.resolve(root, relative));
+    const resolved = path.relative(root, target);
+    if (!resolved || resolved.startsWith("..") || path.isAbsolute(resolved)) return undefined;
+    return readFileSync(target, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "";
+    return undefined;
+  }
 }
 
 function inputMissingFromText(text: string): string[] {

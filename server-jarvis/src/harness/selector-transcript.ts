@@ -57,6 +57,9 @@ export function createSelectorTranscript(options: {
           await send({ type: "tool_result", call_id: event.call_id, name: event.tool, is_error: !event.ok,
             output: event.summary, target: event.target, changed: event.changed });
           break;
+        case "failed_attempt":
+          await status("tool", `${event.tool}: ${event.reason}${event.path ? ` (${event.path})` : ""}`);
+          break;
         case "usage":
           model = event.model_id || model;
           addUsage(event.prefill_tokens === null ? null : event.prefill_tokens + (event.cached_tokens ?? 0), event.generated_tokens);

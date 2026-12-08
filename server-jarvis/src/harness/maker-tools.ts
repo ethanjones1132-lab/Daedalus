@@ -4,7 +4,7 @@ import { registerFilesystemBundle } from "../filesystem-bundle";
 import type { ContentFingerprint } from "../orchestration/content-fingerprint";
 import { createToolRuntime, makeExecutionContext, toolResultModelText, type ExecutionContext } from "../tool-runtime";
 import type { HarnessMakerInput, HarnessSensorBatch } from "./controller";
-import { MAKER_TOOL_OUTPUT_MAX_CHARS, type HarnessMakerTool } from "./inkling-maker";
+import { MAKER_TOOL_OUTPUT_MAX_CHARS, type HarnessMakerReadRange, type HarnessMakerTool } from "./inkling-maker";
 
 const PROJECT_TOOLS = new Set(["read_file", "list_directory", "glob", "grep", "edit_file", "write_file"]);
 /** Everything that can change the workspace through the scoped filesystem tools. */
@@ -65,6 +65,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
   const runtime = createToolRuntime();
   registerFilesystemBundle(runtime);
   let wholeFileRead: ContentFingerprint | undefined;
+  const getWholeFileRead = (): ContentFingerprint | undefined => wholeFileRead;
   const ctx = makeExecutionContext(chatApproval ? "chat" : "agent", {
     ...config, jarvis_path: projectRoot,
     tools: { ...config.tools, sandbox_mode: "strict", allowed_roots: [] },
@@ -98,6 +99,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
         wholeFileRead = undefined;
         const result = await runtime.execute({ id: callId ?? crypto.randomUUID(), name: definition.name, arguments: args }, ctx);
         const output = toolResultModelText(result);
+        const readProof = getWholeFileRead();
         if (!result.is_error && wholeFileRead && output.length <= MAKER_TOOL_OUTPUT_MAX_CHARS) {
           input.onFileEvidence?.("read", wholeFileRead);
         }
@@ -114,6 +116,9 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
           ...(result.error_code ? { errorCode: result.error_code } : {}),
           ...(reportedPath ? { path: reportedPath } : {}),
           ...(MUTATING_PROJECT_TOOLS.has(definition.name) ? { changed: writeEffects.some((effect) => effect.changed) } : {}),
+          ...(definition.name === "read_file" && !result.is_error && readProof?.sha256
+            ? { range: readRange(args, output, readProof.sha256) }
+            : {}),
         };
       },
     }));
@@ -138,6 +143,16 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
     });
   }
   return tools;
+}
+
+function readRange(args: Record<string, unknown>, output: string, sha256: string): HarnessMakerReadRange | undefined {
+  const lines = [...output.matchAll(/^\s*(\d+)\s+\|/gm)];
+  if (lines.length === 0) return undefined;
+  const requestedOffset = typeof args.offset === "number" && Number.isFinite(args.offset) && args.offset > 0
+    ? Math.floor(args.offset)
+    : 1;
+  const from = Number(lines[0]?.[1]) || requestedOffset;
+  return { from, to: from + lines.length - 1, sha256 };
 }
 
 const BUNDLE_FILE_LIMIT = 6;

@@ -48,7 +48,14 @@ export interface HarnessMakerTool {
     path?: string;
     /** True only when this scoped call recorded a real file change. */
     changed?: boolean;
+    range?: HarnessMakerReadRange;
   }>;
+}
+
+export interface HarnessMakerReadRange {
+  from: number;
+  to: number;
+  sha256: string;
 }
 
 /** Safe, structured activity from one local maker request. Never carries reasoning or raw tool output. */
@@ -65,7 +72,16 @@ export type HarnessMakerActivityEvent =
     ok: boolean;
     changed?: boolean;
     target?: string;
+    range?: HarnessMakerReadRange;
     summary: string;
+  }
+  | {
+    type: "failed_attempt";
+    round: number;
+    request: number;
+    tool: string;
+    path?: string;
+    reason: "generation cut off" | "invalid action";
   }
   | {
     type: "usage";
@@ -1061,6 +1077,10 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       }
       if (action?.action !== "tool_call") {
         evidence.invalid_replies++;
+        await emitActivity({
+          type: "failed_attempt", round, request: activityRequest.request, tool: "maker",
+          reason: choice?.finish_reason === "length" ? "generation cut off" : "invalid action",
+        });
         const boundedTruncationCorrection = !input.audit && choice?.finish_reason === "length" && !truncatedActionCorrectionUsed;
         if (boundedTruncationCorrection) truncatedActionCorrectionUsed = true;
         messages.push({ role: "user", content: input.audit && action?.action === "finish"
@@ -1085,7 +1105,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const findingsOk = extra.length === 0 || (
         extra.length === 1 && extra[0] === "findings" && typeof action.findings === "string" && MUTATING_TOOLS.has(name)
       );
-      let result: { ok: boolean; output: string; errorCode?: string; path?: string; changed?: boolean };
+      let result: { ok: boolean; output: string; errorCode?: string; path?: string; changed?: boolean; range?: HarnessMakerReadRange };
       let toolRefusal: RefusalReason | undefined;
       if (!tool || !validArgs(args, tool.definition.parameters) || !findingsOk ||
         (name === "multi_edit" && !validBatchEdits(args.edits))) {
@@ -1153,6 +1173,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         type: "tool_result", round, request: activityRequest.request, call_id: callId, tool: name, ok: result.ok,
         ...(result.changed !== undefined ? { changed: result.changed } : {}),
         ...(resultTarget ? { target: resultTarget } : {}),
+        ...(result.range ? { range: result.range } : {}),
         summary: boundedActivityText(toolActivitySummary(name, result, resultTarget, toolRefusal), 500),
       });
       signal.throwIfAborted();
