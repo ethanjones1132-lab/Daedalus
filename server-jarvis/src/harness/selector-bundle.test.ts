@@ -120,3 +120,26 @@ test("the selector records each bundled file range at its whole-file hash", asyn
     await rm(workspace, { recursive: true, force: true });
   }
 });
+
+test("the bundled server includes the worker and the wasm", async () => {
+  const outputDir = await mkdtemp(path.join(tmpdir(), "jarvis-code-mode-bundle-"));
+  try {
+    const main = await Bun.build({
+      entrypoints: [path.resolve(import.meta.dir, "../code-mode/sandbox.ts")],
+      outdir: outputDir,
+      target: "bun",
+    });
+    const worker = await Bun.build({
+      entrypoints: [path.resolve(import.meta.dir, "../code-mode/sandbox-worker.ts")],
+      outfile: path.join(outputDir, "sandbox-worker.ts"),
+      target: "bun",
+    });
+
+    expect(main.success).toBe(true);
+    expect(worker.success).toBe(true);
+    expect(worker.outputs.some(({ path: outputPath }) => outputPath.includes("sandbox-worker"))).toBe(true);
+    expect(worker.outputs.some(({ path: outputPath }) => outputPath.includes("quickjs-") && outputPath.endsWith(".wasm"))).toBe(true);
+  } finally {
+    await rm(outputDir, { recursive: true, force: true });
+  }
+});

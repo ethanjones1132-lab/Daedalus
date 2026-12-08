@@ -6,23 +6,19 @@ import type { SandboxJob, SandboxMessage, ScriptResult } from "./sandbox";
 
 declare const self: Worker;
 
-const SCRIPT_NAME = "harness-script.js";
+const SCRIPT_NAME = "code-mode-script.js";
+const WALL_WAIT_SLICE_MS = 10;
 const transpiler = new Bun.Transpiler({ loader: "ts", define: { require: "undefined" } });
-
-// The host function stays in a guest closure. Its only inputs and outputs are JSON strings.
-const bindHarness = `(call => {
+const bindHost = `(call => {
   const stringify = JSON.stringify;
   const parse = JSON.parse;
   const GuestError = Error;
-  const endpoint = name => (...args) => {
-    const result = parse(call(name, stringify(args)));
+  const endpoint = (method, ...args) => {
+    const result = parse(call(method, stringify(args)));
     if (!result.ok) throw new GuestError(result.error);
     return result.value;
   };
-  Object.defineProperty(globalThis, "harness", { value: Object.freeze({
-    list: endpoint("list"), describe: endpoint("describe"), state: endpoint("state"),
-    attach: endpoint("attach"), switch: endpoint("switch"), spawn: endpoint("spawn"), request: endpoint("request"),
-  }) });
+  Object.defineProperty(globalThis, "host", { value: Object.freeze({ call: endpoint }) });
   return stringify;
 })`;
 
@@ -52,10 +48,26 @@ function evaluate(vm: QuickJS, code: string): JSValueHandle {
   return vm.evalCode(source, SCRIPT_NAME, EvalFlags.STRICT);
 }
 
-async function run({ code, cpuMs, memoryMb, memoryBytes, port, signal }: SandboxJob): Promise<ScriptResult> {
-  let deadline = Infinity;
-  const timeExceeded = () => performance.now() >= deadline;
+async function run({ code, prelude, cpuMs, memoryMb, memoryBytes, port, signal, wallDeadline }: SandboxJob): Promise<ScriptResult> {
+  const wallDeadlineSlot = new Float64Array(wallDeadline);
+  let cpuUsedMs = 0;
+  let cpuSegmentStartedAt = 0;
+  let cpuRunning = false;
+  const cpuTime = () => cpuUsedMs + (cpuRunning ? performance.now() - cpuSegmentStartedAt : 0);
+  const timeExceeded = () => cpuTime() >= cpuMs || Date.now() >= wallDeadlineSlot[0];
+  const pauseCpu = () => {
+    if (!cpuRunning) return;
+    cpuUsedMs += performance.now() - cpuSegmentStartedAt;
+    cpuRunning = false;
+  };
+  const resumeCpu = () => {
+    if (cpuRunning) return;
+    cpuSegmentStartedAt = performance.now();
+    cpuRunning = true;
+  };
   const cpuError = `Harness script exceeded the CPU time cap (${cpuMs} ms)`;
+  const wallError = "Harness script exceeded the wall deadline";
+
   try {
     using vm = await QuickJS.create({
       wasm: await Bun.file(resolve(import.meta.dir, wasmPath)).arrayBuffer(),
@@ -68,35 +80,55 @@ async function run({ code, cpuMs, memoryMb, memoryBytes, port, signal }: Sandbox
 
     let reply: JSValueHandle | undefined;
     try {
-      using bridge = vm.newFunction("harnessCall", (method, args) => {
+      using bridge = vm.newFunction("hostCall", (method, args) => {
         // QuickJS retains its own copy of the previous return value after the host call.
         reply?.dispose();
         reply = undefined;
-        let response: unknown;
+        let response: string | undefined;
         if (method?.isString && args?.isString && !timeExceeded()) {
-          Atomics.store(signal, 0, 0);
-          send({ kind: "call", method: method.toString(), args: args.toString() });
-          if (Atomics.wait(signal, 0, 0, Math.max(0, deadline - performance.now())) !== "timed-out") {
-            response = receiveMessageOnPort(port)?.message;
-          }
+          pauseCpu();
+          try {
+            Atomics.store(signal, 0, 0);
+            send({ kind: "call", method: method.toString(), args: args.toString() });
+            while (true) {
+              const available = receiveMessageOnPort(port)?.message;
+              if (typeof available === "string") {
+                response = available;
+                break;
+              }
+              const deadline = wallDeadlineSlot[0];
+              const remainingMs = deadline - Date.now();
+              if (remainingMs <= 0) break;
+              Atomics.wait(signal, 0, 0, Math.min(remainingMs, WALL_WAIT_SLICE_MS));
+            }
+            if (typeof response !== "string") {
+              const error = Date.now() >= wallDeadlineSlot[0] ? wallError : cpuTime() >= cpuMs ? cpuError : "Host call failed";
+              response = JSON.stringify({ ok: false, error });
+            }
+            reply = vm.newString(response);
+          } finally { resumeCpu(); }
+        } else {
+          const error = timeExceeded() ? (Date.now() >= wallDeadlineSlot[0] ? wallError : cpuError) : "Host call failed";
+          reply = vm.newString(JSON.stringify({ ok: false, error }));
         }
-        reply = vm.newString(typeof response === "string" ? response :
-          JSON.stringify({ ok: false, error: timeExceeded() ? cpuError : "Harness API call failed" }));
         return reply;
       });
-      using bind = vm.evalCode(bindHarness, "harness-bindings.js");
+      using bind = vm.evalCode(bindHost, "code-mode-host-bindings.js");
       using stringify = vm.callFunction(bind, vm.undefined, bridge);
 
       send({ kind: "started" });
-      deadline = performance.now() + cpuMs;
+      resumeCpu();
+      if (prelude) { using prepared = evaluate(vm, prelude); }
       using result = evaluate(vm, code);
       if (result.isPromise) return { ok: false, error: "Harness scripts must return a synchronous value" };
       using json = vm.callFunction(stringify, vm.undefined, result);
-      if (timeExceeded()) return { ok: false, error: cpuError };
+      if (Date.now() >= wallDeadlineSlot[0]) return { ok: false, error: wallError };
+      if (cpuTime() >= cpuMs) return { ok: false, error: cpuError };
       return json.isUndefined ? { ok: true } : { ok: true, value: JSON.parse(json.toString()) };
     } finally { reply?.dispose(); }
   } catch (error) {
-    if (timeExceeded()) return { ok: false, error: cpuError };
+    if (Date.now() >= wallDeadlineSlot[0]) return { ok: false, error: wallError };
+    if (cpuTime() >= cpuMs) return { ok: false, error: cpuError };
     const why = error instanceof Error ? error.message : String(error);
     return { ok: false, error: /out of memory|wasm_malloc failed/i.test(why) ?
       `Harness script exceeded the memory cap (${memoryMb} MB)` : why };

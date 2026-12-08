@@ -46,7 +46,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -151,12 +151,30 @@ function buildServerBundle(): void {
     serverDir,
   );
 
+  run(
+    "bun",
+    [
+      "build",
+      "./src/code-mode/sandbox-worker.ts",
+      "--outfile",
+      "./dist/sandbox-worker.ts",
+      "--target",
+      "bun",
+    ],
+    serverDir,
+  );
+
   const indexJs = join(serverDir, "dist", "index.js");
   const tokenizerCjs = join(serverDir, "dist", "tokenizer.cjs");
   const mcpJs = join(serverDir, "dist", "mcp-stdio-server.js");
+  const sandboxWorker = join(serverDir, "dist", "sandbox-worker.ts");
   if (!existsSync(indexJs)) throw new Error("server bundle not produced at " + indexJs);
   if (!existsSync(tokenizerCjs)) throw new Error("tokenizer bundle not produced at " + tokenizerCjs);
   if (!existsSync(mcpJs)) throw new Error("mcp-stdio-server bundle not produced at " + mcpJs);
+  if (!existsSync(sandboxWorker)) throw new Error("code-mode sandbox worker not produced at " + sandboxWorker);
+  if (!readdirSync(join(serverDir, "dist")).some((name) => name.startsWith("quickjs-") && name.endsWith(".wasm"))) {
+    throw new Error("code-mode QuickJS WASM asset not produced in " + join(serverDir, "dist"));
+  }
   const indexBytes = statSync(indexJs).size;
   // The harness selector and its checkpoint journal crossed the old 2MB tripwire.
   // 2.2MB still rejects an accidental large dependency.
@@ -166,6 +184,7 @@ function buildServerBundle(): void {
   console.log("  [OK] server bundle -> server-jarvis/dist/index.js (" + indexBytes + " bytes)");
   console.log("  [OK] lazy tokenizer -> server-jarvis/dist/tokenizer.cjs");
   console.log("  [OK] mcp-stdio-server -> server-jarvis/dist/mcp-stdio-server.js");
+  console.log("  [OK] code-mode worker + QuickJS WASM -> server-jarvis/dist");
 }
 
 function buildUi(): void {
