@@ -45,6 +45,13 @@ test("outlines an html game", () => {
   ]);
 });
 
+test("keeps valid ranges for HTML anchors on the same line", () => {
+  const html = "<html><head><style>a{color:red}</style></head><body><script>function f(){}</script></body></html>";
+  const outline = outlineFile("index.html", html);
+  expect(outline).toContainEqual({ label: "function f", from: 1, to: 1 });
+  expect(outline.every(({ from, to }) => from === 1 && to === 1)).toBe(true);
+});
+
 test("outlines js, ts, css, py and rs", () => {
   const js = "function x() {\n  return 1;\n}\nclass Y {}\nconst z = (n) => n + 1;\n";
   expect(outlineFile("sample.js", js)).toEqual([
@@ -80,6 +87,67 @@ test("outlines js, ts, css, py and rs", () => {
   ]);
 });
 
+test("outlines a CSS rule that starts on the previous rule's closing line", () => {
+  expect(outlineFile("sample.css", ".a {\n color: red;\n} .b {\n color: blue;\n}")).toEqual([
+    { label: ".a", from: 1, to: 2 },
+    { label: ".b", from: 3, to: 5 },
+  ]);
+});
+
+test("outlines both top-level rules in minified CSS", () => {
+  expect(outlineFile("sample.css", ".a{color:red}.b{color:blue}")).toEqual([
+    { label: ".a", from: 1, to: 1 },
+    { label: ".b", from: 1, to: 1 },
+  ]);
+});
+
+test("ignores CSS delimiters inside strings", () => {
+  const css = '@charset "UTF-8"; .a[data-value="x;y"]{content:"}"}.b{color:blue}';
+  expect(outlineFile("sample.css", css)).toEqual([
+    { label: '.a[data-value="x;y"]', from: 1, to: 1 },
+    { label: ".b", from: 1, to: 1 },
+  ]);
+});
+
+test("outlines Rust functions with visibility and qualifiers", () => {
+  const rs = [
+    "pub unsafe fn public_unsafe() {}",
+    "unsafe fn private_unsafe() {}",
+    "const fn private_const() {}",
+    "pub const fn public_const() {}",
+    "pub(crate) fn crate_visible() {}",
+    "async fn asynchronous() {}",
+  ].join("\n");
+  expect(outlineFile("sample.RS", rs)).toEqual([
+    { label: "fn public_unsafe", from: 1, to: 1 },
+    { label: "fn private_unsafe", from: 2, to: 2 },
+    { label: "fn private_const", from: 3, to: 3 },
+    { label: "fn public_const", from: 4, to: 4 },
+    { label: "fn crate_visible", from: 5, to: 5 },
+    { label: "fn asynchronous", from: 6, to: 6 },
+  ]);
+});
+
+test("counts CRLF lines without adding a line after the final terminator", () => {
+  const html = "<head></head>\r\n<script>\r\nfunction f() {}\r\n</script>\r\n";
+  expect(outlineFile("index.html", html)).toEqual([
+    { label: "<head>", from: 1, to: 1 },
+    { label: "<script>", from: 2, to: 2 },
+    { label: "function f", from: 3, to: 4 },
+  ]);
+});
+
+test("includes the final line without a trailing newline", () => {
+  expect(outlineFile("sample.ts", "function f() {\n  return 1;\n}")).toEqual([
+    { label: "function f", from: 1, to: 3 },
+  ]);
+});
+
+test("returns no entries for an empty file", () => {
+  expect(outlineFile("empty.html", "")).toEqual([]);
+  expect(outlineFile("Makefile", "")).toEqual([]);
+});
+
 test("caps a 5,000-line file at 24 entries", () => {
   const lines = Array.from({ length: 5_000 }, () => "");
   for (let index = 0; index < 30; index += 1) {
@@ -99,9 +167,12 @@ test("caps a 5,000-line file at 24 entries", () => {
 
 test("falls back to 50-line windows for unknown types", () => {
   const text = Array.from({ length: 121 }, (_, index) => `line ${index + 1}`).join("\n");
-  expect(outlineFile("notes.md", text)).toEqual([
+  const windows = [
     { label: "Lines 1-50", from: 1, to: 50 },
     { label: "Lines 51-100", from: 51, to: 100 },
     { label: "Lines 101-121", from: 101, to: 121 },
-  ]);
+  ];
+  for (const path of ["notes.md", "Makefile", ".js"]) {
+    expect(outlineFile(path, text)).toEqual(windows);
+  }
 });

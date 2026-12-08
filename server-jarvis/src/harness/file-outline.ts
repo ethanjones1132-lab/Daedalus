@@ -1,3 +1,5 @@
+import { extname } from "node:path";
+
 export interface OutlineEntry {
   label: string;
   from: number;
@@ -56,7 +58,7 @@ function codeAnchors(lines: string[], extension: string): OutlineAnchor[] {
       if (fn) add(`def ${fn[1]}`, index);
       else if (classDeclaration) add(`class ${classDeclaration[1]}`, index);
     } else if (extension === ".rs") {
-      const fn = line.match(/^\s*(?:(?:pub(?:\([^)]*\))?)\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\b/);
+      const fn = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)\b/);
       const struct = line.match(/^\s*(?:(?:pub(?:\([^)]*\))?)\s+)?struct\s+([A-Za-z_]\w*)\b/);
       const impl = line.match(/^\s*(?:unsafe\s+)?impl\b([^{}]*)/);
       if (fn) add(`fn ${fn[1]}`, index);
@@ -70,22 +72,45 @@ function codeAnchors(lines: string[], extension: string): OutlineAnchor[] {
 
 function cssAnchors(text: string): OutlineAnchor[] {
   const anchors: OutlineAnchor[] = [];
-  const lines = sourceLines(text).map((line) => line.replace(/\/\*.*?\*\//g, ""));
+  const starts = lineStarts(text);
+  // Mask comments without changing offsets or touching quoted values.
+  const css = text.replace(/\/\*.*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/gs, (token) =>
+    token.startsWith("/*") ? token.replace(/[^\r\n]/g, " ") : token,
+  );
   let depth = 0;
+  let selectorStart = 0;
+  let quote = "";
 
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    const openBrace = line.indexOf("{");
-    if (depth === 0 && openBrace !== -1) {
-      const selector = line.slice(0, openBrace).trim();
-      if (selector && !selector.startsWith("@") && !selector.startsWith("}")) {
-        anchors.push({ label: selector.replace(/\s+/g, " "), from: index + 1 });
-      }
+  for (let index = 0; index < css.length; index += 1) {
+    const character = css[index];
+    if (character === "\\") {
+      index += 1;
+      continue;
     }
-
-    for (const character of line) {
-      if (character === "{") depth += 1;
-      else if (character === "}") depth = Math.max(0, depth - 1);
+    if (quote) {
+      if (character === quote) quote = "";
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      continue;
+    }
+    if (character === "{") {
+      if (depth === 0) {
+        const selector = css.slice(selectorStart, index).trimStart();
+        if (selector && !selector.startsWith("@")) {
+          anchors.push({
+            label: selector.trimEnd().replace(/\s+/g, " "),
+            from: lineAtOffset(index - selector.length, starts),
+          });
+        }
+      }
+      depth += 1;
+    } else if (character === "}") {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) selectorStart = index + 1;
+    } else if (character === ";" && depth === 0) {
+      selectorStart = index + 1;
     }
   }
 
@@ -122,36 +147,32 @@ function htmlAnchors(text: string, starts: number[]): OutlineAnchor[] {
   return anchors;
 }
 
+function assignRanges(anchors: OutlineAnchor[], totalLines: number): OutlineEntry[] {
+  return anchors.map(({ label, from }, index) => {
+    const next = anchors[index + 1];
+    return { label, from, to: next ? Math.max(from, next.from - 1) : totalLines };
+  });
+}
+
 function finish(anchors: OutlineAnchor[], totalLines: number): OutlineEntry[] {
-  const ordered = anchors
-    .map((anchor, index) => ({ ...anchor, index }))
-    .sort((left, right) => left.from - right.from || left.index - right.index);
-  const complete = ordered.map((anchor, index) => ({
-    label: anchor.label,
-    from: anchor.from,
-    to: ordered[index + 1] ? ordered[index + 1].from - 1 : totalLines,
-  }));
+  const ordered = anchors.sort((left, right) => left.from - right.from);
+  const complete = assignRanges(ordered, totalLines);
+  if (complete.length <= MAX_ENTRIES) return complete;
 
-  const selected = complete.length > MAX_ENTRIES
-    ? complete
-      .map((entry, index) => ({ entry, index, span: entry.to - entry.from + 1 }))
-      .sort((left, right) => right.span - left.span || left.index - right.index)
-      .slice(0, MAX_ENTRIES)
-      .sort((left, right) => left.index - right.index)
-      .map(({ entry }) => entry)
-    : complete;
-
-  return selected.map((entry, index) => ({
-    ...entry,
-    to: selected[index + 1] ? selected[index + 1].from - 1 : totalLines,
-  }));
+  const selected = complete
+    .map((entry, index) => ({ entry, index, span: entry.to - entry.from + 1 }))
+    .sort((left, right) => right.span - left.span || left.index - right.index)
+    .slice(0, MAX_ENTRIES)
+    .sort((left, right) => left.index - right.index)
+    .map(({ entry }) => entry);
+  return assignRanges(selected, totalLines);
 }
 
 export function outlineFile(path: string, text: string): OutlineEntry[] {
   const lines = sourceLines(text);
   if (lines.length === 0) return [];
 
-  const extension = path.slice(path.lastIndexOf(".")).toLowerCase();
+  const extension = extname(path).toLowerCase();
   let anchors: OutlineAnchor[];
 
   if (extension === ".html" || extension === ".htm") {
