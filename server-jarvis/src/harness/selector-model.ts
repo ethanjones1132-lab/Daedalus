@@ -3,8 +3,8 @@ import { startInferenceAttempt } from "../inference-metrics";
 import { ResettableWatchdog, defaultTimeoutScheduler, type TimeoutScheduler } from "../stream-liveness";
 import { StopCauseError, stopCauseFrom, type StopCause } from "../orchestration/turn-budget";
 
-const CHOICE_CONNECT_WINDOW_MS = 30_000;
-const CHOICE_PREFILL_WINDOW_MS = 120_000;
+const HARNESS_CONNECT_WINDOW_MS = 30_000;
+const HARNESS_PREFILL_WINDOW_MS = 120_000;
 const SEGMENT_OUTCOME_RESERVE_MS = 1_000;
 
 /** The shared prefix enables partial prompt reuse between roles on one slot. */
@@ -34,7 +34,10 @@ export interface ChoiceRequest {
   scheduler?: TimeoutScheduler;
 }
 
-function createChoiceRequestSignal(input: ChoiceRequest, parent: AbortSignal) {
+export function createHarnessRequestSignal(
+  input: Pick<ChoiceRequest, "deadlineAt" | "now" | "scheduler">,
+  parent: AbortSignal,
+) {
   const controller = new AbortController();
   const now = input.now ?? Date.now;
   const scheduler = input.scheduler ?? defaultTimeoutScheduler;
@@ -43,8 +46,8 @@ function createChoiceRequestSignal(input: ChoiceRequest, parent: AbortSignal) {
     controller.abort(new StopCauseError(cause));
   };
   const onParentAbort = () => abortFor(stopCauseFrom(parent.reason) ?? "user_cancelled");
-  const connection = new ResettableWatchdog(CHOICE_CONNECT_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
-  const prefill = new ResettableWatchdog(CHOICE_PREFILL_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
+  const connection = new ResettableWatchdog(HARNESS_CONNECT_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
+  const prefill = new ResettableWatchdog(HARNESS_PREFILL_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
   const remainingSegmentMs = input.deadlineAt === undefined
     ? undefined
     : Math.max(0, input.deadlineAt - SEGMENT_OUTCOME_RESERVE_MS - now());
@@ -113,9 +116,9 @@ export async function requestHarnessChoice(input: ChoiceRequest): Promise<string
     { role: "system", content: system },
     { role: "user", content: input.snapshot },
   ];
-  let deadlines: ReturnType<typeof createChoiceRequestSignal> | undefined;
+  let deadlines: ReturnType<typeof createHarnessRequestSignal> | undefined;
   try {
-    deadlines = createChoiceRequestSignal(input, input.signal);
+    deadlines = createHarnessRequestSignal(input, input.signal);
     const initialCause = deadlines.cause();
     if (initialCause) throw new StopCauseError(initialCause);
     const response = await fetchImpl(input.url, {
