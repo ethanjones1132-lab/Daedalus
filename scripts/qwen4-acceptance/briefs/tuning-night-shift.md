@@ -1,0 +1,1 @@
+Build and deliver a polished, original falling-block puzzle called Night Shift that plays offline in the browser. Give it a distinctive arcade cabinet design, responsive controls, scoring, pause and restart, and satisfying visual feedback. Include everything it needs in this workspace and tell me how to play.
