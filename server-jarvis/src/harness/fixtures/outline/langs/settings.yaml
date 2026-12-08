@@ -1,0 +1,5 @@
+name: queue
+steps:
+  - parse
+  - validate
+enabled: true

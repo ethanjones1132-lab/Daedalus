@@ -1,0 +1,31 @@
+{
+  "name": "server-jarvis",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "bun --hot ./src/index.ts",
+    "build": "bun run src/build-frontend.ts --server-only",
+    "start": "bun ./src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "eval": "bun run src/eval/harness.ts",
+    "eval:nightly": "bun run src/eval/nightly-semantic-eval.ts",
+    "audit:pool": "bun run src/orchestration/model-pool-eligibility-audit.ts",
+    "campaign:preflight": "bun run src/self-tuning/cma-es/campaign-cli.ts --preflight",
+    "campaign:smoke": "bun run src/self-tuning/cma-es/campaign-cli.ts --smoke",
+    "campaign": "bun run src/self-tuning/cma-es/campaign-cli.ts",
+    "test:gate": "bun test src/eval/harness.test.ts && bun run src/eval/harness.ts",
+    "benchmark:best-of-n": "bun run scripts/benchmark-best-of-n-offline.ts"
+  },
+  "dependencies": {
+    "diff": "^9.0.0",
+    "gpt-tokenizer": "^3.4.0",
+    "quickjs-wasi": "3.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.14",
+    "@types/diff": "^8.0.0",
+    "typescript": "^6.0.3"
+  }
+}

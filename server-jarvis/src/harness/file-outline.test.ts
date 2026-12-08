@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { outlineFile } from "./file-outline";
+import { extname, resolve } from "node:path";
+import { OUTLINE_LANGUAGES, outlineFile } from "./file-outline";
 
 const tetrisIndex = readFileSync(resolve(import.meta.dir, "fixtures/outline/tetris-index.html"), "utf8");
 const tetrisStyle = readFileSync(resolve(import.meta.dir, "fixtures/outline/tetris-style.css"), "utf8");
@@ -172,7 +172,304 @@ test("falls back to 50-line windows for unknown types", () => {
     { label: "Lines 51-100", from: 51, to: 100 },
     { label: "Lines 101-121", from: 101, to: 121 },
   ];
-  for (const path of ["notes.md", "Makefile", ".js"]) {
+  for (const path of ["notes.txt", "Makefile", ".js"]) {
     expect(outlineFile(path, text)).toEqual(windows);
   }
+});
+
+const outlineFixture = (name: string) =>
+  readFileSync(resolve(import.meta.dir, "fixtures/outline", name), "utf8");
+
+const repositoryFixtures = [
+  {
+    path: "selector-loop.ts",
+    text: outlineFixture("repo/selector-loop.ts"),
+    labels: ["interface AttachmentEvidence", "interface SelectorLoopInput", "interface SelectorLoopResult", "function runSelectorLoop"],
+  },
+  {
+    path: "activity-feed.tsx",
+    text: outlineFixture("repo/activity-feed.tsx"),
+    labels: ["function prettyArgs", "function eventTime", "function ModelOutputPanel", "function ToolCallCard", "function ActivityFeed"],
+  },
+  {
+    path: "memory-age.rs",
+    text: outlineFixture("repo/memory-age.rs"),
+    labels: ["fn memory_age_score", "fn combined_score", "fn is_stale", "fn current_time_ms"],
+  },
+  {
+    path: "test-exclude.py",
+    text: outlineFixture("repo/test-exclude.py"),
+    labels: ["class ExcludeTest", "ExcludeTest.test_lab_terms_hit", "ExcludeTest.test_phrase_hit"],
+  },
+  {
+    path: "local-api.ps1",
+    text: outlineFixture("repo/local-api.ps1"),
+    labels: ["function Get-JarvisLocalHeaders", "function New-JarvisLocalHttpClient", "function Start-JarvisPrivateLaunch"],
+  },
+  {
+    path: "bridge-ownership.md",
+    text: outlineFixture("repo/bridge-ownership.md"),
+    labels: [
+      "# ADR: Jarvis device bridge ownership",
+      "## Decision",
+      "## Consequences",
+    ],
+  },
+  {
+    path: "server-package.json",
+    text: outlineFixture("repo/server-package.json"),
+    labels: ["name", "private", "version", "scripts"],
+  },
+  {
+    path: "tauri-cargo.toml",
+    text: outlineFixture("repo/tauri-cargo.toml"),
+    labels: ["[package]", "[lib]", "[build-dependencies]", "[dependencies]"],
+  },
+];
+
+const syntheticFixtures = [
+  { path: "queue.go", text: outlineFixture("langs/queue.go") },
+  { path: "queue.java", text: outlineFixture("langs/queue.java") },
+  { path: "queue.kt", text: outlineFixture("langs/queue.kt") },
+  { path: "cache.cs", text: outlineFixture("langs/cache.cs") },
+  { path: "counter.swift", text: outlineFixture("langs/counter.swift") },
+  { path: "math.c", text: outlineFixture("langs/math.c") },
+  { path: "vector.hpp", text: outlineFixture("langs/vector.hpp") },
+  { path: "queue.rb", text: outlineFixture("langs/queue.rb") },
+  { path: "job.php", text: outlineFixture("langs/job.php") },
+  { path: "schema.sql", text: outlineFixture("langs/schema.sql") },
+  { path: "panel.vue", text: outlineFixture("langs/panel.vue") },
+  { path: "settings.yaml", text: outlineFixture("langs/settings.yaml") },
+  { path: "settings.toml", text: outlineFixture("langs/settings.toml") },
+];
+
+const allFixtures = [
+  { path: "tetris-index.html", text: tetrisIndex },
+  { path: "tetris-style.css", text: tetrisStyle },
+  { path: "night-shift-single-file.html", text: nightShift },
+  ...repositoryFixtures,
+  ...syntheticFixtures,
+];
+
+function expectOutlineInvariants(path: string, text: string): void {
+  const lineCount = text.length === 0 ? 0 : text.split(/\r?\n/).length - (text.endsWith("\n") ? 1 : 0);
+  const outline = outlineFile(path, text);
+  if (text.length > 0) expect(outline.length, `${path} should have an outline`).toBeGreaterThan(0);
+  expect(outline.length, `${path} should stay under the entry cap`).toBeLessThanOrEqual(24);
+  expect(outline.every(({ from, to }) => from >= 1 && from <= to && to <= lineCount), `${path} ranges`).toBe(true);
+  expect(outline.every(({ label }) => label.length <= 120), `${path} labels`).toBe(true);
+  expect(outline.every(({ from }, index) => index === 0 || outline[index - 1].from <= from), `${path} ordering`).toBe(true);
+}
+
+test("outlines real files from this repository", () => {
+  for (const fixture of repositoryFixtures) {
+    const labels = outlineFile(fixture.path, fixture.text).map(({ label }) => label);
+    for (const expected of fixture.labels) expect(labels, fixture.path).toContain(expected);
+    expectOutlineInvariants(fixture.path, fixture.text);
+  }
+});
+
+test("outlines one synthetic sample per remaining language", () => {
+  expect(outlineFile("queue.go", syntheticFixtures[0].text)).toEqual([
+    { label: "type Queue", from: 3, to: 6 },
+    { label: "Queue.Push", from: 7, to: 10 },
+    { label: "type Resettable", from: 11, to: 11 },
+    { label: "Resettable.Reset", from: 12, to: 14 },
+    { label: "func NewQueue", from: 15, to: 15 },
+  ]);
+  expect(outlineFile("queue.java", syntheticFixtures[1].text)).toEqual([
+    { label: "class Queue", from: 1, to: 1 },
+    { label: "Queue.size", from: 2, to: 2 },
+    { label: "Queue.reset", from: 3, to: 5 },
+    { label: "interface Resettable", from: 6, to: 6 },
+    { label: "Resettable.reset", from: 7, to: 9 },
+    { label: "enum State", from: 10, to: 10 },
+  ]);
+  expect(outlineFile("queue.kt", syntheticFixtures[2].text)).toEqual([
+    { label: "class KotlinQueue", from: 1, to: 1 },
+    { label: "KotlinQueue.size", from: 2, to: 2 },
+    { label: "KotlinQueue.reset", from: 3, to: 5 },
+    { label: "fun buildQueue", from: 6, to: 6 },
+  ]);
+  expect(outlineFile("cache.cs", syntheticFixtures[3].text)).toEqual([
+    { label: "class Cache", from: 1, to: 1 },
+    { label: "Cache.Size", from: 2, to: 2 },
+    { label: "Cache.Clear", from: 3, to: 5 },
+    { label: "interface Clearable", from: 6, to: 6 },
+    { label: "Clearable.Clear", from: 7, to: 9 },
+    { label: "record CacheEntry", from: 10, to: 10 },
+  ]);
+  expect(outlineFile("counter.swift", syntheticFixtures[4].text)).toEqual([
+    { label: "struct Counter", from: 1, to: 1 },
+    { label: "Counter.increment", from: 2, to: 2 },
+    { label: "Counter.reset", from: 3, to: 5 },
+    { label: "protocol Resettable", from: 6, to: 6 },
+    { label: "Resettable.reset", from: 7, to: 9 },
+    { label: "enum State", from: 10, to: 11 },
+    { label: "func makeCounter", from: 12, to: 12 },
+  ]);
+  expect(outlineFile("math.c", syntheticFixtures[5].text)).toEqual([
+    { label: "function add", from: 1, to: 4 },
+    { label: "function clamp", from: 5, to: 7 },
+  ]);
+  expect(outlineFile("vector.hpp", syntheticFixtures[6].text)).toEqual([
+    { label: "namespace geometry", from: 2, to: 2 },
+    { label: "class Vector", from: 3, to: 3 },
+    { label: "Vector.length", from: 4, to: 4 },
+    { label: "Vector.normalize", from: 5, to: 6 },
+    { label: "struct Point", from: 7, to: 7 },
+    { label: "Point.distance", from: 8, to: 10 },
+    { label: "#pragma region Utilities", from: 11, to: 12 },
+  ]);
+  expect(outlineFile("queue.rb", syntheticFixtures[7].text)).toEqual([
+    { label: "class Queue", from: 1, to: 1 },
+    { label: "Queue.push", from: 2, to: 7 },
+    { label: "Queue.clear", from: 8, to: 11 },
+    { label: "def build_queue", from: 12, to: 15 },
+    { label: "module Helpers", from: 16, to: 16 },
+    { label: "Helpers.lookup", from: 17, to: 20 },
+  ]);
+  expect(outlineFile("job.php", syntheticFixtures[8].text)).toEqual([
+    { label: "function normalize", from: 2, to: 5 },
+    { label: "class WorkItem", from: 6, to: 6 },
+    { label: "WorkItem.save", from: 7, to: 7 },
+    { label: "WorkItem.reset", from: 8, to: 10 },
+    { label: "interface Resettable", from: 11, to: 11 },
+    { label: "Resettable.reset", from: 12, to: 14 },
+    { label: "trait Timestamped", from: 15, to: 15 },
+    { label: "Timestamped.stamp", from: 16, to: 17 },
+  ]);
+  expect(outlineFile("schema.sql", syntheticFixtures[9].text)).toEqual([
+    { label: "CREATE TABLE tasks", from: 1, to: 5 },
+    { label: "CREATE VIEW open_tasks", from: 6, to: 7 },
+    { label: "CREATE FUNCTION task_count", from: 8, to: 11 },
+    { label: "CREATE INDEX tasks_title_idx", from: 12, to: 12 },
+  ]);
+  expect(outlineFile("panel.vue", syntheticFixtures[10].text)).toEqual([
+    { label: "<template>", from: 1, to: 3 },
+    { label: "<script>", from: 4, to: 4 },
+    { label: "interface Props", from: 5, to: 8 },
+    { label: "function useTitle", from: 9, to: 12 },
+    { label: "<style>", from: 13, to: 15 },
+  ]);
+
+  for (const fixture of syntheticFixtures) expectOutlineInvariants(fixture.path, fixture.text);
+});
+
+test("data outlines JSON keys and YAML or TOML top-level entries", () => {
+  expect(outlineFile("settings.yaml", syntheticFixtures[11].text)).toEqual([
+    { label: "name", from: 1, to: 1 },
+    { label: "steps", from: 2, to: 4 },
+    { label: "enabled", from: 5, to: 5 },
+  ]);
+  expect(outlineFile("settings.toml", syntheticFixtures[12].text)).toEqual([
+    { label: "name", from: 1, to: 1 },
+    { label: "version", from: 2, to: 3 },
+    { label: "[worker]", from: 4, to: 6 },
+    { label: "[storage.cache]", from: 7, to: 8 },
+  ]);
+  const json = '{\n  "root": { "nested": true },\n  "enabled": true\n}';
+  expect(outlineFile("settings.json", json)).toEqual([
+    { label: "root", from: 2, to: 2 },
+    { label: "enabled", from: 3, to: 4 },
+  ]);
+});
+
+test("every outline language has a fixture", () => {
+  const fixtures = allFixtures.map(({ path }) => extname(path).toLowerCase());
+  const missing = OUTLINE_LANGUAGES.filter(({ extensions }) => !extensions.some((extension) => fixtures.includes(extension)));
+  expect(missing).toEqual([]);
+});
+
+test("outline invariants hold for every game, repository, and language fixture", () => {
+  for (const fixture of allFixtures) expectOutlineInvariants(fixture.path, fixture.text);
+});
+
+test("known source types with no declarations use 50-line windows", () => {
+  const text = Array.from({ length: 51 }, () => "// no declarations").join("\n");
+  expect(outlineFile("empty-module.ts", text)).toEqual([
+    { label: "Lines 1-50", from: 1, to: 50 },
+    { label: "Lines 51-51", from: 51, to: 51 },
+  ]);
+});
+
+test("JS declarations include type forms and only direct class members", () => {
+  const source = [
+    "export interface Runner {",
+    "  run(): void;",
+    "}",
+    "type Task = string;",
+    "enum Phase { Ready }",
+    "export default function DefaultPage() {}",
+    "export async function* stream() {}",
+    "const handler = function () {};",
+    "let make = function create() {};",
+    "let select = (value: string) => value;",
+    "class Controller {",
+    "  async refresh() {}",
+    "  runTask = () => {};",
+    "  nested = {",
+    "    ignored() {}",
+    "  };",
+    "}",
+  ].join("\n");
+  expect(outlineFile("component.tsx", source)).toEqual([
+    { label: "interface Runner", from: 1, to: 1 },
+    { label: "Runner.run", from: 2, to: 3 },
+    { label: "type Task", from: 4, to: 4 },
+    { label: "enum Phase", from: 5, to: 5 },
+    { label: "export default", from: 6, to: 6 },
+    { label: "function DefaultPage", from: 6, to: 6 },
+    { label: "function stream", from: 7, to: 7 },
+    { label: "const handler = function", from: 8, to: 8 },
+    { label: "let make = function", from: 9, to: 9 },
+    { label: "let select = (...) =>", from: 10, to: 10 },
+    { label: "class Controller", from: 11, to: 11 },
+    { label: "Controller.refresh", from: 12, to: 12 },
+    { label: "Controller.runTask", from: 13, to: 17 },
+  ]);
+});
+
+test("Python decorators attach to declarations and nested methods are skipped", () => {
+  const source = [
+    "@cache",
+    "def fetch(key):",
+    "    return key",
+    "class Cache:",
+    "    @property",
+    "    def size(self):",
+    "        return 1",
+    "    @classmethod",
+    "    async def create(cls):",
+    "        def nested():",
+    "            return None",
+    "        return cls()",
+  ].join("\n");
+  expect(outlineFile("cache.py", source)).toEqual([
+    { label: "def fetch", from: 1, to: 3 },
+    { label: "class Cache", from: 4, to: 4 },
+    { label: "Cache.size", from: 5, to: 7 },
+    { label: "Cache.create", from: 8, to: 12 },
+  ]);
+});
+
+test("Rust impl members use their type name", () => {
+  const source = [
+    "impl<'a> Runner {",
+    "    pub async fn run(&self) {}",
+    "    fn stop(&self) {}",
+    "}",
+  ].join("\n");
+  expect(outlineFile("runner.rs", source)).toEqual([
+    { label: "impl Runner", from: 1, to: 1 },
+    { label: "Runner.run", from: 2, to: 2 },
+    { label: "Runner.stop", from: 3, to: 4 },
+  ]);
+});
+
+test("invalid JSON uses line windows and long labels are capped", () => {
+  expect(outlineFile("broken.json", '{\n  "key": }\n')).toEqual([
+    { label: "Lines 1-2", from: 1, to: 2 },
+  ]);
+  expect(outlineFile("long.md", `# ${"x".repeat(140)}`)[0].label).toHaveLength(120);
 });

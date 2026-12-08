@@ -1,0 +1,8 @@
+name = "queue"
+version = 1
+
+[worker]
+threads = 2
+
+[storage.cache]
+enabled = true
