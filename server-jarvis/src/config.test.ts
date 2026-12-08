@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { InvalidConfigError, defaultConfig, loadConfig, llamaCppSetupIssues, llamaCppStartRefusal, normalizeConfig, normalizeSettingMutation, saveConfig, validateConfig, ensureWorkspaceDirectory } from "./config";
+import { InvalidConfigError, defaultConfig, invalidateConfigCache, loadConfig, llamaCppSetupIssues, llamaCppStartRefusal, normalizeConfig, normalizeSettingMutation, saveConfig, validateConfig, ensureWorkspaceDirectory } from "./config";
 import { resolveWorkSessionLimits } from "./harness/work-session-limits";
 import { hasStageRouteOverride, resolveStageRoute, validateStageRouteConfig } from "./orchestration/stage-route-policy";
+import { isolatedTestStateRoot } from "./state-root";
 
 describe("work-session limits", () => {
   const defaults = {
@@ -42,10 +43,10 @@ describe("work-session limits", () => {
     const belowMinimums = normalizeConfig({
       orchestrator: {
         work_session: {
-          max_wall_ms: 1,
+          max_wall_ms: 0.5,
           max_segments: 0.5,
           no_progress_segments: 0.5,
-          segment_ms: 1,
+          segment_ms: 0.5,
         },
       },
     });
@@ -76,6 +77,27 @@ describe("work-session limits", () => {
     });
   });
 
+  test("fractional limits are floored to whole counts and milliseconds", () => {
+    const cfg = normalizeConfig({
+      orchestrator: {
+        work_session: {
+          max_wall_ms: 1_200_000.5,
+          max_segments: 7.5,
+          no_progress_segments: 2.5,
+          segment_ms: 600_000.5,
+        },
+      },
+    });
+
+    expect(resolveWorkSessionLimits(cfg)).toEqual({
+      ...defaults,
+      maxWallMs: 1_200_000,
+      maxSegments: 7,
+      noProgressSegments: 2,
+      segmentMs: 600_000,
+    });
+  });
+
   test("max_tokens is unlimited unless it is a positive integer", () => {
     const positiveLimit = normalizeConfig({ orchestrator: { work_session: { max_tokens: 12_000 } } });
     const fractionalLimit = normalizeConfig({ orchestrator: { work_session: { max_tokens: 12_000.5 } } });
@@ -84,6 +106,40 @@ describe("work-session limits", () => {
     expect(resolveWorkSessionLimits(positiveLimit).maxTokens).toBe(12_000);
     expect(resolveWorkSessionLimits(fractionalLimit).maxTokens).toBeNull();
     expect(resolveWorkSessionLimits(negativeLimit).maxTokens).toBeNull();
+  });
+
+  test("round-trips non-default limits through saveConfig and loadConfig", () => {
+    const dir = mkdtempSync(join(isolatedTestStateRoot() ?? tmpdir(), "work-session-config-"));
+    const configFile = join(dir, "config.json");
+    const currentConfig = defaultConfig(dir);
+
+    try {
+      saveConfig({
+        active_backend: "ollama",
+        jarvis_path: dir,
+        orchestrator: {
+          ...currentConfig.orchestrator,
+          work_session: {
+            max_wall_ms: 4_800_000,
+            max_segments: 10,
+            no_progress_segments: 3,
+            segment_ms: 600_000,
+            max_tokens: 12_000,
+          },
+        },
+      }, { currentConfig, configFile });
+
+      expect(resolveWorkSessionLimits(loadConfig({ configFile, home: dir }))).toEqual({
+        maxWallMs: 4_800_000,
+        maxSegments: 10,
+        noProgressSegments: 3,
+        segmentMs: 600_000,
+        maxTokens: 12_000,
+      });
+    } finally {
+      invalidateConfigCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

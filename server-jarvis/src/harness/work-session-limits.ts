@@ -10,9 +10,9 @@ export interface WorkSessionLimits {
 
 const DEFAULTS = defaultConfig().orchestrator.work_session!;
 
-function boundedNumber(value: unknown, fallback: number, minimum: number, maximum: number): number {
+function boundedInteger(value: unknown, fallback: number, minimum: number, maximum: number): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value === 0) return fallback;
-  return Math.max(minimum, Math.min(maximum, value));
+  return Math.floor(Math.max(minimum, Math.min(maximum, value)));
 }
 
 function tokenLimit(value: unknown): number | null {
@@ -23,10 +23,10 @@ export function resolveWorkSessionLimits(cfg: JarvisConfig): WorkSessionLimits {
   const saved = cfg.orchestrator?.work_session;
 
   return {
-    maxWallMs: boundedNumber(saved?.max_wall_ms, DEFAULTS.max_wall_ms, 300_000, 14_400_000),
-    maxSegments: boundedNumber(saved?.max_segments, DEFAULTS.max_segments, 1, 24),
-    noProgressSegments: boundedNumber(saved?.no_progress_segments, DEFAULTS.no_progress_segments, 1, 6),
-    segmentMs: boundedNumber(saved?.segment_ms, DEFAULTS.segment_ms, 300_000, 1_800_000),
+    maxWallMs: boundedInteger(saved?.max_wall_ms, DEFAULTS.max_wall_ms, 300_000, 14_400_000),
+    maxSegments: boundedInteger(saved?.max_segments, DEFAULTS.max_segments, 1, 24),
+    noProgressSegments: boundedInteger(saved?.no_progress_segments, DEFAULTS.no_progress_segments, 1, 6),
+    segmentMs: boundedInteger(saved?.segment_ms, DEFAULTS.segment_ms, 300_000, 1_800_000),
     maxTokens: tokenLimit(saved?.max_tokens),
   };
 }
