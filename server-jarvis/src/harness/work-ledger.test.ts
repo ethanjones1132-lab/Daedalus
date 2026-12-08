@@ -1,0 +1,291 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  applyMakerReport,
+  boundaryLabel,
+  createLedger,
+  ledgerProgress,
+  observeFile,
+  recordBlocker,
+  recordCheck,
+  recordFailedAttempt,
+  recordRead,
+  recordWrite,
+  renderStateCard,
+  setModelNext,
+  setRequirements,
+} from "./work-ledger";
+import type { LedgerRequirement, WorkLedger } from "./work-ledger";
+
+function frozen<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value as Record<string, unknown>)) frozen(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function makeLedger(): WorkLedger {
+  return createLedger({ workId: "work-1", sessionId: "session-1", objective: "Ship the parser", workspace: "C:/repo" });
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function budget() {
+  return { segmentsLeft: 4, segmentMsLeft: 180_000, sessionMsLeft: 720_000, attachmentsLeft: 2 };
+}
+
+test("creates a version 2 ledger and labels its current boundary", () => {
+  const ledger = makeLedger();
+  expect(ledger).toEqual({
+    version: 2,
+    workId: "work-1",
+    sessionId: "session-1",
+    objective: "Ship the parser",
+    workspace: "C:/repo",
+    requirements: [],
+    deliverables: [],
+    files: [],
+    failedAttempts: [],
+    checks: [],
+    blockers: [],
+    lastReport: null,
+    nextAction: null,
+    ambiguousClaims: 0,
+    segment: 1,
+    attachment: 1,
+    round: 1,
+    usage: { requests: 0, toolCalls: 0, promptTokens: null, completionTokens: null },
+  });
+  expect(boundaryLabel(ledger)).toBe("s1·a1·r1");
+});
+
+test("recordWrite invalidates seen ranges at the old hash", () => {
+  const oldText = "function before() {}";
+  const newText = "function after() {}";
+  const observed = observeFile(frozen(makeLedger()), { path: "src/parser.ts", text: oldText });
+  const read = recordRead(frozen(observed), {
+    path: "src/parser.ts", sha256: sha256(oldText), from: 1, to: 1,
+  });
+  const rewritten = recordWrite(frozen(read), { path: "src/parser.ts", text: newText });
+
+  expect(rewritten.files[0]?.seen).toEqual([]);
+  expect(rewritten.files[0]?.sha256).toBe(sha256(newText));
+  expect(rewritten.files[0]?.writtenHashes).toEqual([sha256(newText)]);
+  expect(rewritten.files[0]?.written).toBe(true);
+  expect(read.files[0]?.seen).toHaveLength(1);
+});
+
+test("observeFile with a new hash and no write marks changedOutside", () => {
+  const first = "function first() {}";
+  const second = "function second() {}";
+  const observed = observeFile(frozen(makeLedger()), { path: "src/parser.ts", text: first });
+  const read = recordRead(frozen(observed), {
+    path: "src/parser.ts", sha256: sha256(first), from: 1, to: 1,
+  });
+  const changed = observeFile(frozen(read), { path: "src/parser.ts", text: second });
+
+  expect(changed.files[0]?.changedOutside).toBe(true);
+  expect(changed.files[0]?.seen).toEqual(read.files[0]?.seen);
+  expect(changed.files[0]?.sha256).toBe(sha256(second));
+});
+
+test("counts editor lines including a final unterminated line", () => {
+  let ledger = observeFile(frozen(makeLedger()), { path: "empty.txt", text: "" });
+  ledger = observeFile(frozen(ledger), { path: "plain.txt", text: "first\nsecond" });
+  ledger = observeFile(frozen(ledger), { path: "terminated.txt", text: "one\n" });
+  ledger = observeFile(frozen(ledger), { path: "windows.txt", text: "one\r\ntwo" });
+
+  expect(ledger.files.map(({ lines }) => lines)).toEqual([0, 2, 1, 2]);
+});
+
+test("recordFailedAttempt deduplicates by tool, path and reason and counts", () => {
+  let ledger = makeLedger();
+  ledger = { ...ledger, segment: 2, attachment: 3, round: 4 };
+  const first = recordFailedAttempt(frozen(ledger), {
+    tool: "bun", path: "src/parser.ts", reason: "permission denied",
+  });
+  const second = recordFailedAttempt(frozen(first), {
+    tool: "bun", path: "src/parser.ts", reason: "permission denied",
+  });
+  const distinct = recordFailedAttempt(frozen(second), {
+    tool: "bun", path: null, reason: "permission denied",
+  });
+
+  expect(distinct.failedAttempts).toEqual([
+    { tool: "bun", path: "src/parser.ts", reason: "permission denied", count: 2, boundary: "s2·a3·r4" },
+    { tool: "bun", path: null, reason: "permission denied", count: 1, boundary: "s2·a3·r4" },
+  ]);
+  expect(first.failedAttempts[0]?.count).toBe(1);
+});
+
+test("applyMakerReport merges by deliverable id and never reopens a done item from a later partial report", () => {
+  const initial = frozen({
+    ...makeLedger(),
+    deliverables: [
+      { id: "D1", text: "existing completed item", status: "done" as const },
+      { id: "D2", text: "still open", status: "open" as const },
+    ],
+  });
+  const updated = applyMakerReport(frozen(initial), "Open D1: partial rework noted\nDone D2: tests are green\nOpen D3: document the API");
+
+  expect(updated.deliverables).toEqual([
+    { id: "D1", text: "partial rework noted", status: "done" },
+    { id: "D2", text: "tests are green", status: "done" },
+    { id: "D3", text: "document the API", status: "open" },
+  ]);
+  expect(initial.deliverables[0]?.text).toBe("existing completed item");
+});
+
+test("ledgerProgress recognizes a new written hash, a verified requirement and a new pass", () => {
+  const beforeWrite = frozen(observeFile(frozen(makeLedger()), { path: "src/a.ts", text: "const a = 1;" }));
+  const afterWrite = frozen(recordWrite(beforeWrite, { path: "src/a.ts", text: "const a = 2;" }));
+  expect(ledgerProgress(beforeWrite, afterWrite).progressed).toBe(true);
+
+  const requirement: LedgerRequirement = { id: "R1", text: "a is correct", state: "open", evidence: null };
+  const beforeRequirement = frozen(setRequirements(frozen(makeLedger()), frozen([requirement])));
+  const afterRequirement = frozen(setRequirements(beforeRequirement, frozen([{ ...requirement, state: "verified", evidence: "check passed" }])));
+  expect(ledgerProgress(beforeRequirement, afterRequirement).progressed).toBe(true);
+
+  const beforeCheck = frozen(recordCheck(frozen(makeLedger()), {
+    id: "R1", outcome: "fail", excerpt: "old failure", fingerprint: "a",
+  }));
+  const afterCheck = frozen(recordCheck(beforeCheck, {
+    id: "R1", outcome: "pass", excerpt: "", fingerprint: "b",
+  }));
+  expect(ledgerProgress(beforeCheck, afterCheck).progressed).toBe(true);
+});
+
+test("ledgerProgress is false for reads only, a rewrite back to an earlier hash and an unchanged failing check", () => {
+  const textA = "const a = 1;";
+  const textB = "const a = 2;";
+  const observed = observeFile(frozen(makeLedger()), { path: "src/a.ts", text: textA });
+  const readOnly = recordRead(frozen(observed), { path: "src/a.ts", sha256: sha256(textA), from: 1, to: 1 });
+  expect(ledgerProgress(frozen(observed), frozen(readOnly))).toEqual({ progressed: false, reasons: [] });
+
+  const wroteA = recordWrite(frozen(observed), { path: "src/a.ts", text: textA });
+  const wroteB = recordWrite(frozen(wroteA), { path: "src/a.ts", text: textB });
+  const rewroteA = recordWrite(frozen(wroteB), { path: "src/a.ts", text: textA });
+  expect(rewroteA.files[0]?.writtenHashes).toEqual([sha256(textA), sha256(textB)]);
+  expect(ledgerProgress(frozen(wroteB), frozen(rewroteA))).toEqual({ progressed: false, reasons: [] });
+
+  const failing = recordCheck(frozen(makeLedger()), {
+    id: "R1", outcome: "fail", excerpt: "still failing", fingerprint: "a",
+  });
+  const sameFailure = recordCheck(frozen(failing), {
+    id: "R1", outcome: "fail", excerpt: "still failing", fingerprint: "b",
+  });
+  expect(ledgerProgress(frozen(failing), frozen(sameFailure))).toEqual({ progressed: false, reasons: [] });
+});
+
+test("renderStateCard maker audience matches the golden card", () => {
+  let ledger = makeLedger();
+  ledger = { ...ledger, segment: 2, attachment: 1, round: 3 };
+  ledger = setRequirements(frozen(ledger), frozen([
+    { id: "R1", text: "The parser accepts valid input", state: "verified", evidence: "unit suite" },
+    { id: "R2", text: "The parser rejects invalid input", state: "open", evidence: "pending" },
+    { id: "R3", text: "Errors include a useful message", state: "unverified", evidence: null },
+  ]));
+  const oldText = "function parse() {}";
+  const currentText = "function parse() { return true; }";
+  ledger = observeFile(frozen(ledger), { path: "src/parse.ts", text: oldText });
+  ledger = recordRead(frozen(ledger), { path: "src/parse.ts", sha256: sha256(oldText), from: 1, to: 1 });
+  ledger = observeFile(frozen(ledger), { path: "src/parse.ts", text: currentText });
+  ledger = recordFailedAttempt(frozen(ledger), { tool: "bun", path: "src/parse.ts", reason: "typecheck failed" });
+  ledger = recordCheck(frozen(ledger), { id: "R2", outcome: "fail", excerpt: "type mismatch", fingerprint: "fp-2" });
+  ledger = recordBlocker(frozen(ledger), { kind: "approval_denied", detail: "Needs approval" });
+  ledger = applyMakerReport(frozen(ledger), "typecheck still needs repair");
+  ledger = setModelNext(frozen(ledger), "Fix the type mismatch");
+
+  const card = renderStateCard(frozen(ledger), { audience: "maker", budget: budget() });
+  expect(card).toBe(`Objective: Ship the parser
+Requirements:
+  R1 The parser accepts valid input . PASS (unit suite)
+  R2 The parser rejects invalid input . FAIL (type mismatch)
+  R3 Errors include a useful message . UNVERIFIED
+Files you have worked on (current version):
+  src/parse.ts  1 lines  faa1171e  outline: function parse L1-1
+    You last saw lines 1-1 at this version (s2·a1·r3).   | Changed outside this run since you read it.
+Tried and failed: bun src/parse.ts (typecheck failed, 1x)
+Checks: R2 fail type mismatch
+Blocked by: approval_denied: Needs approval
+Last report (yours, s2·a1·r3): "typecheck still needs repair"
+Next (yours): Fix the type mismatch
+Budget: segment 2 · 4 segments left · 3 min left in segment · 12 min left in session · 2 attachments left`);
+});
+
+test("renderStateCard stays under cap for 500 files and long reports", () => {
+  let ledger = makeLedger();
+  ledger = setRequirements(frozen(ledger), frozen([
+    { id: "R-open", text: "Keep this unresolved requirement visible", state: "blocked", evidence: "approval pending" },
+  ]));
+  ledger = applyMakerReport(frozen(ledger), "report ".repeat(220));
+  ledger = setModelNext(frozen(ledger), "Keep the newest next step visible");
+  for (let index = 0; index < 10; index += 1) {
+    ledger = recordCheck(frozen(ledger), { id: `green-${index}`, outcome: "pass", excerpt: "ok", fingerprint: `g-${index}` });
+  }
+  ledger = recordCheck(frozen(ledger), { id: "latest-check", outcome: "fail", excerpt: "LATEST FAILURE", fingerprint: "bad" });
+  for (let index = 0; index < 18; index += 1) {
+    ledger = recordFailedAttempt(frozen(ledger), { tool: `tool-${index}`, path: `old/${index}.ts`, reason: `old reason ${index}` });
+  }
+  ledger = recordFailedAttempt(frozen(ledger), { tool: "last-tool", path: "src/latest.ts", reason: "LATEST FAILED ATTEMPT" });
+  for (let index = 0; index < 500; index += 1) {
+    ledger = observeFile(frozen(ledger), {
+      path: `src/${String(index).padStart(4, "0")}-${"component".repeat(3)}.txt`,
+      text: `file ${index}`,
+    });
+  }
+  ledger = observeFile(frozen(ledger), { path: "src/anchor.ts", text: "function anchor() {}" });
+  ledger = recordRead(frozen(ledger), { path: "src/anchor.ts", sha256: sha256("function anchor() {}"), from: 1, to: 1 });
+  const immutable = frozen(ledger);
+  const options = { budget: { segmentsLeft: 0, segmentMsLeft: 59_000, sessionMsLeft: 0, attachmentsLeft: 0 } };
+
+  const maker = renderStateCard(immutable, { ...options, audience: "maker" });
+  const selector = renderStateCard(immutable, { ...options, audience: "selector" });
+  const review = renderStateCard(immutable, { ...options, audience: "review" });
+  expect(maker.length).toBeLessThanOrEqual(10_000);
+  expect(selector.length).toBeLessThanOrEqual(6_000);
+  expect(review.length).toBeLessThanOrEqual(6_000);
+  for (const card of [maker, selector, review]) {
+    expect(card).toContain("R-open Keep this unresolved requirement visible . BLOCKED (approval pending)");
+    expect(card).toContain("LATEST FAILURE");
+    expect(card).toContain("LATEST FAILED ATTEMPT");
+    expect(card).toContain("Next (yours): Keep the newest next step visible");
+    expect(card).toContain("Budget: segment 1 · 0 segments left · 0 min left in segment · 0 min left in session · 0 attachments left");
+    expect(card).toMatch(/\n  and \d+ more\n/);
+    expect(card).not.toContain("old reason");
+  }
+  expect(maker).toContain("collapsed");
+  expect(maker).toContain("green-9 pass ok");
+  expect(maker).not.toContain("green-0");
+  expect(maker).not.toContain("outline:");
+  expect(selector).not.toContain("outline:");
+  expect(selector).not.toContain("You last saw");
+  expect(review).not.toContain("outline:");
+  expect(review).not.toContain("You last saw");
+  expect(selector.split("\n").filter((line) => line.includes("src/anchor.ts"))).toHaveLength(1);
+});
+
+test("renderStateCard labels model text as the model's", () => {
+  let ledger = applyMakerReport(frozen(makeLedger()), "Done D1: created the API");
+  ledger = setModelNext(frozen(ledger), "Run the focused checks");
+  const card = renderStateCard(frozen(ledger), { audience: "review", budget: budget() });
+
+  expect(card).toContain("Last report (yours, s1·a1·r1): \"Done D1: created the API\"");
+  expect(card).toContain("Next (yours): Run the focused checks");
+});
+
+test("renderStateCard caps objective, report, evidence and failure excerpts", () => {
+  let ledger = { ...makeLedger(), objective: "O".repeat(700) };
+  ledger = setRequirements(frozen(ledger), frozen([{ id: "R1", text: "Check this", state: "verified", evidence: "E".repeat(200) }]));
+  ledger = recordCheck(frozen(ledger), { id: "R2", outcome: "fail", excerpt: "F".repeat(250), fingerprint: "fp" });
+  ledger = applyMakerReport(frozen(ledger), "R".repeat(900));
+  const card = renderStateCard(frozen(ledger), { audience: "maker", budget: budget() });
+
+  expect(card).toContain(`Objective: ${"O".repeat(599)}…`);
+  expect(card).toContain(`PASS (${"E".repeat(159)}…)`);
+  expect(card).toContain(`R2 fail ${"F".repeat(199)}…`);
+  expect(card).toContain(`Last report (yours, s1·a1·r1): "${"R".repeat(799)}…"`);
+});
