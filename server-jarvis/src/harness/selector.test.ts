@@ -93,6 +93,7 @@ test.each([
   "plan how to build the game",
   "Plan how to build the game.",
   "Make a plan to build the game.",
+  "Make a plan for rebuilding the game.",
   "Make a plan for the game.",
   "Create a plan for the game.",
   "Write a plan for src/game.js.",
@@ -146,6 +147,9 @@ test.each([
   "Make a plan to build the game in ./night-shift/.",
   "Make a plan to build the game in `docs/game plan.md`.",
   "Make a plan for the game. Update it.",
+  "Make a plan and building the game.",
+  "Make a plan and rebuild the game.",
+  "Make a plan for rebuilding the game and updating it.",
 ])("planning words cannot exempt a targeted or mixed request from the write fence (%s)", async (request) => {
   // Passing checks and a Done report reach delivered(); neither proves a write.
   // Exercise both the normal classifier and a caller that forces planning on.
@@ -177,6 +181,8 @@ test.each([
 
 test.each([
   "build", "make", "create", "write", "implement", "fix", "edit", "change", "update", "produce", "remake", "deliver",
+  "building", "builds", "built", "fixes", "fixing", "fixed", "implementing", "rebuild", "rebuilt", "remade", "made",
+  "wrote", "written", "creating", "updated", "changing", "editing", "produced", "delivering", "pre-building", "re-written",
 ])("planning-only exemption checks implementation verb positions (%s)", (verb) => {
   expect(isPlanningOnlyRequest(`Plan how to ${verb} the game.`)).toBe(true);
   expect(isPlanningOnlyRequest(`Make a plan to ${verb} the game.`)).toBe(true);

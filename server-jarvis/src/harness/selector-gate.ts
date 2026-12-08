@@ -181,6 +181,19 @@ function isPlanFileRequest(text: string): boolean {
   return planStart !== undefined && PLAN_FILE_DESTINATION.test(text.slice(planStart.length));
 }
 
+const PLAN_CREATION_VERBS = "mak(?:e|es|ing)|made|creat(?:e|es|ed|ing)|writ(?:e|es|ing|ten)|wrote";
+// Match whole verb forms, including irregular forms and prefixes such as re- and pre-.
+const IMPLEMENTATION_VERB = `(?:re-?|pre-?)*(?:${[
+  PLAN_CREATION_VERBS,
+  "build(?:s|ing)?|built",
+  "(?:implement|edit|deliver)(?:s|ed|ing)?",
+  "fix(?:es|ed|ing)?",
+  "(?:chang|updat|produc)(?:e|es|ed|ing)",
+].join("|")})`;
+const IMPLEMENTATION_VERBS = new RegExp(`\\b${IMPLEMENTATION_VERB}\\b`, "gi");
+const PLAN_SUBJECT_PHRASE = new RegExp(`\\bplan\\s+(?:(?:for\\s+)?how\\s+to|to|for)\\s+${IMPLEMENTATION_VERB}\\b`, "gi");
+const PLAN_CREATION_PHRASE = new RegExp(`\\b(?:${PLAN_CREATION_VERBS}|draft(?:s|ed|ing)?|put(?:s|ting)?\\s+together)\\s+(?:(?:a|an|the|my)\\s+)?plan\\b`, "gi");
+
 /** A prose-only plan may close without writes. Classifier hints are not authority. */
 export function isPlanningOnlyRequest(message: string): boolean {
   const text = message.trim();
@@ -194,12 +207,10 @@ export function isPlanningOnlyRequest(message: string): boolean {
     if (!/\bplan\s+for\s+["'`]?$/i.test(text.slice(0, reference.index))) return false;
   }
 
-  const verbs = "build|make|create|write|implement|fix|edit|change|update|produce|remake|deliver";
-  const planPhrases = [...text.matchAll(new RegExp(`\\bplan\\s+(?:(?:for\\s+)?how\\s+to|to)\\s+(?:${verbs})\\b`, "gi"))];
-  planPhrases.push(...text.matchAll(/\b(?:make|create|write|draft|put\s+together)\s+(?:(?:a|an|the|my)\s+)?plan\b/gi));
+  const planPhrases = [...text.matchAll(PLAN_SUBJECT_PHRASE), ...text.matchAll(PLAN_CREATION_PHRASE)];
 
   // Inspect verb positions in the original text; never erase words and reparse.
-  return [...text.matchAll(new RegExp(`\\b(?:${verbs})\\b`, "gi"))].every((verb) =>
+  return [...text.matchAll(IMPLEMENTATION_VERBS)].every((verb) =>
     planPhrases.some((phrase) => verb.index >= phrase.index &&
       verb.index + verb[0].length <= phrase.index + phrase[0].length));
 }
