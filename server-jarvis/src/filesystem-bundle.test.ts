@@ -5,10 +5,12 @@ import { tmpdir } from "os";
 import { createTwoFilesPatch } from "diff";
 import { createToolRuntime, makeExecutionContext } from "./tool-runtime";
 import type { ToolRuntime, ExecutionContext } from "./tool-runtime";
-import { registerFilesystemBundle, registerSearchBundle, MAX_TOOL_FILE_BYTES, READ_FILE_MAX_LINE_CHARS, GREP_FILE_MAX_BYTES } from "./filesystem-bundle";
+import { registerFilesystemBundle, registerSearchBundle, MAX_TOOL_FILE_BYTES, READ_FILE_MAX_LINE_CHARS, GREP_FILE_MAX_BYTES, readFileContext, readFilePageMetadata } from "./filesystem-bundle";
 import { defaultConfig } from "./config";
 import { hasFileBeenRead, markFileRead } from "./fs-read-cache";
 import { fingerprintBytes, type ContentFingerprint } from "./orchestration/content-fingerprint";
+import { compressToolOutput } from "./orchestration/tool-output-compression";
+import { prepareToolResultForContext } from "./tool-result-truncation";
 import { resolve } from "path";
 
 // These tests run against a real workspace and use WORKSPACE-RELATIVE paths so
@@ -111,6 +113,68 @@ describe("FilesystemBundle > read_file", () => {
     expect(result.output).toContain("line 3");
     expect(result.output).toContain("line 4");
     expect(result.output).not.toContain("line 5");
+  });
+
+  test("consecutive pages of the recorded fixtures cover every line without a gap", async () => {
+    const ws = makeTempWorkspace();
+    const fixtures = [
+      { path: "tetris-index.html", total: 82 },
+      { path: "tetris-style.css", total: 294 },
+    ];
+
+    for (const fixture of fixtures) {
+      const source = readFileSync(join(process.cwd(), "src", "harness", "fixtures", "outline", fixture.path), "utf-8");
+      writeFileSync(join(ws, fixture.path), source);
+      const expectedSha8 = fingerprintBytes(source, fixture.path).sha256.slice(0, 8);
+      const ranges: Array<{ from: number; to: number }> = [];
+      let offset: number | null = 1;
+
+      for (let page = 0; offset !== null && page < 10; page++) {
+        const result = await makeRuntime().execute(
+          call("read_file", { path: fixture.path, offset, limit: 80 }),
+          makeCtx(ws),
+        );
+        expect(result.is_error).toBe(false);
+        const fitted = readFileContext(result.output, 6_000);
+        const modelOutput = compressToolOutput(fitted, { toolName: "read_file", maxChars: 6_000 });
+        expect(modelOutput.length).toBeLessThanOrEqual(6_000);
+        expect(modelOutput).toBe(fitted);
+
+        const machineLine = modelOutput.match(/^\[lines (\d+)-(\d+) of (\d+) · sha ([0-9a-f]{8}) · next offset (none|\d+)\]$/m);
+        expect(machineLine, fixture.path).not.toBeNull();
+        const from = Number(machineLine?.[1]);
+        const to = Number(machineLine?.[2]);
+        const total = Number(machineLine?.[3]);
+        const nextOffset = machineLine?.[5] === "none" ? null : Number(machineLine?.[5]);
+        expect(from).toBe(offset);
+        expect(total).toBe(fixture.total);
+        expect(machineLine?.[4]).toBe(expectedSha8);
+        expect(nextOffset).toBe(to < total ? to + 1 : null);
+        ranges.push({ from, to });
+        offset = nextOffset;
+      }
+
+      const returnedLines = ranges.flatMap(({ from, to }) => Array.from({ length: to - from + 1 }, (_, index) => from + index));
+      expect(returnedLines).toEqual(Array.from({ length: fixture.total }, (_, index) => index + 1));
+    }
+  });
+
+  test("context truncation refits a read_file page before reporting its range", async () => {
+    const ws = makeTempWorkspace();
+    writeFileSync(join(ws, "wide.txt"), Array.from({ length: 80 }, (_, index) => `line ${index + 1} ${"x".repeat(100)}`).join("\n"));
+    const result = await makeRuntime().execute(call("read_file", { path: "wide.txt", limit: 80 }), makeCtx(ws));
+
+    const prepared = prepareToolResultForContext(result.output, 1_000);
+    const metadata = readFilePageMetadata(prepared.context);
+    const returnedLines = [...prepared.context.matchAll(/^ *(\d+) \| /gm)].map((line) => Number(line[1]));
+    expect(prepared.metadata.truncated).toBe(true);
+    expect(prepared.context.length).toBeLessThanOrEqual(1_000);
+    expect(prepared.context).toMatch(/\[showing lines 1-\d+ of 80 total — call read_file with offset=\d+ to continue\]/);
+    expect(metadata).toBeDefined();
+    expect(metadata?.from).toBe(1);
+    expect(metadata?.to).toBe(returnedLines.at(-1));
+    expect(metadata?.nextOffset).toBe(metadata!.to + 1);
+    expect(returnedLines).toEqual(Array.from({ length: returnedLines.length }, (_, index) => index + 1));
   });
 
   test("read_file on a missing path returns is_error with a guidance message", async () => {
@@ -715,14 +779,16 @@ describe("FilesystemBundle > read_file byte cap (DD-112)", () => {
     expect(Buffer.byteLength(result.output, "utf-8")).toBeLessThan(10_000);
   });
 
-  test("a small file is byte-for-byte what it was before the cap", async () => {
+  test("a small file includes its exact line range and raw content hash", async () => {
     const ws = makeTempWorkspace();
     writeFileSync(join(ws, "small.txt"), "alpha\nbeta\n");
 
     const result = await makeRuntime().execute(call("read_file", { path: "small.txt" }), makeCtx(ws));
 
     expect(result.is_error).toBe(false);
-    expect(result.output).toBe("     1 | alpha\n     2 | beta\n     3 | ");
+    expect(result.output).toBe(
+      `     1 | alpha\n     2 | beta\n     3 | \n[lines 1-3 of 3 · sha ${fingerprintBytes("alpha\nbeta\n", "small.txt").sha256.slice(0, 8)} · next offset none]`,
+    );
   });
 
   test("DD-112: a byte-capped read does not unlock edit_file", async () => {

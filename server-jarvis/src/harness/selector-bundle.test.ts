@@ -38,6 +38,9 @@ test("a read bundle keeps per-file results and proves only files that fit", asyn
     expect(mixed.output).toContain("FILE a.txt");
     expect(mixed.output.split("FILE a.txt").length).toBeGreaterThan(2);
     expect(mixed.output).toContain("FILE dir/a.txt");
+    expect(mixed.output.match(/^\[lines /gm)).toHaveLength(3);
+    expect(mixed.output).toContain(`[lines 1-2 of 2 · sha ${fingerprintBytes("alpha\n", "a.txt").sha256.slice(0, 8)} · next offset none]`);
+    expect(mixed.output).toContain(`[lines 1-1 of 2 · sha ${fingerprintBytes("alpha\n", "a.txt").sha256.slice(0, 8)} · next offset 2]`);
     expect(mixed.output.toLowerCase()).toContain("outside");
     expect(mixed.ranges?.map(({ path }) => path)).toEqual(["a.txt", "a.txt", "dir/a.txt"]);
     const bounded = await bundle!.execute({

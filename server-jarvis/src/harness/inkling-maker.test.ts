@@ -75,12 +75,114 @@ class VirtualClock {
 const sse = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
 
 describe("Inkling maker tool loop", () => {
-  test("refuses the previous call with identical arguments and reports it to the model", async () => {
-    const maker = fakeMaker([read("a.ts"), read("a.ts"), finish]);
+  test("refuses a non-read tool call with identical arguments and reports it to the model", async () => {
+    const same = { action: "tool_call", tool: "shell", arguments: { command: "echo hello" } };
+    const maker = fakeMaker([same, same, finish]);
     expect(await maker.run()).toMatchObject({ ok: true });
-    expect(maker.calls).toEqual([["read_file", { path: "a.ts" }]]);
-    expect(maker.refusals()).toEqual([{ round: 1, tool: "read_file", reason: "repeated_call" }]);
+    expect(maker.calls).toEqual([["shell", { command: "echo hello" }]]);
+    expect(maker.refusals()).toEqual([{ round: 1, tool: "shell", reason: "repeated_call" }]);
     expect(JSON.stringify(maker.requests[2]?.messages)).toContain("repeated_call");
+  });
+
+  test("an identical page in the same conversation returns a short note", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const sha = "abcdef12deadbeefabcdef12deadbeefabcdef12deadbeefabcdef12deadbeef";
+    const otherSha = "87654321deadbeef87654321deadbeef87654321deadbeef87654321deadbeef";
+    const page = (from: number, to: number, digest: string, content: string) => ({
+      ok: true,
+      range: { from, to, sha256: digest },
+      output: `${Array.from({ length: to - from + 1 }, (_, index) => `${String(from + index).padStart(6)} | ${content}`).join("\n")}\n[lines ${from}-${to} of 3 · sha ${digest.slice(0, 8)} · next offset ${to < 3 ? to + 1 : "none"}]`,
+    });
+    const results = [
+      page(1, 2, sha, "alpha"),
+      page(1, 2, sha, "alpha"),
+      page(2, 2, sha, "beta"),
+      page(1, 2, otherSha, "changed"),
+    ];
+    let reads = 0;
+    const actions = [
+      { ...read("a.ts"), arguments: { path: "a.ts", offset: 1, limit: 2 } },
+      { ...read("a.ts"), arguments: { path: "a.ts", offset: 1, limit: 10 } },
+      { ...read("a.ts"), arguments: { path: "a.ts", offset: 2, limit: 1 } },
+      { ...read("a.ts"), arguments: { path: "a.ts", offset: 1, limit: 2 } },
+      finish,
+    ];
+    const maker = await runInklingMaker({
+      prompt: "Inspect the source", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1,
+      tools: [{
+        definition: {
+          name: "read_file", description: "read source",
+          parameters: { type: "object", properties: {
+            path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" },
+          }, required: ["path"] },
+        },
+        execute: async () => results[reads++]!,
+      }],
+      recordEvent: () => {},
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        const reply = actions[requests.length - 1];
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
+      },
+    });
+
+    expect(maker.ok).toBe(true);
+    const lastReadResult = (requestIndex: number) => {
+      const messages = requests[requestIndex]!.messages as Array<{ role: string; content: string }>;
+      const results = messages.flatMap((message) => {
+        if (message.role !== "user") return [];
+        try {
+          const parsed = JSON.parse(message.content) as { tool_result?: string; output?: string };
+          return parsed.tool_result === "read_file" ? [parsed.output] : [];
+        } catch { return []; }
+      });
+      return results.at(-1);
+    };
+    expect(lastReadResult(2)).toBe("Unchanged: you received lines 1-2 of a.ts (sha abcdef12) earlier in this conversation.");
+    expect(lastReadResult(3)).toContain("     2 | beta");
+    expect(lastReadResult(3)).not.toContain("Unchanged:");
+    expect(lastReadResult(4)).toContain("     1 | changed");
+    expect(lastReadResult(4)).not.toContain("Unchanged:");
+  });
+
+  test("a page after compaction is served in full when its earlier result is absent from the message list", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const sha = "abcdef12deadbeefabcdef12deadbeefabcdef12deadbeefabcdef12deadbeef";
+    const output = `     1 | current source\n[lines 1-1 of 1 · sha ${sha.slice(0, 8)} · next offset none]`;
+    const signal = new AbortController().signal;
+    const tool: HarnessMakerTool = {
+      definition: {
+        name: "read_file", description: "read source",
+        parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      },
+      execute: async () => ({ ok: true, output, range: { from: 1, to: 1, sha256: sha } }),
+    };
+    const run = async () => {
+      let requestInRound = 0;
+      return runInklingMaker({
+        prompt: "Inspect the source", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+        signal, round: 1, tools: [tool], recordEvent: () => {},
+        request: async (_url, init) => {
+          requests.push(JSON.parse(String(init.body)));
+          const reply = requestInRound++ === 0 ? read("a.ts") : finish;
+          return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
+        },
+      });
+    };
+
+    expect(await run()).toMatchObject({ ok: true });
+    expect(await run()).toMatchObject({ ok: true });
+    const messages = requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+    const supplied = messages.flatMap((message) => {
+      if (message.role !== "user") return [];
+      try {
+        const parsed = JSON.parse(message.content) as { tool_result?: string; output?: string };
+        return parsed.tool_result === "read_file" ? [parsed.output] : [];
+      } catch { return []; }
+    });
+    expect(supplied).toContain(output);
+    expect(supplied.at(-1)).not.toContain("Unchanged:");
   });
 
   test("refuses a tool after two failures in the run, even across rounds", async () => {

@@ -3,7 +3,7 @@ export type { LocalModelOutput } from "./local-model-output";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { LlamaCppConfig } from "../config";
 import { directiveForModel } from "../orchestration/local-model-directives";
-import { readFileContext } from "../filesystem-bundle";
+import { readFileContext, readFilePageMetadata } from "../filesystem-bundle";
 import { compressToolOutput } from "../orchestration/tool-output-compression";
 import type { ToolDefinition, ToolParameter } from "../tool-types";
 import type { WriteBlock } from "./controller";
@@ -302,7 +302,7 @@ function refusal(state: ToolGuardState, tool: string, args: JsonObject): Refusal
   state.previous = key;
   if (noOpProbe(tool, args)) return "no_op";
   if ((state.failures.get(tool) ?? 0) >= 2) return "dead_tool";
-  if (repeated) return "repeated_call";
+  if (repeated && tool !== "read_file") return "repeated_call";
   return undefined;
 }
 
@@ -820,6 +820,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       ].filter(Boolean).join("\n") },
       { role: "user", content: input.prompt },
     ];
+    const suppliedReadPages = new Map<string, Message>();
 
     if (input.profile) evidence.profile_id = input.profile.id;
     let retryFirstAction = false;
@@ -1175,6 +1176,24 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       if (writeReceipt && actionMessageIndex !== undefined) {
         messages[actionMessageIndex] = { role: "assistant", content: writeReceipt };
       }
+      let modelToolOutput = result.output;
+      let suppliedReadPageKey: string | undefined;
+      if (name === "read_file" && result.ok) {
+        modelToolOutput = readFileContext(result.output, MAKER_TOOL_OUTPUT_MAX_CHARS);
+        const page = readFilePageMetadata(modelToolOutput);
+        if (page && result.range && page.sha8 === result.range.sha256.slice(0, 8)) {
+          result.range = { ...result.range, from: page.from, to: page.to };
+          const rawPath = isObject(args) && typeof args.path === "string" ? args.path : result.path ?? "";
+          const pagePath = safeActivityTarget(result.path) ?? safeActivityTarget(rawPath) ?? rawPath;
+          const key = JSON.stringify([pagePath, page.from, page.to, result.range.sha256]);
+          const previousResult = suppliedReadPages.get(key);
+          if (previousResult && messages.includes(previousResult)) {
+            modelToolOutput = `Unchanged: you received lines ${page.from}-${page.to} of ${pagePath} (sha ${page.sha8}) earlier in this conversation.`;
+          } else {
+            suppliedReadPageKey = key;
+          }
+        }
+      }
       await emitActivity({
         type: "tool_result", round, request: activityRequest.request, call_id: callId, tool: name, ok: result.ok,
         ...(result.changed !== undefined ? { changed: result.changed } : {}),
@@ -1200,12 +1219,11 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           writeBlock: block,
         };
       }
-      messages.push({ role: "user", content: JSON.stringify({ tool_result: name, ok: result.ok,
-        output: compressToolOutput(
-          name === "read_file" ? readFileContext(result.output, MAKER_TOOL_OUTPUT_MAX_CHARS) : result.output,
-          { toolName: name, maxChars: MAKER_TOOL_OUTPUT_MAX_CHARS },
-        ),
-      }) });
+      const resultMessage: Message = { role: "user", content: JSON.stringify({ tool_result: name, ok: result.ok,
+        output: compressToolOutput(modelToolOutput, { toolName: name, maxChars: MAKER_TOOL_OUTPUT_MAX_CHARS }),
+      }) };
+      messages.push(resultMessage);
+      if (suppliedReadPageKey) suppliedReadPages.set(suppliedReadPageKey, resultMessage);
 
       function refuse(reason: RefusalReason) {
         evidence.refused_calls++;

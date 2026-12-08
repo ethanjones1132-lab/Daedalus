@@ -1,3 +1,5 @@
+import { readFileContext, readFilePageMetadata } from "./filesystem-bundle";
+
 export interface ToolResultTruncationMetadata {
   truncated: boolean;
   original_chars: number;
@@ -32,6 +34,22 @@ export function prepareToolResultForContext(
         limit_chars: limit,
       },
     };
+  }
+
+  if (readFilePageMetadata(text)) {
+    const context = readFileContext(text, limit, noteSuffix);
+    if (context.length <= limit && readFilePageMetadata(context)) {
+      return {
+        context,
+        metadata: {
+          truncated: true,
+          original_chars: text.length,
+          retained_chars: Math.min(text.length, context.length),
+          removed_chars: Math.max(0, text.length - context.length),
+          limit_chars: limit,
+        },
+      };
+    }
   }
 
   // Reserve enough room for the marker before splitting the retained payload.

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import type { JarvisConfig } from "../config";
-import { registerFilesystemBundle } from "../filesystem-bundle";
+import { readFilePageMetadata, registerFilesystemBundle } from "../filesystem-bundle";
 import { contentSha256 } from "../orchestration/content-fingerprint";
 import type { ContentFingerprint } from "../orchestration/content-fingerprint";
 import { createToolRuntime, makeExecutionContext, toolResultModelText, type ExecutionContext } from "../tool-runtime";
@@ -206,14 +206,10 @@ async function readMakerFile(
   return { result, output, wholeFile: evidence.wholeFile, range: hash ? readRange(args, output, hash) : undefined };
 }
 
-function readRange(args: Record<string, unknown>, output: string, sha256: string): HarnessMakerReadRange | undefined {
-  const lines = [...output.matchAll(/^ *(\d+) \| /gm)];
-  if (lines.length === 0) return undefined;
-  const requestedOffset = typeof args.offset === "number" && Number.isFinite(args.offset) && args.offset > 0
-    ? Math.floor(args.offset)
-    : 1;
-  const from = Number(lines[0]?.[1]) || requestedOffset;
-  return { from, to: from + lines.length - 1, sha256 };
+function readRange(_args: Record<string, unknown>, output: string, sha256: string): HarnessMakerReadRange | undefined {
+  const metadata = readFilePageMetadata(output);
+  if (!metadata || metadata.sha8 !== sha256.slice(0, 8)) return undefined;
+  return { from: metadata.from, to: metadata.to, sha256 };
 }
 
 const BUNDLE_FILE_LIMIT = 6;
