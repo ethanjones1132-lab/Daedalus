@@ -49,7 +49,14 @@ function evaluate(vm: QuickJS, code: string): JSValueHandle {
   return vm.evalCode(source, SCRIPT_NAME, EvalFlags.STRICT);
 }
 
-async function run({ code, prelude, cpuMs, memoryMb, memoryBytes, port, signal, wallDeadline }: SandboxJob): Promise<ScriptResult> {
+function preparePrelude(vm: QuickJS, prelude: string | undefined, tagGuestErrors?: boolean): JSValueHandle | undefined {
+  if (!prelude) return;
+  const prepared = evaluate(vm, prelude);
+  if (tagGuestErrors && prepared.isFunction) return prepared;
+  prepared.dispose();
+}
+
+async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes, port, signal, wallDeadline }: SandboxJob): Promise<ScriptResult> {
   const wallDeadlineSlot = new Float64Array(wallDeadline);
   let cpuUsedMs = 0;
   let cpuSegmentStartedAt = 0;
@@ -68,6 +75,14 @@ async function run({ code, prelude, cpuMs, memoryMb, memoryBytes, port, signal, 
   };
   const cpuError = `Harness script exceeded the CPU time cap (${cpuMs} ms)`;
   const wallError = "Harness script exceeded the wall deadline";
+  const failure = (error: unknown, tag?: number): ScriptResult => {
+    if (Date.now() >= wallDeadlineSlot[0]) return { ok: false, error: wallError };
+    if (cpuTime() >= cpuMs) return { ok: false, error: cpuError };
+    const why = error instanceof Error ? error.message : String(error);
+    if (tag !== undefined) return { ok: false, error: why, error_tag: tag };
+    return { ok: false, error: /out of memory|wasm_malloc failed/i.test(why) ?
+      `Harness script exceeded the memory cap (${memoryMb} MB)` : why };
+  };
 
   try {
     using vm = await QuickJS.create({
@@ -119,24 +134,32 @@ async function run({ code, prelude, cpuMs, memoryMb, memoryBytes, port, signal, 
 
       send({ kind: "started" });
       resumeCpu();
-      if (prelude) { using prepared = evaluate(vm, prelude); }
-      using result = evaluate(vm, code);
-      if (result.isPromise) return { ok: false, error: "Harness scripts must return a synchronous value" };
-      using json = vm.callFunction(stringify, vm.undefined, result);
-      if (Date.now() >= wallDeadlineSlot[0]) return { ok: false, error: wallError };
-      if (cpuTime() >= cpuMs) return { ok: false, error: cpuError };
-      return json.isUndefined ? { ok: true } : { ok: true, value: JSON.parse(json.toString()) };
+      using tagError = preparePrelude(vm, prelude, tagGuestErrors);
+      try {
+        using result = evaluate(vm, code);
+        if (result.isPromise) return { ok: false, error: "Harness scripts must return a synchronous value" };
+        using json = vm.callFunction(stringify, vm.undefined, result);
+        if (Date.now() >= wallDeadlineSlot[0]) return { ok: false, error: wallError };
+        if (cpuTime() >= cpuMs) return { ok: false, error: cpuError };
+        return json.isUndefined ? { ok: true } : { ok: true, value: JSON.parse(json.toString()) };
+      } catch (error) {
+        if (tagError && error instanceof JSException && !timeExceeded()) {
+          try {
+            using tag = vm.callFunction(tagError, vm.undefined, error.handle);
+            if (tag.isNumber) return failure(error, tag.toNumber());
+          } catch { /* A failing tag function must preserve the original script error. */ }
+        }
+        throw error;
+      }
     } finally { reply?.dispose(); }
   } catch (error) {
-    if (Date.now() >= wallDeadlineSlot[0]) return { ok: false, error: wallError };
-    if (cpuTime() >= cpuMs) return { ok: false, error: cpuError };
-    const why = error instanceof Error ? error.message : String(error);
-    return { ok: false, error: /out of memory|wasm_malloc failed/i.test(why) ?
-      `Harness script exceeded the memory cap (${memoryMb} MB)` : why };
+    return failure(error);
   }
 }
 
 self.onmessage = async ({ data }: MessageEvent<SandboxJob>) => {
-  send({ kind: "result", result: await run(data) });
+  const result = await run(data);
+  // The parent terminates the worker on receipt, so close our port first.
   data.port.close();
+  send({ kind: "result", result });
 };

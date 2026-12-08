@@ -15,12 +15,15 @@ export interface ScriptCaps {
   mem_mb?: number;
   wall_deadline_at: () => number;
   prelude?: string;
+  /** Treat the prelude's completion value as a function mapping guest errors to numeric tags. */
+  tag_guest_errors?: boolean;
 }
-export type ScriptResult = { ok: boolean; value?: unknown; error?: string };
+export type ScriptResult = { ok: boolean; value?: unknown; error?: string; error_tag?: number };
 
 export type SandboxJob = {
   code: string;
   prelude?: string;
+  tagGuestErrors?: boolean;
   cpuMs: number;
   memoryMb: number;
   memoryBytes: number;
@@ -191,7 +194,10 @@ export async function runSandboxedScript(
       return;
     }
     wallPoll = setInterval(pollBudgets, BUDGET_POLL_MS);
-    const job: SandboxJob = { code, prelude: caps.prelude, cpuMs, memoryMb, memoryBytes, port: port2, signal, wallDeadline };
+    const job: SandboxJob = {
+      code, prelude: caps.prelude, tagGuestErrors: caps.tag_guest_errors,
+      cpuMs, memoryMb, memoryBytes, port: port2, signal, wallDeadline,
+    };
     try { worker.postMessage(job, [port2]); }
     catch {
       port2.close();
