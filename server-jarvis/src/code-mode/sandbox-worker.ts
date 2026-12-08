@@ -49,6 +49,15 @@ function evaluate(vm: QuickJS, code: string): JSValueHandle {
   return vm.evalCode(source, SCRIPT_NAME, EvalFlags.STRICT);
 }
 
+function compileSource(vm: QuickJS, source: string): void {
+  try { using compiled = vm.evalCode(source, SCRIPT_NAME, EvalFlags.STRICT | EvalFlags.COMPILE_ONLY); }
+  catch (error) {
+    if (!(error instanceof JSException) || error.name !== "SyntaxError") throw error;
+    error.dispose();
+    using compiled = vm.evalCode(transpiler.transformSync(source), SCRIPT_NAME, EvalFlags.STRICT | EvalFlags.COMPILE_ONLY);
+  }
+}
+
 function preparePrelude(vm: QuickJS, prelude: string | undefined, tagGuestErrors?: boolean): JSValueHandle | undefined {
   if (!prelude) return;
   const prepared = evaluate(vm, prelude);
@@ -56,7 +65,7 @@ function preparePrelude(vm: QuickJS, prelude: string | undefined, tagGuestErrors
   prepared.dispose();
 }
 
-async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes, port, signal, wallDeadline }: SandboxJob): Promise<ScriptResult> {
+async function run({ code, prelude, tagGuestErrors, compileOnly, cpuMs, memoryMb, memoryBytes, port, signal, wallDeadline }: SandboxJob): Promise<ScriptResult> {
   const wallDeadlineSlot = new Float64Array(wallDeadline);
   let cpuUsedMs = 0;
   let cpuSegmentStartedAt = 0;
@@ -96,6 +105,18 @@ async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes
       wasi: () => ({ fd_write: () => 8 }),
     });
 
+    if (compileOnly) {
+      send({ kind: "started" });
+      resumeCpu();
+      try {
+        compileSource(vm, code);
+        if (timeExceeded()) return failure(new Error("QuickJS compile exceeded its execution cap"));
+        return { ok: true };
+      } catch (error) {
+        return failure(error);
+      }
+    }
+
     let reply: JSValueHandle | undefined;
     try {
       using bridge = vm.newFunction("hostCall", (method, args) => {
@@ -103,7 +124,9 @@ async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes
         reply?.dispose();
         reply = undefined;
         let response: string | undefined;
-        if (method?.isString && args?.isString && !shouldInterrupt()) {
+        const methodName = method?.isString ? method.toString() : "";
+        const accountingAfterAuthorityStop = hostStop !== undefined && methodName === "helper_failure";
+        if (method?.isString && args?.isString && (!shouldInterrupt() || accountingAfterAuthorityStop)) {
           pauseCpu();
           try {
             Atomics.store(signal, 0, 0);

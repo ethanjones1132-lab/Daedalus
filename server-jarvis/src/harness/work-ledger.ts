@@ -1,6 +1,7 @@
 import { contentSha256 } from "../orchestration/content-fingerprint";
 import { applyReport, type Deliverable } from "./selector-gate";
 import type { ReceiptOutcome, RequirementState } from "./selector-contract";
+import type { HelperSummary } from "../code-mode/helper-types";
 import { outlineFile, type OutlineEntry } from "./file-outline";
 
 export interface SeenRange {
@@ -463,6 +464,17 @@ function blockerLines(ledger: WorkLedger): CardLine[] {
   });
 }
 
+function helperLines(helpers: HelperSummary[]): CardLine[] {
+  const visible = helpers.slice(0, 12);
+  if (visible.length === 0) return [];
+  return [
+    { text: "Helpers:" },
+    ...visible.map((helper) => ({
+      text: `  ${capped(helper.name, 40)}${capped(helper.signature, 200)} — ${capped(oneLine(helper.doc), 200)}${helper.quarantined ? " (quarantined)" : ""}`,
+    })),
+  ];
+}
+
 function renderLines(
   ledger: WorkLedger,
   audience: "maker" | "selector" | "review",
@@ -471,6 +483,7 @@ function renderLines(
     keepOptionalContext: boolean;
     keepUntouchedOutlines: boolean;
     keepLatestAttemptOnly: boolean;
+    helpers: HelperSummary[];
     visibleFiles: LedgerFile[];
     hiddenFiles: number;
   },
@@ -478,6 +491,9 @@ function renderLines(
   const lines: CardLine[] = [{ text: `Objective: ${capped(ledger.objective, 600)}`, keep: true }];
   for (const line of requirementLines(ledger)) lines.push(line);
   for (const line of deliverableLines(ledger.deliverables)) lines.push(line);
+  if (audience === "maker") {
+    for (const line of helperLines(opts.helpers)) lines.push(line);
+  }
   if (ledger.refusal?.trim()) {
     lines.push({ text: `Refused completion: ${oneLine(ledger.refusal)}`, keep: true });
   }
@@ -540,6 +556,7 @@ export function renderStateCard(ledger: WorkLedger, options: {
   audience: "maker" | "selector" | "review";
   budget: StateCardBudget;
   resumeNote?: string;
+  helpers?: HelperSummary[];
 }): string {
   const { audience, budget, resumeNote } = options;
   const cap = STATE_CARD_CAPS[audience];
@@ -552,6 +569,7 @@ export function renderStateCard(ledger: WorkLedger, options: {
     keepOptionalContext: true,
     keepUntouchedOutlines: true,
     keepLatestAttemptOnly: false,
+    helpers: audience === "maker" ? (options.helpers ?? []).slice(0, 12) : [],
     visibleFiles: [...ledger.files],
     hiddenFiles: 0,
   };
@@ -563,6 +581,10 @@ export function renderStateCard(ledger: WorkLedger, options: {
   }
   if (overCap()) {
     opts.keepOptionalContext = false;
+    lines = renderLines(ledger, audience, opts);
+  }
+  if (overCap() && audience === "maker" && opts.helpers.length > 0) {
+    opts.helpers = [];
     lines = renderLines(ledger, audience, opts);
   }
   if (overCap() && audience === "maker") {

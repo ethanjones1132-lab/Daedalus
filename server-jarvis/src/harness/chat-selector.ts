@@ -2,6 +2,7 @@ import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync, type Di
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { fingerprintFile, type ContentFingerprint } from "../orchestration/content-fingerprint";
+import type { HelperLibrary } from "../code-mode/helper-types";
 import type { HarnessControllerInput, HarnessMakerInput, HarnessSensorBatch } from "./controller";
 import { runEngine } from "./engine";
 import { isArtifactRequest, isAuditTurn, isPlanningRequest, isReadOnlyTurn } from "./selector-gate";
@@ -65,6 +66,7 @@ export interface ChatSelectorInput {
     /** The work session persists the ledger after adjudicating this segment. */
     deferLedgerSave?: boolean;
   };
+  helpers?: HelperLibrary;
 }
 
 export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<SelectorLoopResult> {
@@ -93,7 +95,12 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   });
   let latestWrittenPath = [...ledger.files].reverse().find((file) => file.written)?.path;
   const renderLedgerCard = (audience: "maker" | "selector", budget: StateCardBudget): string =>
-    renderStateCard(ledger, { audience, budget, ...(input.resumeNote ? { resumeNote: input.resumeNote } : {}) });
+    renderStateCard(ledger, {
+      audience,
+      budget,
+      ...(input.resumeNote ? { resumeNote: input.resumeNote } : {}),
+      ...(input.helpers ? { helpers: input.helpers.list() } : {}),
+    });
   const deletedPaths = new Set<string>();
   for (const file of ledger.files) {
     const bytes = readLedgerFile(input.workspace, file.path);

@@ -17,6 +17,8 @@ export interface ScriptCaps {
   prelude?: string;
   /** Treat the prelude's completion value as a function mapping guest errors to numeric tags. */
   tag_guest_errors?: boolean;
+  /** Compile in QuickJS without executing the guest source or the prelude. */
+  compile_only?: boolean;
 }
 export type ScriptResult = { ok: boolean; value?: unknown; error?: string; error_tag?: number };
 
@@ -31,6 +33,7 @@ export type SandboxJob = {
   code: string;
   prelude?: string;
   tagGuestErrors?: boolean;
+  compileOnly?: boolean;
   cpuMs: number;
   memoryMb: number;
   memoryBytes: number;
@@ -204,7 +207,7 @@ export async function runSandboxedScript(
     }
     wallPoll = setInterval(pollBudgets, BUDGET_POLL_MS);
     const job: SandboxJob = {
-      code, prelude: caps.prelude, tagGuestErrors: caps.tag_guest_errors,
+      code, prelude: caps.prelude, tagGuestErrors: caps.tag_guest_errors, compileOnly: caps.compile_only,
       cpuMs, memoryMb, memoryBytes, port: port2, signal, wallDeadline,
     };
     try { worker.postMessage(job, [port2]); }
@@ -212,5 +215,13 @@ export async function runSandboxedScript(
       port2.close();
       finish({ ok: false, error: "Sandbox worker could not receive the script" });
     }
+  });
+}
+
+/** Validate source with the sandbox's QuickJS compiler without executing it. */
+export function validateScript(source: string): Promise<ScriptResult> {
+  return runSandboxedScript(source, async () => undefined, {
+    wall_deadline_at: () => Date.now() + WORKER_STARTUP_MS + 2_000,
+    compile_only: true,
   });
 }

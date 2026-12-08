@@ -67,9 +67,31 @@ export function hasMutatingWsMethod(available: ReadonlySet<string>): boolean {
   return methodEntries.some(([, method]) => "mutating" in method && available.has(method.tool));
 }
 
-export function buildWsPrelude(available: ReadonlySet<string>, _helpers: HelperSummary[]): string {
+export function buildWsPrelude(
+  available: ReadonlySet<string>,
+  helpers: HelperSummary[],
+  helperSources?: ReadonlyMap<string, string>,
+  helperFailureToken?: string,
+): string {
   const wrappers = methodEntries.filter(([, { tool }]) => available.has(tool))
     .map(([name, { tool, args }]) => `ws.${name} = (...args) => invoke(${JSON.stringify(tool)}, (${args})(...args));`);
+  if (helperSources) {
+    wrappers.push(`ws.define = (name, source, doc) => invoke("define", { name, source, doc });`);
+  }
+  const installedHelpers = helpers.filter((helper) => !helper.quarantined && helperSources?.has(helper.name));
+  const helperDefinitions = installedHelpers.map((helper, index) => {
+    const source = helperSources!.get(helper.name)!;
+    return `const helper_${index} = (${source});
+      Object.defineProperty(helperFunctions, ${JSON.stringify(helper.name)}, {
+        value: (...args) => {
+          try { return helper_${index}(...args); }
+          catch (error) {
+            try { invoke("helper_failure", { name: ${JSON.stringify(helper.name)}, token: helperFailureToken }); } catch {}
+            throw error;
+          }
+        }, enumerable: true, writable: false, configurable: false
+      });`;
+  });
   return `(() => {
     const call = globalThis.host.call;
     const failures = new WeakMap();
@@ -87,6 +109,7 @@ export function buildWsPrelude(available: ReadonlySet<string>, _helpers: HelperS
     };
     const ws = Object.create(null);
     ${wrappers.join("\n    ")}
+    ${helperSources ? `const helperFailureToken = ${JSON.stringify(helperFailureToken ?? "")};\n    const helperFunctions = Object.create(null);\n    ${helperDefinitions.join("\n    ")}` : ""}
     // QuickJS installs these globals in addition to the ECMAScript builtins.
     for (const name of ["InternalError", "queueMicrotask", "DOMException", "btoa", "atob", "performance"]) {
       delete globalThis[name];
@@ -94,6 +117,7 @@ export function buildWsPrelude(available: ReadonlySet<string>, _helpers: HelperS
     delete globalThis[Symbol.toStringTag];
     Object.defineProperties(globalThis, {
       ws: { value: Object.freeze(ws) },
+      ${helperSources ? "helpers: { value: Object.freeze(helperFunctions) }," : ""}
       WsError: { value: WsError },
     });
     return failureIndex;

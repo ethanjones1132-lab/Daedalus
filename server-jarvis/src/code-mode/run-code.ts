@@ -1,7 +1,7 @@
 import type { OutlineEntry } from "../harness/file-outline";
 import type { ToolDefinition } from "../tool-types";
 import type { HelperLibrary } from "./helper-types";
-import { runSandboxedScript, SandboxHostStop } from "./sandbox";
+import { runSandboxedScript, SandboxHostStop, validateScript } from "./sandbox";
 import { buildWsPrelude, CODE_MODE_TOOLS, describeWsMethods, hasMutatingWsMethod, type ToolInvoker } from "./ws-api";
 
 export type { ToolInvoker } from "./ws-api";
@@ -159,6 +159,7 @@ export function createRunCodeTool(options: RunCodeOptions): {
       description: [
         "Run a sandboxed JavaScript/TypeScript script. Return the value you need. Available methods:",
         ...describeWsMethods(available),
+        ...(options.helpers ? ["ws.define(name, source, doc)"] : []),
       ].join("\n"),
       parameters: {
         type: "object",
@@ -180,6 +181,16 @@ export function createRunCodeTool(options: RunCodeOptions): {
         return { ok: false, output: serializeResult({ ok: false, error: "code must be a string", calls }, maxChars) };
       }
 
+      const helperSummaries = options.helpers?.list() ?? [];
+      const helperFailureToken = options.helpers ? crypto.randomUUID() : undefined;
+      const helperSources = options.helpers
+        ? new Map(helperSummaries
+          .filter((helper) => !helper.quarantined)
+          .flatMap((helper) => {
+            const source = options.helpers!.source(helper.name);
+            return source === undefined ? [] : [[helper.name, source] as const];
+          }))
+        : undefined;
       const result = await runSandboxedScript(code, async (tool, [args, ...extra]) => {
         const path = isArgumentObject(args) && typeof args.path === "string" ? args.path : undefined;
         const record: RunCodeCall = { tool, ok: false };
@@ -187,9 +198,29 @@ export function createRunCodeTool(options: RunCodeOptions): {
         const index = calls.push(record);
         const fail = (output: string) => ({ ok: false, message: clipError(`${tool}: ${output}`, ERROR_MAX_CHARS), index });
 
-        if (!available.has(tool)) return fail("tool is unavailable");
+        const helperMethod = tool === "define" || tool === "helper_failure";
+        if (!available.has(tool) && !(options.helpers && helperMethod)) return fail("tool is unavailable");
         if (!isArgumentObject(args) || extra.length > 0) return fail("expected one argument object");
         try {
+          if (tool === "define" && options.helpers) {
+            if (typeof args.name !== "string" || typeof args.source !== "string" || typeof args.doc !== "string") {
+              return fail("expected name, source, and doc strings");
+            }
+            const compiled = await validateScript(`(${args.source})`);
+            if (!compiled.ok) return fail(compiled.error ?? "helper source does not compile");
+            const defined = options.helpers.define({ name: args.name, source: args.source, doc: args.doc });
+            if (!defined.ok) return fail(defined.error);
+            record.ok = true;
+            return { ok: true, value: defined };
+          }
+          if (tool === "helper_failure" && options.helpers) {
+            if (typeof args.name !== "string" || args.token !== helperFailureToken) {
+              return fail("invalid helper failure notification");
+            }
+            options.helpers.recordFailure(args.name);
+            record.ok = true;
+            return { ok: true, value: null };
+          }
           if (tool === "outline" && outline) {
             if (path === undefined) return fail("expected a path");
             const value = outline(path);
@@ -206,7 +237,7 @@ export function createRunCodeTool(options: RunCodeOptions): {
         }
       }, {
         wall_deadline_at: wallDeadlineAt,
-        prelude: buildWsPrelude(available, options.helpers?.list() ?? []),
+        prelude: buildWsPrelude(available, helperSummaries, helperSources, helperFailureToken),
         tag_guest_errors: true,
       });
 

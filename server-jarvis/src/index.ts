@@ -192,6 +192,7 @@ import type { ToolRuntime, ExecutionContext, ToolResult } from "./tool-runtime";
 import { resolveWorkspacePathIdentity } from "./orchestration/path-identity";
 import { registerStandardBundles } from "./bundles-registry";
 import { registerChatRunCode } from "./code-mode/runtime-registration";
+import { openHelperLibrary } from "./code-mode/helpers";
 import { deprecatedSessionsPostResponse } from "./session-authority";
 import { searchWeb } from "./web-bundle";
 import { getSessionState, clearSessionState } from "./interactive-bundle";
@@ -2580,6 +2581,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           return fallback;
         };
         let completionGate: { ok: true } | { ok: false; refusal: string } | undefined;
+        const codeMode = envSelectorFlag("JARVIS_CODE_MODE", cfg.tools.code_mode === "on");
         const selected = await runWorkSession({
           ledger: initialLedger,
           limits: workSessionLimits,
@@ -2606,6 +2608,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             completionGate = undefined;
             const result = await runChatHarnessSelector({
               workspace: activeWorkspacePath,
+              ...(codeMode ? { helpers: openHelperLibrary(activeWorkspacePath) } : {}),
               message: resumeObjective ?? message,
               ...(resumeObjective ? { resumeNote: message } : {}),
               ledger,
@@ -2631,7 +2634,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 readBundle: envSelectorFlag("JARVIS_SELECTOR_READ_BUNDLE", true),
                 fusedFirstAction: envSelectorFlag("JARVIS_SELECTOR_FUSED_ACTION", false),
                 continueConversation: envSelectorFlag("JARVIS_MAKER_CONTINUE_CONVERSATION", false),
-                codeMode: envSelectorFlag("JARVIS_CODE_MODE", cfg.tools.code_mode === "on"),
+                codeMode,
               },
               sensors: execution.sensors,
               runMaker: execution.runMaker,

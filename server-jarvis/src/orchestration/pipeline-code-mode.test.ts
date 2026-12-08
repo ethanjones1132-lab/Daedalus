@@ -18,7 +18,7 @@ function chatRuntime(
   const runtime = createToolRuntime();
   registerStandardBundles(runtime);
   const ctx = makeExecutionContext(surface, config, { workspace_path: workspacePath });
-  registerChatRunCode(runtime, ctx, () => Date.now() + 10_000);
+  registerChatRunCode(runtime, ctx, () => Date.now() + 10_000, path.join(workspacePath, "server-state.db"));
   return { runtime, ctx };
 }
 
@@ -70,6 +70,37 @@ test("Direct run_code writes through the runtime approval and receipt wrappers",
     expect(approvals).toEqual(["write_file"]);
     expect(intents).toEqual(["direct.txt"]);
     expect(await Bun.file(path.join(workspace, "direct.txt")).text()).toBe("through-wrapper");
+  } finally {
+    if (previous === undefined) delete process.env.JARVIS_CODE_MODE;
+    else process.env.JARVIS_CODE_MODE = previous;
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("chat run_code defines and reuses helpers in its workspace library", async () => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-code-mode-helpers-"));
+  const previous = process.env.JARVIS_CODE_MODE;
+  delete process.env.JARVIS_CODE_MODE;
+  try {
+    const config = defaultConfig(workspace);
+    config.tools.code_mode = "on";
+    const { runtime, ctx } = chatRuntime(config, "chat", workspace);
+    const define = await runtime.execute({
+      id: "define-helper",
+      name: "run_code",
+      arguments: { code: `ws.define("doubleIt", "(n) => n * 2", "Double a number");` },
+    }, ctx);
+    expect(define.is_error, define.error ?? define.output).toBe(false);
+    expect(JSON.parse(define.output)).toMatchObject({ calls: [{ tool: "define", ok: true }] });
+
+    const call = await runtime.execute({
+      id: "call-helper",
+      name: "run_code",
+      arguments: { code: "helpers.doubleIt(21)" },
+    }, ctx);
+    expect(call.is_error, call.error ?? call.output).toBe(false);
+    expect(JSON.parse(call.output)).toMatchObject({ ok: true, value: 42 });
+    expect(await Bun.file(path.join(workspace, "server-state.db")).exists()).toBe(true);
   } finally {
     if (previous === undefined) delete process.env.JARVIS_CODE_MODE;
     else process.env.JARVIS_CODE_MODE = previous;
