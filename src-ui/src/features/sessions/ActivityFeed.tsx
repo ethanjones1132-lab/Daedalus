@@ -225,7 +225,7 @@ function ActivityRow({ item, isStreaming }: { item: Exclude<ActivityItem, { kind
       ? `Segment ${item.segment}`
       : item.phase === 'review'
         ? item.next ? `Next (model): ${item.next}` : `Model accepted: ${item.reason ?? 'continue'}`
-        : `Stopped: ${item.reason ?? 'unknown'}`;
+        : item.reason === 'gate_passed' ? 'Done' : `Stopped: ${item.reason ?? 'unknown'}`;
     return (
       <div
         data-activity-item="true"

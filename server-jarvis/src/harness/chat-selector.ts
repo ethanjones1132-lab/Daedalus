@@ -62,6 +62,8 @@ export interface ChatSelectorInput {
     startedAt: string;
     /** Optional isolated durable store for recovery/tests; defaults to the server journal. */
     dbPath?: string;
+    /** The work session persists the ledger after adjudicating this segment. */
+    deferLedgerSave?: boolean;
   };
 }
 
@@ -462,7 +464,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       text += "\nOpen in browser: " + verifiedEntry;
     }
     const persisted = input.handoff && selected.kind === "done"
-      ? await persistSelectorLedger(input, journal, selected, text, ledger)
+      ? await finalizeSelectorLedger(input, journal, selected, text, ledger)
       : { text, ledger };
     return { ...selected, text: persisted.text, ledger: persisted.ledger };
   } finally {
@@ -490,15 +492,15 @@ function diskBrowserFiles(root: string): Array<{ path: string; text: string }> {
 function openSelectorJournal(input: ChatSelectorInput): TurnJournal {
   const sessionId = input.sessionId ?? "selector";
   const turnId = input.turnId ?? sessionId;
-  if (!input.sessionId && !input.handoff?.dbPath) return createTurnJournal({ sessionId, turnId });
+  if (!input.handoff) return createTurnJournal({ sessionId, turnId });
   try {
-    return createTurnJournal({ sessionId, turnId, dbPath: input.handoff?.dbPath ?? serverStateDbPath() });
+    return createTurnJournal({ sessionId, turnId, dbPath: input.handoff.dbPath ?? serverStateDbPath() });
   } catch {
     return createTurnJournal({ sessionId, turnId });
   }
 }
 
-async function persistSelectorLedger(
+async function finalizeSelectorLedger(
   input: ChatSelectorInput,
   journal: TurnJournal | undefined,
   selected: SelectorLoopResult,
@@ -526,10 +528,12 @@ async function persistSelectorLedger(
     terminalSubtype: selected.subtype,
     nextAction,
   };
-  try {
-    saveLedger(persistedLedger, handoff.dbPath);
-  } catch (error) {
-    await reportLedgerPersistenceFailure("save", persistedLedger.workId, error, input.onProgress);
+  if (!handoff.deferLedgerSave) {
+    try {
+      saveLedger(persistedLedger, handoff.dbPath);
+    } catch (error) {
+      await reportLedgerPersistenceFailure("save", persistedLedger.workId, error, input.onProgress);
+    }
   }
   if (selected.subtype === "success") return { text, ledger: persistedLedger };
   const rendered = projectWorkHandoff(persistedLedger).rendered;

@@ -4,6 +4,8 @@ This fixture gives the packaged Jarvis app a local OpenAI-compatible endpoint th
 
 The active Session UI sends `/chat/stream` requests directly to the Bun server. It does not use the Rust `jarvis_send_message` relay for ordinary chat. Follow the Session UI path below to test the shipped route. The Rust relay is a separate fallback path.
 
+Keep Jarvis's SSE heartbeat enabled at its default 15-second interval. Setting `JARVIS_SSE_HEARTBEAT_ENABLED=0` would let a review or other quiet period with more than 90 seconds between frames trip the Session UI inactivity watchdog. The fixture's upstream heartbeat does not replace Jarvis's heartbeat to the webview.
+
 ## Run the packaged smoke
 
 1. Build the current worktree as a packaged release and install the generated NSIS artifact:

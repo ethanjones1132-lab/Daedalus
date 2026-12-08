@@ -2562,6 +2562,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           workspace: activeWorkspacePath,
         });
         const saveWorkLedger = (ledger: Parameters<typeof saveLedger>[0]): void => {
+          if (!recorded.workId) return;
           try {
             saveLedger(ledger);
           } catch (error) {
@@ -2604,12 +2605,13 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               ...(resumeObjective ? { resumeNote: message } : {}),
               ledger,
               ...(decision.readOnly ? { readOnly: true } : {}),
-              handoff: {
-                workId: selectorWorkId,
+              ...(recorded.workId ? { handoff: {
+                workId: recorded.workId,
                 objective: decision.objective ?? message,
                 model: cfg.llama_cpp.model,
                 startedAt: new Date(turnBudget.startedAt).toISOString(),
-              },
+                deferLedgerSave: true,
+              } } : {}),
               baseUrl: cfg.llama_cpp.base_url,
               model: cfg.llama_cpp.model,
               signal,
@@ -2656,7 +2658,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             completionGate = result.completionGate;
             return { result, ledger: result.ledger ?? ledger };
           },
-          review: ({ card, gate, deadlineAt, signal }) => requestSegmentReview({
+          review: ({ card, gate, segment, deadlineAt, signal }) => requestSegmentReview({
             url: choiceUrl(cfg.llama_cpp.base_url),
             model: cfg.llama_cpp.model,
             card,
@@ -2664,7 +2666,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             signal,
             deadlineAt,
             session_id: sessionId,
-            run_id: `${sessionId}:${turnBudget.startedAt}:segment-review`,
+            run_id: `${sessionId}:${turnBudget.startedAt}:segment-review:${segment}`,
             onUsage: transcript.selectorUsage,
           }),
           gate: async () => {
@@ -2678,11 +2680,12 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         }).finally(transcript.finish);
         if (selected.kind === "direct") selectorDirect = true;
         else {
-          recordMemoryTerminal(selected.subtype === "success" ? "completed" : "partial", selected.code ?? null);
+          if (selected.code === "gate_passed") recordMemoryTerminal("completed");
+          else recordMemoryTerminal("partial", selected.code);
           await session.finish(selected.text, {
             subtype: selected.subtype,
             isError: false,
-            ...(selected.code ? { code: selected.code, reason: selected.code } : {}),
+            ...(selected.code === "gate_passed" ? {} : { code: selected.code, reason: selected.code }),
           });
           return;
         }

@@ -280,10 +280,10 @@ describe("runWorkSession", () => {
     expect(result).toMatchObject({ subtype: "success", code: "gate_passed" });
   });
 
-  test("selector success still needs the gate and persists a refusal before review", async () => {
+  test("selector success still needs the gate and the review sees the refusal", async () => {
     const events: string[] = [];
     const saved: WorkSessionInput["ledger"][] = [];
-    const reviews: { card: string; gate: string; savedRefusal: string | null | undefined }[] = [];
+    const reviews: { card: string; gate: string; segment: number }[] = [];
     const result = done(await runWorkSession(makeInput({
       runSegment: async ({ ledger, segment }) => {
         events.push(`segment ${segment}`);
@@ -293,9 +293,9 @@ describe("runWorkSession", () => {
         events.push(`gate ${segment}`);
         return segment === 2 ? { ok: false, refusal: "Verification is missing." } : { ok: true };
       },
-      review: async ({ card, gate }) => {
+      review: async ({ card, gate, segment }) => {
         events.push("review");
-        reviews.push({ card, gate, savedRefusal: saved.at(-1)?.refusal });
+        reviews.push({ card, gate, segment });
         return continueReview;
       },
       saveLedger: (ledger) => saved.push(ledger),
@@ -304,8 +304,12 @@ describe("runWorkSession", () => {
     expect(reviews).toEqual([{
       card: expect.stringContaining("Refused completion: Verification is missing."),
       gate: expect.stringContaining("Verification is missing."),
-      savedRefusal: "Verification is missing.",
+      segment: 2,
     }]);
+    expect(saved).toEqual([
+      expect.objectContaining({ segment: 2, terminalSubtype: "partial", refusal: "Verification is missing." }),
+      expect.objectContaining({ segment: 3, terminalSubtype: "success" }),
+    ]);
     expect(result).toMatchObject({ subtype: "success", code: "gate_passed" });
   });
 
@@ -407,7 +411,7 @@ describe("runWorkSession", () => {
     expect(result).toMatchObject({ subtype: "partial", code: "cancelled" });
   });
 
-  test("the ledger is saved after every segment and every review", async () => {
+  test("each segment is saved once with the accepted review", async () => {
     let calls = 0;
     let reviews = 0;
     const saved = [] as WorkSessionInput["ledger"][];
@@ -426,7 +430,9 @@ describe("runWorkSession", () => {
     expect(result.code).toBe("session_budget");
     expect(calls).toBe(2);
     expect(reviews).toBe(2);
-    expect(saved).toHaveLength(calls + reviews);
+    expect(saved).toEqual([2, 3].map(segment => expect.objectContaining({
+      segment, terminalSubtype: "partial", nextAction: "Continue the work.",
+    })));
   });
 
   test("a stale approval blocker does not authorize a segment 2 blocked claim", async () => {

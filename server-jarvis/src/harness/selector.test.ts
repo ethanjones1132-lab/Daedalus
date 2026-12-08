@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
-import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../config";
 import { fingerprintBytes } from "../orchestration/content-fingerprint";
 import { createTurnBudget, StopCauseError } from "../orchestration/turn-budget";
+import { SERVER_PORT } from "../server-guards";
 import type { HarnessSensorBatch } from "./controller";
 import { runEngine, type EngineInput } from "./engine";
 import { parsePythonUnittest, getHarnessCommand } from "./commands";
@@ -20,11 +21,202 @@ import { createHarnessMakerTools } from "./maker-tools";
 import { runInklingMaker } from "./inkling-maker";
 import { deriveContract } from "./selector-contract";
 import { HarnessStore } from "./store";
-import { loadLedger, recordDispatchRoute, recoverUnfinishedWork, saveLedger } from "./selector-checkpoints";
+import { loadLedger, migrateSelectorJournal, recordDispatchRoute, recoverCheckpoint, recoverUnfinishedWork, saveLedger } from "./selector-checkpoints";
 import { createLedger, observeFile, recordRead, renderStateCard } from "./work-ledger";
 import { capWorkSegmentBudget, extendWorkSegmentBudget } from "./work-session-limits";
 
 const ROOT = "/workspace/project";
+
+test("a scripted two-segment build through the chat endpoint", async () => {
+  const fixtureRoot = await mkdtemp(path.join(import.meta.dir, ".work-session-live-"));
+  const workspace = path.join(fixtureRoot, "workspace");
+  const dbPath = path.join(fixtureRoot, "server-state.db");
+  const modelName = "work-session-fixture";
+  const next = "Write reorder.txt now";
+  const content = "gloves,3\nribbon,5\n";
+  const makerSteps = [
+    { action: "tool_call", tool: "read_file", arguments: { path: "stock.csv" } },
+    { action: "tool_call", tool: "write_file", arguments: { path: "reorder.txt", content } },
+    { action: "tool_call", tool: "read_file", arguments: { path: "reorder.txt" } },
+    { action: "finish", summary: "Done D1: Wrote reorder.txt and matched both entries against stock.csv." },
+  ];
+  let reviews = 0;
+  let unfinishedReplies = 0;
+  let artifactExistedAtReview = false;
+  const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    if (new URL(request.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: modelName }] });
+    const body = await request.json() as { stream?: boolean; response_format?: { json_schema?: { name?: string } } };
+    const schema = body.response_format?.json_schema?.name;
+    let reply: unknown;
+    if (schema === "harness_choice") reply = { choice: "worker" };
+    else if (schema === "segment_review") {
+      reviews += 1;
+      artifactExistedAtReview = await Bun.file(path.join(workspace, "reorder.txt")).exists();
+      reply = { decision: "continue", next, why: "The first worker did not write the requested file." };
+    } else if (schema === "harness_maker_action") {
+      if (reviews === 0) {
+        unfinishedReplies += 1;
+        reply = { action: "finish", summary: "Open D1: reorder.txt still needs to be written." };
+      } else {
+        reply = makerSteps.shift();
+      }
+    } else if (!schema && body.stream) reply = "Stock quantities come from stock.csv.";
+    if (reply === undefined) return new Response(`Unexpected model request: ${schema}`, { status: 500 });
+    const text = typeof reply === "string" ? reply : JSON.stringify(reply);
+    if (!body.stream) return Response.json({ choices: [{ message: { content: text }, finish_reason: "stop" }] });
+    const chunks = [
+      { choices: [{ delta: { content: text }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 10 } },
+    ];
+    return new Response(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n",
+      { headers: { "Content-Type": "text/event-stream" } });
+  } });
+  const token = crypto.randomUUID();
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const base = `http://127.0.0.1:${SERVER_PORT}`;
+  const sessionId = crypto.randomUUID();
+  const directSession = crypto.randomUUID();
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    await mkdir(workspace);
+    await writeFile(path.join(workspace, "stock.csv"), "item,quantity\ngloves,3\nribbon,5\nboxes,9\n");
+    await writeFile(path.join(fixtureRoot, "config.json"), JSON.stringify({
+      active_backend: "llama_cpp", jarvis_path: workspace,
+      llama_cpp: { base_url: `http://127.0.0.1:${model.port}/v1`, model: modelName },
+      claude_cli: { enabled: false }, tools: { enabled: true },
+      orchestrator: { enabled: true, allow_cloud_helpers: false, agents: [],
+        conductor: { enabled: false }, work_session: { segment_ms: 300_000, max_segments: 2 },
+        conductor_learning: { enabled: false, trajectory_export: false },
+        skill_distillation: { enabled: false }, session_memory: { enabled: false } },
+    }));
+    using db = new Database(dbPath);
+    migrateSelectorJournal(db);
+    db.exec(`
+      CREATE TABLE ledger_writes (session_id TEXT, segment INTEGER);
+      CREATE TRIGGER ledger_insert AFTER INSERT ON selector_work_ledger BEGIN
+        INSERT INTO ledger_writes VALUES (new.session_id, json_extract(new.payload_json, '$.segment'));
+      END;
+      CREATE TRIGGER ledger_update AFTER UPDATE ON selector_work_ledger BEGIN
+        INSERT INTO ledger_writes VALUES (new.session_id, json_extract(new.payload_json, '$.segment'));
+      END;
+    `);
+    child = Bun.spawn([process.execPath, "--no-env-file", path.join(import.meta.dir, "..", "index.ts")], {
+      cwd: path.join(import.meta.dir, "..", ".."), stdin: "ignore", stdout: "ignore", stderr: "pipe", windowsHide: true,
+      env: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "",
+        USERPROFILE: fixtureRoot, APPDATA: fixtureRoot, LOCALAPPDATA: fixtureRoot, TEMP: fixtureRoot, TMP: fixtureRoot,
+        NODE_ENV: "test", JARVIS_TEST_STATE_ROOT: fixtureRoot, JARVIS_SERVER_HOST: "127.0.0.1", JARVIS_SERVER_TOKEN: token },
+    });
+    const errors = new Response(child.stderr).text();
+    let ready = false;
+    for (let tries = 0; tries < 120; tries++) {
+      if (child.exitCode !== null) throw new Error(`Owned Bun exited: ${await errors}`);
+      const health = await fetch(`${base}/health`, { headers, signal: AbortSignal.timeout(500) }).catch(() => undefined);
+      if (health?.ok && (await health.json() as { ok?: boolean }).ok) { ready = true; break; }
+      await Bun.sleep(50);
+    }
+    expect(ready).toBe(true);
+
+    type Frame = {
+      type: string;
+      phase?: string;
+      segment?: number;
+      next?: string;
+      call_id?: string;
+      name?: string;
+      arguments?: unknown;
+      work_id?: string | null;
+    };
+    const chat = async (session_id: string, message: string) => {
+      const response = await fetch(`${base}/chat/stream`, {
+        method: "POST", headers: { ...headers, "X-Jarvis-Approval-UI": "1" },
+        body: JSON.stringify({ message, session_id, history: [] }), signal: AbortSignal.timeout(20_000),
+      });
+      expect(response.status).toBe(200);
+      const frames: Frame[] = [];
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        pending += decoder.decode(value, { stream: true });
+        const lines = pending.split("\n");
+        pending = lines.pop()!;
+        for (const line of lines) {
+          if (!line.startsWith("data: {")) continue;
+          const frame = JSON.parse(line.slice(6)) as Frame;
+          frames.push(frame);
+          if (frame.type === "tool_approval_request") {
+            expect(frame.name).toBe("write_file");
+            expect(frame.arguments).toMatchObject({ path: "reorder.txt", content });
+            const decision = await fetch(`${base}/tool/decision`, {
+              method: "POST", headers, body: JSON.stringify({ call_id: frame.call_id, approved: true }),
+            });
+            expect(await decision.json()).toMatchObject({ ok: true });
+          }
+        }
+      }
+      return frames;
+    };
+    const frames = await chat(sessionId, "Write reorder.txt listing items at 5 or under from stock.csv.");
+    const starts = frames.filter(frame => frame.type === "work_segment" && frame.phase === "start");
+    expect(starts).toHaveLength(2);
+    expect(frames.filter(frame => frame.type === "work_segment" && frame.phase === "review")).toEqual([
+      expect.objectContaining({ segment: starts[0]!.segment, next }),
+    ]);
+    expect(reviews).toBe(1);
+    expect(unfinishedReplies).toBeGreaterThan(0);
+    expect(artifactExistedAtReview).toBe(false);
+    expect(makerSteps).toHaveLength(0);
+    expect(await readFile(path.join(workspace, "reorder.txt"), "utf8")).toBe(content);
+    const outcomes = frames.filter(frame => ["result", "error", "cancelled"].includes(frame.type));
+    expect(outcomes).toEqual([expect.objectContaining({ type: "result", subtype: "success", result: expect.stringContaining("Verified read-back: reorder.txt") })]);
+    expect(frames.filter(frame => frame.type === "message_stop")).toHaveLength(1);
+    const writes = db.query("SELECT segment FROM ledger_writes WHERE session_id = ? ORDER BY rowid");
+    expect(writes.all(sessionId)).toEqual(starts.map(({ segment }) => ({ segment })));
+    expect(loadLedger(frames.find(frame => frame.type === "route_decision")!.work_id!, dbPath)?.terminalSubtype).toBe("success");
+    expect(outcomes[0]).not.toHaveProperty("code");
+    expect(outcomes[0]).not.toHaveProperty("reason");
+    const metrics = await (await fetch(`${base}/health/inference`, { headers })).json() as { recent_attempts: unknown[] };
+    expect(metrics.recent_attempts).toContainEqual(expect.objectContaining({
+      session_id: sessionId, stage: "segment_review", run_id: expect.stringMatching(new RegExp(`:segment-review:${starts[0]!.segment}$`)),
+    }));
+
+    const direct = await chat(directSession, "Where do the stock quantities come from?");
+    expect(direct).toContainEqual(expect.objectContaining({ type: "route_decision", route: "direct", work_id: null }));
+    expect(writes.all(directSession)).toEqual([]);
+  } finally {
+    if (child && child.exitCode === null) { child.kill(); await child.exited; }
+    model.stop(true);
+    await rm(fixtureRoot, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("a selector turn without a work ID leaves no durable ledger or checkpoint", async () => {
+  const fixtureRoot = await mkdtemp(path.join(import.meta.dir, ".selector-no-work-id-"));
+  const originalRoot = process.env.JARVIS_TEST_STATE_ROOT;
+  process.env.JARVIS_TEST_STATE_ROOT = fixtureRoot;
+  try {
+    const sessionId = crypto.randomUUID();
+    const result = await runChatHarnessSelector({
+      workspace: fixtureRoot, message: "Plan how to organize the stock report.", readOnly: true,
+      baseUrl: "http://127.0.0.1:1/v1", model: "fixture", sessionId,
+      deadlineAt: Date.now() + 300_000, signal: new AbortController().signal,
+      fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"planner"}' } }] })) as typeof fetch,
+      sensors: async () => ({ counter_vector: {}, sensors: [] }),
+      runMaker: async () => ({ narrative: "Done D1: Outline the stock report and identify its data sources." }),
+    });
+    expect(result.kind).toBe("done");
+    const dbPath = path.join(fixtureRoot, "server-state.db");
+    expect(recoverCheckpoint(sessionId, dbPath)).toBeUndefined();
+    using db = new Database(dbPath);
+    expect(db.query("SELECT work_id FROM selector_work_ledger WHERE session_id = ?").all(sessionId)).toEqual([]);
+  } finally {
+    if (originalRoot === undefined) delete process.env.JARVIS_TEST_STATE_ROOT;
+    else process.env.JARVIS_TEST_STATE_ROOT = originalRoot;
+    await rm(fixtureRoot, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
 
 test("local warmup extensions stay within the configured work segment wall", () => {
   const startedAt = 1_000_000;
