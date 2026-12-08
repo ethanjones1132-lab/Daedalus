@@ -20,6 +20,7 @@ import {
 
 export const MAX_ATTACHMENTS = 4;
 export const MIN_ATTACHMENT_MS = 60_000;
+export const USER_BLOCKING_STOPS: ReadonlySet<string> = new Set(["write_denied", "cancelled"]);
 
 const ROLE_GUIDES: Record<string, string> = {
   planner: "Read relevant instructions and code, then return an ordered plan with concrete paths and acceptance checks.",
