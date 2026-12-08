@@ -122,6 +122,72 @@
 - [ ] **Step 4: Run** the same tests. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(harness): outline workspace files for the work ledger`.
 
+### Task 4b: Outlines for any repository, not just the game fixtures
+
+Added 2026-12-08 at Ethan's request. Task 4 was tested only on the December 6 game files. It understands only `.html/.htm`, `.css`, `.js`, `.ts`, `.py` and `.rs`, and its JS/TS anchors miss interfaces, types, enums and React components. Everything else falls back to 50-line windows. The ledger outlines every file in any workspace, so the outliner must hold up on ordinary repositories.
+
+**Files:**
+- Modify: `server-jarvis/src/harness/file-outline.ts` (split per-language anchor rules into a table so each language is one entry)
+- Create: `server-jarvis/src/harness/fixtures/outline/repo/` (snapshot copies of real files from THIS repository, never from other repositories), `server-jarvis/src/harness/fixtures/outline/langs/` (small synthetic samples for languages this repository lacks)
+- Test: `server-jarvis/src/harness/file-outline.test.ts`
+
+**Interfaces:**
+- Produces: `outlineFile(path, text)` (unchanged signature) and `OUTLINE_LANGUAGES: ReadonlyArray<{ id: string; extensions: readonly string[] }>`, exported for the coverage test.
+
+**Language table** (regex anchors, top-level plus one indentation level for class or impl members):
+
+| id | extensions | anchors |
+| --- | --- | --- |
+| js | .js .jsx .mjs .cjs .ts .tsx .mts .cts | function / async function / generator; class; interface; type X =; enum; export default; `const|let X = (…) =>` and `= function`; React components (`function Foo(`, `const Foo = (` with a capitalised name); class methods |
+| py | .py .pyi | def, async def, class (decorators attach to the next anchor) |
+| rs | .rs | fn (all qualifiers), struct, enum, trait, impl, mod, macro_rules! |
+| go | .go | func (incl. methods), type X struct / interface |
+| jvm | .java .kt .kts .scala | class, interface, enum, record, object, fun, method signatures |
+| cs | .cs | class, interface, struct, record, enum, namespace, method signatures |
+| swift | .swift | class, struct, enum, protocol, extension, func |
+| c | .c .h .cc .cpp .cxx .hpp .hh | column-0 function definitions, class, struct, namespace, `#pragma region` |
+| rb | .rb | def, class, module |
+| php | .php | function, class, interface, trait |
+| shell | .sh .bash .zsh .ps1 .psm1 | function definitions |
+| md | .md .mdx | headings `#` to `###` |
+| data | .json .yaml .yml .toml | top-level keys / `[tables]` |
+| sql | .sql | CREATE TABLE / VIEW / FUNCTION / PROCEDURE / INDEX |
+| sfc | .vue .svelte .astro | `<template>`, `<script>`, `<style>` blocks, plus script anchors |
+| css | .css .scss .sass .less | as Task 4 |
+| html | .html .htm | as Task 4 |
+
+A known type that yields no anchors falls back to 50-line windows (Task 4's deferred minor), so no file ever outlines to nothing.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `outlines real files from this repository`. Snapshot one file per kind into `fixtures/outline/repo/`:
+    - a server TypeScript module (`server-jarvis/src/harness/selector-loop.ts`)
+    - a React `.tsx` component from `src-ui/src/features/sessions/`
+    - a Rust file from `src-tauri/src/`
+    - a Python script from `scripts/`
+    - a `.ps1` script
+    - a Markdown doc from `docs/`
+    - `server-jarvis/package.json`
+    - `src-tauri/Cargo.toml`
+
+    For each, assert at least three specific labels you read from the snapshot (for example `function runSelectorLoop` for selector-loop.ts), plus the invariants below.
+  - `outlines one synthetic sample per remaining language`: go, jvm, cs, swift, c, rb, php, sql, sfc, with exact labels and ranges.
+  - `every language in OUTLINE_LANGUAGES has a fixture`: a coverage test that fails when a language is added without a sample.
+  - `invariants hold for every fixture`, both game and repo:
+    - 1 ≤ from ≤ to ≤ lines
+    - entries ascending by `from`
+    - at most 24 entries
+    - no empty outline for a non-empty file
+    - no entry longer than 120 characters in its label
+- [ ] **Step 2: Run** `bun test src/harness/file-outline.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement** the table-driven anchors. Keep the Task 4 HTML/CSS behaviour and its tests unchanged.
+- [ ] **Step 4: Run** the same tests, then `bun test src/harness`. Expected: PASS.
+- [ ] **Step 5: Controller probe (not committed).** Run `outlineFile` read-only over every text file under 1 MB in the user's other local repositories (Versutus, Corvus, kalshi-build, wall-slayer). Report, per language:
+  - the share of files with at least one non-window anchor
+  - any invariant violation
+
+  Treat violations as review findings. No file content from those repositories is copied or committed.
+- [ ] **Step 6: Commit** `feat(harness): outline files across common languages, not just the game fixtures`.
+
 ### Task 5: The ledger model and the state card
 
 **Files:**
@@ -692,7 +758,11 @@
   - **Pass:** at least 4 of 5 end `gate_passed` with the launcher shown, and independent offline play confirms movement, rotation, both drops, a line clear, scoring, pause/resume, restart, touch controls and no 390-pixel overflow.
   - Record per trial: segments, reviews and their decisions, stop codes, model requests, tool calls, `toolCallsPerRequest`, rereads, tokens and wall time.
 - [ ] **Step 4: Run the interruption trial.** Kill the app after the first verified write, reopen it, and say "continue". **Pass:** no duplicate write or approval, the ledger card is shown, and the session ends `gate_passed`.
-- [ ] **Step 5: Run the held-out briefs once each**: one browser build of similar size and one multi-file non-browser task with a unittest suite. Report them separately from the tuning brief.
+- [ ] **Step 5: Run two more unique one-shot builds, held out** (added 2026-12-08 at Ethan's request). Neither is a game, and neither is opened or tuned against before its run. Each starts from an empty bound directory with one prompt and zero continuation messages:
+  - **(a) A Python command-line tool** with a multi-file package and a unittest suite. Example shape: a CSV budget reconciler with `--help`, two subcommands and tests for each.
+  - **(b) A TypeScript project with its own test runner.** Example shape: a small dependency-free Markdown-to-HTML converter library with a CLI entry and Vitest or Bun tests.
+
+  The controller writes the brief texts into `briefs/held-out-*.md` before any trial. No implementer or tuning step reads them. **Pass:** each ends `gate_passed`, its own test suite runs green under the app-owned checks, and an independent run of the delivered CLI produces the requested behaviour. Report both separately from the falling-block brief.
 - [ ] **Step 6: Run the A/B comparisons** on the same fixtures and checkpoint, three runs per arm, from clean copies:
   - `code_mode` off vs on
   - `continueConversation` off vs on
