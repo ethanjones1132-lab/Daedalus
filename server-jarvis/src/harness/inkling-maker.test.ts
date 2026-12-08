@@ -84,6 +84,45 @@ describe("Inkling maker tool loop", () => {
     expect(JSON.stringify(maker.requests[2]?.messages)).toContain("repeated_call");
   });
 
+  test("executes identical read_bundle and grep calls twice", async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-maker-read-repeat-"));
+    try {
+      const config = defaultConfig(workspace);
+      config.tools.enabled = true;
+      const signal = new AbortController().signal;
+      const replies = [
+        { action: "tool_call", tool: "read_bundle", arguments: { files: [{ path: "source.txt" }] } },
+        { action: "tool_call", tool: "read_bundle", arguments: { files: [{ path: "source.txt" }] } },
+        { action: "tool_call", tool: "grep", arguments: { path: "source.txt", pattern: "source" } },
+        { action: "tool_call", tool: "grep", arguments: { path: "source.txt", pattern: "source" } },
+        finish,
+      ];
+      let requestIndex = 0;
+      const results: HarnessMakerActivityEvent[] = [];
+      await writeFile(path.join(workspace, "source.txt"), "source v1");
+      const result = await runInklingMaker({
+        prompt: "Inspect source", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+        signal, round: 1, recordEvent: () => {},
+        tools: createHarnessMakerTools({
+          config, projectRoot: workspace, signal, readBundle: true,
+          runSensors: async () => { throw new Error("sensors must not run"); },
+        }),
+        onActivity: (event) => { if (event.type === "tool_result") results.push(event); },
+        request: async () => {
+          const reply = replies[requestIndex++];
+          return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
+        },
+      });
+      expect(result.ok).toBe(true);
+      expect(results).toMatchObject([
+        { tool: "read_bundle", ok: true }, { tool: "read_bundle", ok: true },
+        { tool: "grep", ok: true }, { tool: "grep", ok: true },
+      ]);
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
   test("an identical page in the same conversation returns a short note", async () => {
     const requests: Array<Record<string, any>> = [];
     const sha = "abcdef12deadbeefabcdef12deadbeefabcdef12deadbeefabcdef12deadbeef";
@@ -152,37 +191,39 @@ describe("Inkling maker tool loop", () => {
     const output = `     1 | current source\n[lines 1-1 of 1 · sha ${sha.slice(0, 8)} · next offset none]`;
     const signal = new AbortController().signal;
     const tool: HarnessMakerTool = {
+      capability: { class: "read", evidence: "content" },
       definition: {
         name: "read_file", description: "read source",
         parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
       },
       execute: async () => ({ ok: true, output, range: { from: 1, to: 1, sha256: sha } }),
     };
-    const run = async () => {
-      let requestInRound = 0;
-      return runInklingMaker({
-        prompt: "Inspect the source", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
-        signal, round: 1, tools: [tool], recordEvent: () => {},
-        request: async (_url, init) => {
-          requests.push(JSON.parse(String(init.body)));
-          const reply = requestInRound++ === 0 ? read("a.ts") : finish;
-          return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
-        },
-      });
+    const readOutput = (message: { role: string; content: string }): string | undefined => {
+      if (message.role !== "user" || !message.content.startsWith('{"tool_result":"read_file"')) return;
+      return JSON.parse(message.content).output;
     };
-
-    expect(await run()).toMatchObject({ ok: true });
-    expect(await run()).toMatchObject({ ok: true });
-    const messages = requests.at(-1)!.messages as Array<{ role: string; content: string }>;
-    const supplied = messages.flatMap((message) => {
-      if (message.role !== "user") return [];
-      try {
-        const parsed = JSON.parse(message.content) as { tool_result?: string; output?: string };
-        return parsed.tool_result === "read_file" ? [parsed.output] : [];
-      } catch { return []; }
+    const note = "Unchanged: you received lines 1-1 of a.ts (sha abcdef12) earlier in this conversation.";
+    const result = await runInklingMaker({
+      prompt: "Inspect the source", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal, round: 1, tools: [tool], recordEvent: () => {},
+      compactMessages: (messages: Array<{ role: string; content: string }>) => {
+        if (requests.length !== 2) return;
+        const earlierResult = messages.findIndex((message) => readOutput(message) === output);
+        expect(earlierResult).toBeGreaterThanOrEqual(0);
+        messages.splice(earlierResult, 1);
+      },
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        const reply = requests.length <= 3 ? read("a.ts") : finish;
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
+      },
     });
-    expect(supplied).toContain(output);
-    expect(supplied.at(-1)).not.toContain("Unchanged:");
+
+    expect(result.ok).toBe(true);
+    const supplied = (index: number) => requests[index]!.messages.map(readOutput).filter(Boolean);
+    expect(supplied(1)).toEqual([output]);
+    expect(supplied(2)).toEqual([note]);
+    expect(supplied(3)).toEqual([note, output]);
   });
 
   test("refuses a tool after two failures in the run, even across rounds", async () => {

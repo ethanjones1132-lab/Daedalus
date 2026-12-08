@@ -85,8 +85,9 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
     ...(input.onWriteSettled ? { onWriteSettled: input.onWriteSettled } : {}),
   });
   const tools = runtime.listTools().filter(({ function: { name } }) => allowed.has(name))
-    .map(({ function: definition }): HarnessMakerTool => ({
+    .map(({ function: definition, capability }): HarnessMakerTool => ({
       definition,
+      capability,
       execute: async (args, callId) => {
         if (readOnly && MUTATING_PROJECT_TOOLS.has(definition.name)) {
           return { ok: false, output: `${definition.name} is not available to a read-only harness round.` };
@@ -203,10 +204,10 @@ async function readMakerFile(
   const output = toolResultModelText(result);
   if (result.is_error) return { result, output };
   const hash = evidence.fingerprint?.sha256;
-  return { result, output, wholeFile: evidence.wholeFile, range: hash ? readRange(args, output, hash) : undefined };
+  return { result, output, wholeFile: evidence.wholeFile, range: hash ? readRange(output, hash) : undefined };
 }
 
-function readRange(_args: Record<string, unknown>, output: string, sha256: string): HarnessMakerReadRange | undefined {
+function readRange(output: string, sha256: string): HarnessMakerReadRange | undefined {
   const metadata = readFilePageMetadata(output);
   if (!metadata || metadata.sha8 !== sha256.slice(0, 8)) return undefined;
   return { from: metadata.from, to: metadata.to, sha256 };
@@ -221,6 +222,7 @@ function readBundleTool(
   input: HarnessMakerToolOptions,
 ): HarnessMakerTool {
   return {
+    capability: { class: "read", evidence: "content", read_only_profile: true },
     definition: {
       name: "read_bundle",
       description: "Read up to six related files. A whole-file proof is recorded only when that file's complete text fits in the result.",

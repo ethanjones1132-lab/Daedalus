@@ -1,5 +1,5 @@
-import { describe, test, expect, afterEach } from "bun:test";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "fs";
+import { describe, test, expect, afterEach, spyOn } from "bun:test";
+import { existsSync, mkdtempSync, mkdirSync, promises as fs, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { createTwoFilesPatch } from "diff";
@@ -104,6 +104,24 @@ describe("FilesystemBundle > read_file", () => {
     expect(result.is_error).toBe(false);
     expect(result.output).toContain("line one");
     expect(result.output).toMatch(/2 \| line two/);
+  });
+
+  test.each([
+    { name: "empty", source: "", rows: ["     1 | "] },
+    { name: "single line", source: "alpha", rows: ["     1 | alpha"] },
+    { name: "CRLF", source: "alpha\r\nbeta\r\n", rows: ["     1 | alpha\r", "     2 | beta\r", "     3 | "] },
+    { name: "line over the character cap", source: "x".repeat(READ_FILE_MAX_LINE_CHARS) + "end", rows: [
+      `     1 | ${"x".repeat(READ_FILE_MAX_LINE_CHARS)} …[+3 chars truncated on this line]`,
+    ] },
+  ])("reports the exact maker page for a $name file", async ({ source, rows }) => {
+    const ws = makeTempWorkspace();
+    writeFileSync(join(ws, "edge.txt"), source);
+    const result = await makeRuntime().execute(call("read_file", { path: "edge.txt" }), makeCtx(ws));
+    const sha8 = fingerprintBytes(source, "edge.txt").sha256!.slice(0, 8);
+    const expected = [...rows, `[lines 1-${rows.length} of ${rows.length} · sha ${sha8} · next offset none]`].join("\n");
+    expect(result.is_error).toBe(false);
+    expect(result.output).toBe(expected);
+    expect(readFileContext(result.output, 6_000)).toBe(expected);
   });
 
   test("offset and limit window the output", async () => {
@@ -687,6 +705,77 @@ describe("FilesystemBundle > read_file byte cap (DD-112)", () => {
     const gutters = [...output.matchAll(/^ *(\d+) \|/gm)];
     return Number(gutters[gutters.length - 1]?.[1] ?? "0");
   }
+
+  test("reuses the full-file scan until either mtime or size changes", async () => {
+    const ws = makeTempWorkspace();
+    const file = join(ws, "cache.log");
+    const source = "first\nsecond\n" + "a".repeat(MAX_TOOL_FILE_BYTES);
+    const originalTime = new Date("2026-12-06T12:00:00Z");
+    const updatedTime = new Date("2026-12-06T12:01:00Z");
+    writeFileSync(file, source);
+    utimesSync(file, originalTime, originalTime);
+    const open = fs.open.bind(fs);
+    let tailReads = 0;
+    const openSpy = spyOn(fs, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      const read = handle.read.bind(handle);
+      handle.read = ((...readArgs: unknown[]) => {
+        const position = readArgs[3];
+        if (typeof position === "number" && position >= MAX_TOOL_FILE_BYTES) tailReads++;
+        return Reflect.apply(read, handle, readArgs);
+      }) as typeof handle.read;
+      return handle;
+    });
+    try {
+      const runtime = makeRuntime();
+      const ctx = makeCtx(ws);
+      const readPage = async (offset: number) => {
+        const result = await runtime.execute(call("read_file", { path: "cache.log", offset, limit: 1 }), ctx);
+        expect(result.is_error).toBe(false);
+        return readFilePageMetadata(result.output);
+      };
+      const hash = (text: string) => fingerprintBytes(text, file).sha256!.slice(0, 8);
+      expect(await readPage(1)).toMatchObject({ from: 1, total: 3, sha8: hash(source) });
+      expect(tailReads).toBe(1);
+      expect(await readPage(2)).toMatchObject({ from: 2, total: 3, sha8: hash(source) });
+      expect(tailReads).toBe(1);
+
+      const changed = source.slice(0, -1) + "b";
+      writeFileSync(file, changed);
+      utimesSync(file, updatedTime, updatedTime);
+      expect(await readPage(1)).toMatchObject({ total: 3, sha8: hash(changed) });
+      expect(tailReads).toBe(2);
+
+      const previousMtime = statSync(file).mtimeMs;
+      writeFileSync(file, changed + "\nlast");
+      utimesSync(file, updatedTime, updatedTime);
+      expect(statSync(file).mtimeMs).toBe(previousMtime);
+      expect(await readPage(1)).toMatchObject({ total: 4, sha8: hash(changed + "\nlast") });
+      expect(tailReads).toBe(3);
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  test("identifies the terminal byte-capped page and preserves continuation before it", async () => {
+    const ws = makeTempWorkspace();
+    writeHugeFile(ws);
+    const runtime = makeRuntime();
+    const ctx = makeCtx(ws);
+    const full = await runtime.execute(call("read_file", { path: "huge.log", limit: 100_000 }), ctx);
+    const last = lastShownLine(full.output);
+    const terminal = await runtime.execute(call("read_file", { path: "huge.log", offset: last }), ctx);
+    const footer = `[lines ${last}-${last} of 40000 · sha ${fingerprintBytes(readFileSync(join(ws, "huge.log")), "huge.log").sha256!.slice(0, 8)} · next offset none (byte cap: ${last} of 40000 lines readable)]`;
+    expect(terminal.output.endsWith(footer)).toBe(true);
+    expect(readFileContext(terminal.output, 6_000).endsWith(footer)).toBe(true);
+    expect(readFilePageMetadata(terminal.output)).toMatchObject({ from: last, to: last, nextOffset: null });
+
+    const earlier = prepareToolResultForContext(full.output, 1_000).context;
+    const end = lastShownLine(earlier);
+    expect(end).toBeGreaterThan(0);
+    expect(end).toBeLessThan(last);
+    expect(earlier).toEndWith(` · next offset ${end + 1}]`);
+  });
 
   test("a byte-capped read fingerprints the unreturned tail without unlocking edits", async () => {
     const ws = makeTempWorkspace();

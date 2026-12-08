@@ -41,6 +41,7 @@ export function makerPlanningEffort(model: string): "medium" | "high" {
 /** Tools added here participate in the same grammar, validation and guard path. */
 export interface HarnessMakerTool {
   definition: ToolDefinition["function"];
+  capability?: ToolDefinition["capability"];
   execute(args: Record<string, unknown>, callId?: string): Promise<{
     ok: boolean;
     output: string;
@@ -163,6 +164,8 @@ interface InklingMakerInput {
   /** Browser-build feedback for a changed index.html, before the maker's next request. */
   browserWriteFeedback?: BrowserWriteFeedback;
   request?: HarnessMakerRequest;
+  /** Optional history compaction before each request. Retain message objects that still reach the model. */
+  compactMessages?: (messages: Message[]) => void;
   appRunsChecks?: boolean;
   audit?: boolean;
   /** Chat turns stop at a write the user cannot approve or that policy rejects. */
@@ -296,13 +299,16 @@ interface ToolGuardState {
 // runs of the same manifest. Weak keys release state when the run settles.
 const guardByRun = new WeakMap<AbortSignal, ToolGuardState>();
 
-function refusal(state: ToolGuardState, tool: string, args: JsonObject): RefusalReason | undefined {
-  const key = `${tool}\0${canonicalArguments(args)}`;
+function refusal(state: ToolGuardState, tool: HarnessMakerTool, args: JsonObject): RefusalReason | undefined {
+  const { name } = tool.definition;
+  const key = `${name}\0${canonicalArguments(args)}`;
   const repeated = state.previous === key;
   state.previous = key;
-  if (noOpProbe(tool, args)) return "no_op";
-  if ((state.failures.get(tool) ?? 0) >= 2) return "dead_tool";
-  if (repeated && tool !== "read_file") return "repeated_call";
+  if (noOpProbe(name, args)) return "no_op";
+  if ((state.failures.get(name) ?? 0) >= 2) return "dead_tool";
+  const capability = tool.capability;
+  const readOnly = capability?.read_only_profile || capability?.class === "read" || capability?.class === "list";
+  if (repeated && !readOnly) return "repeated_call";
   return undefined;
 }
 
@@ -828,6 +834,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
     for (let step = 0; step < MAX_REQUESTS_PER_ROUND; step++) {
       signal.throwIfAborted();
       if (workWindowClosed()) return finalizeForChecks();
+      input.compactMessages?.(messages);
       if (step === MAX_REQUESTS_PER_ROUND - 1) {
         messages.push({
           role: "user",
@@ -1127,7 +1134,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             content: boundedActivityText(findings), final: true,
           });
         }
-        const reason = refusal(guard, name, args);
+        const reason = refusal(guard, tool, args);
         if (reason) {
           toolRefusal = reason;
           result = refuse(reason);

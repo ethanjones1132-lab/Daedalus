@@ -1,5 +1,25 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { prepareToolResultForContext } from "./tool-result-truncation";
+
+test("the runtime imports of tool result truncation do not lead back to it", () => {
+  const entry = join(import.meta.dir, "tool-result-truncation.ts");
+  const transpiler = new Bun.Transpiler({ loader: "ts" });
+  const visited = new Set<string>();
+  function findCycle(filename: string, chain: string[]): string[] | undefined {
+    if (filename === entry && chain.length > 0) return [...chain, filename];
+    if (visited.has(filename)) return;
+    visited.add(filename);
+    const js = transpiler.transformSync(readFileSync(filename, "utf8"));
+    for (const imported of transpiler.scanImports(js)) {
+      if (!imported.path.startsWith(".") || imported.kind !== "import-statement") continue;
+      const cycle = findCycle(Bun.resolveSync(imported.path, dirname(filename)), [...chain, filename]);
+      if (cycle) return cycle;
+    }
+  }
+  expect(findCycle(entry, [])).toBeUndefined();
+});
 
 describe("prepareToolResultForContext", () => {
   test("leaves a result within the context limit unmarked", () => {

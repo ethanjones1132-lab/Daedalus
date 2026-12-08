@@ -13,7 +13,8 @@
 //   registerFilesystemBundle — all 7 tools (chat/agent surfaces)
 //   registerSearchBundle     — read_file/glob/grep only (cron/mcp read-only)
 
-import { promises as fs } from "fs";
+import { promises as fs, type Stats } from "fs";
+import type { FileHandle } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join, relative, dirname } from "path";
 import type { ToolRuntime, ExecutionContext } from "./tool-runtime";
@@ -21,7 +22,7 @@ import type { ToolDefinition } from "./tool-types";
 import { resolveSafePath } from "./fs-scope";
 import { markFileRead, hasFileBeenRead } from "./fs-read-cache";
 import { applyUnifiedPatch, buildUnifiedDiff } from "./diff";
-import { fingerprintBytes, fingerprintFile, noteWriteIntent, recordWriteEffect, type ContentFingerprint } from "./orchestration/content-fingerprint";
+import { contentSha256, fingerprintBytes, fingerprintFile, noteWriteIntent, recordWriteEffect } from "./orchestration/content-fingerprint";
 import {
   applyRepairedEdit,
   repairEditPair,
@@ -262,20 +263,81 @@ function utf8CompletePrefix(buf: Buffer): Buffer {
   return leadIndex + need <= buf.length ? buf : buf.subarray(0, leadIndex);
 }
 
-/**
- * Return at most `maxBytes` (default MAX_TOOL_FILE_BYTES) from `path`. The
- * whole-file path (file is within the cap) decodes exactly like
- * `fs.readFile(path, "utf-8")` used to, so small reads stay byte-for-byte
- * identical.
- */
+interface BytePrefix {
+  text: string;
+  bytesRead: number;
+  totalBytes: number;
+}
+
+interface FileReadMetadata {
+  sha256: string;
+  totalLines: number;
+}
+
+const FILE_READ_METADATA_CACHE_LIMIT = 256;
+const fileReadMetadataCache = new Map<string, FileReadMetadata & Pick<Stats, "mtimeMs" | "size">>();
+
+function countNewlines(bytes: Buffer): number {
+  let count = 0;
+  for (let index = bytes.indexOf(0x0a); index !== -1; index = bytes.indexOf(0x0a, index + 1)) count++;
+  return count;
+}
+
+async function fileReadMetadata(
+  path: string,
+  handle: FileHandle,
+  stat: Stats,
+  prefix: Buffer,
+  signal?: AbortSignal,
+): Promise<FileReadMetadata> {
+  signal?.throwIfAborted();
+  const cached = fileReadMetadataCache.get(path);
+  const cacheHit = cached?.mtimeMs === stat.mtimeMs && cached.size === stat.size;
+  let metadata: FileReadMetadata;
+  if (cacheHit) {
+    metadata = cached;
+  } else if (prefix.length === stat.size) {
+    metadata = { sha256: contentSha256(prefix), totalLines: countNewlines(prefix) + 1 };
+  } else {
+    const hash = createHash("sha256").update(prefix);
+    let newlineCount = countNewlines(prefix);
+    const chunk = Buffer.alloc(64 * 1024);
+    let position = prefix.length;
+    while (position < stat.size) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, stat.size - position), position);
+      if (bytesRead === 0) throw new Error("File changed while reading");
+      const bytes = chunk.subarray(0, bytesRead);
+      hash.update(bytes);
+      newlineCount += countNewlines(bytes);
+      position += bytesRead;
+    }
+    metadata = { sha256: hash.digest("hex"), totalLines: newlineCount + 1 };
+  }
+
+  const current = await handle.stat();
+  if (current.mtimeMs !== stat.mtimeMs || current.size !== stat.size) throw new Error("File changed while reading");
+  fileReadMetadataCache.delete(path);
+  fileReadMetadataCache.set(path, { ...metadata, mtimeMs: stat.mtimeMs, size: stat.size });
+  if (fileReadMetadataCache.size > FILE_READ_METADATA_CACHE_LIMIT) {
+    const oldest = fileReadMetadataCache.keys().next();
+    if (!oldest.done) fileReadMetadataCache.delete(oldest.value);
+  }
+  return metadata;
+}
+
+/** Read the bounded content prefix. Only read_file also requests full-file metadata. */
+function readBytePrefix(path: string, maxBytes: number): Promise<BytePrefix>;
+function readBytePrefix(path: string, maxBytes: number, metadataOptions: { signal?: AbortSignal }): Promise<BytePrefix & FileReadMetadata>;
 async function readBytePrefix(
   path: string,
-  maxBytes: number = MAX_TOOL_FILE_BYTES,
-  fingerprintOptions?: { signal?: AbortSignal },
-): Promise<{ text: string; bytesRead: number; totalBytes: number; totalLines: number; fingerprint: ContentFingerprint }> {
+  maxBytes: number,
+  metadataOptions?: { signal?: AbortSignal },
+): Promise<BytePrefix | (BytePrefix & FileReadMetadata)> {
   const handle = await fs.open(path, "r");
   try {
-    const { size } = await handle.stat();
+    const stat = await handle.stat();
+    const { size } = stat;
     const target = Math.min(size, maxBytes);
     const buf = Buffer.alloc(target);
     let filled = 0;
@@ -288,28 +350,9 @@ async function readBytePrefix(
     const text = filled < size
       ? utf8CompletePrefix(prefix).toString("utf-8")
       : prefix.toString("utf-8");
-    let newlineCount = 0;
-    for (const byte of prefix) if (byte === 0x0a) newlineCount++;
-    let fingerprint: ContentFingerprint;
-    if (filled === size) {
-      fingerprint = fingerprintBytes(prefix, path);
-    } else {
-      const hash = createHash("sha256").update(prefix);
-      // The model still receives only the prefix. Hash the rest with bounded memory.
-      const chunk = Buffer.alloc(64 * 1024);
-      let position = filled;
-      while (position < size) {
-        fingerprintOptions?.signal?.throwIfAborted();
-        const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
-        if (bytesRead === 0) throw new Error("File changed while reading");
-        const bytes = chunk.subarray(0, bytesRead);
-        hash.update(bytes);
-        for (const byte of bytes) if (byte === 0x0a) newlineCount++;
-        position += bytesRead;
-      }
-      fingerprint = { path, exists: true, bytes: size, sha256: hash.digest("hex") };
-    }
-    return { text, bytesRead: filled, totalBytes: size, totalLines: newlineCount + 1, fingerprint };
+    const result = { text, bytesRead: filled, totalBytes: size };
+    if (!metadataOptions) return result;
+    return { ...result, ...await fileReadMetadata(path, handle, stat, prefix, metadataOptions.signal) };
   } finally {
     await handle.close();
   }
@@ -371,75 +414,71 @@ export interface ReadFilePageMetadata {
   total: number;
   sha8: string;
   nextOffset: number | null;
+  byteCapLines?: number;
+}
+
+function formatReadFilePageMetadata(page: ReadFilePageMetadata): string {
+  let next = String(page.nextOffset ?? "none");
+  if (page.nextOffset === null && page.byteCapLines !== undefined) {
+    next += ` (byte cap: ${page.byteCapLines} of ${page.total} lines readable)`;
+  }
+  return `[lines ${page.from}-${page.to} of ${page.total} · sha ${page.sha8} · next offset ${next}]`;
 }
 
 export function readFilePageMetadata(output: string): ReadFilePageMetadata | undefined {
-  const match = output.match(/^\[lines (\d+)-(\d+) of (\d+) · sha ([0-9a-f]{8}) · next offset (none|\d+)\]$/m);
+  const match = output.match(/(?:^|\n)\[lines (\d+)-(\d+) of (\d+) · sha ([0-9a-f]{8}) · next offset (?:(\d+)|none(?: \(byte cap: (\d+) of \d+ lines readable\))?)\]$/);
   if (!match) return undefined;
   return {
     from: Number(match[1]),
     to: Number(match[2]),
     total: Number(match[3]),
     sha8: match[4]!,
-    nextOffset: match[5] === "none" ? null : Number(match[5]),
+    nextOffset: match[5] === undefined ? null : Number(match[5]),
+    ...(match[6] !== undefined ? { byteCapLines: Number(match[6]) } : {}),
   };
 }
 
 /** Model context for a read_file result: contiguous lines and the offset of the first line left out. */
 export function readFileContext(output: string, budgetChars = READ_PAGE_BUDGET_CHARS, noteSuffix?: string): string {
-  const rows = [...output.matchAll(/^ *(\d+) \| (.*)$/gm)];
+  const rows = [...output.matchAll(/^ *(\d+) \| ([^\n]*)$/gm)];
   if (rows.length === 0) return output.length <= budgetChars ? output : output.slice(0, budgetChars);
   const metadata = readFilePageMetadata(output);
   if (metadata) {
-    const rowEntries = rows.map((row) => ({ line: Number(row[1]), text: row[0]! }));
-    const contiguousRows: typeof rowEntries = [];
-    for (const row of rowEntries) {
-      if (contiguousRows.length > 0 && row.line !== contiguousRows.at(-1)!.line + 1) break;
-      contiguousRows.push(row);
-    }
     const notes = output.split("\n").filter((line) => line.startsWith("[read_file"));
     if (noteSuffix) notes.push(noteSuffix);
-    const base = contiguousRows[0]?.line ?? metadata.from;
-    let kept: typeof contiguousRows = [];
-    let fitted = "";
-    for (let index = 0; index < contiguousRows.length; index++) {
-      const candidate = contiguousRows[index]!;
-      const nextRowsRemain = index + 1 < contiguousRows.length;
-      const candidateNext = nextRowsRemain || metadata.nextOffset !== null ? candidate.line + 1 : null;
-      const humanNote = candidateNext !== null
-        ? `[showing lines ${base}-${candidate.line} of ${metadata.total} total — call read_file with offset=${candidateNext} to continue]`
-        : base > 1
-          ? `[showing lines ${base}-${candidate.line} of ${metadata.total} total — earlier lines were not included in this call]`
-          : undefined;
-      const noteText = [...notes, ...(humanNote ? [humanNote] : [])].join("\n");
-      const footer = `[lines ${base}-${candidate.line} of ${metadata.total} · sha ${metadata.sha8} · next offset ${candidateNext ?? "none"}]`;
-      const noteBlock = noteText ? `\n${noteText}` : "";
-      const combined = `${[...kept, candidate].map((row) => row.text).join("\n")}${noteBlock}\n${footer}`;
-      if (combined.length > budgetChars) break;
-      kept = [...kept, candidate];
-      fitted = combined;
+    const { from, total } = metadata;
+    const suffixAt = (to: number) => {
+      const nextOffset = to < metadata.to ? to + 1 : metadata.nextOffset;
+      const humanNote = nextOffset !== null
+        ? `[showing lines ${from}-${to} of ${total} total — call read_file with offset=${nextOffset} to continue]`
+        : from > 1
+          ? `[showing lines ${from}-${to} of ${total} total — earlier lines were not included in this call]`
+          : "";
+      const footer = formatReadFilePageMetadata({ ...metadata, to, nextOffset });
+      return ["", ...notes, ...(humanNote ? [humanNote] : []), footer].join("\n");
+    };
+    const kept: string[] = [];
+    let used = 0;
+    let suffix = "";
+    for (const row of rows) {
+      const line = Number(row[1]);
+      if (line !== from + kept.length || line > metadata.to) break;
+      const cost = row[0].length + (kept.length === 0 ? 0 : 1);
+      const candidateSuffix = suffixAt(line);
+      if (used + cost + candidateSuffix.length > budgetChars) break;
+      used += cost;
+      kept.push(row[0]);
+      suffix = candidateSuffix;
     }
-    if (kept.length > 0) return fitted;
+    if (kept.length > 0) return kept.join("\n") + suffix;
     // A very small allowance can be narrower than one already-capped source line.
     // Keep the first line number and machine footer while shortening that one row.
-    const first = contiguousRows[0];
-    if (first) {
-      const next = contiguousRows.length > 1 || metadata.nextOffset !== null ? first.line + 1 : null;
-      const humanNote = next !== null
-        ? `[showing lines ${first.line}-${first.line} of ${metadata.total} total — call read_file with offset=${next} to continue]`
-        : first.line > 1
-          ? `[showing lines ${first.line}-${first.line} of ${metadata.total} total — earlier lines were not included in this call]`
-          : undefined;
-      const noteText = [...notes, ...(humanNote ? [humanNote] : [])].join("\n");
-      const footer = `[lines ${first.line}-${first.line} of ${metadata.total} · sha ${metadata.sha8} · next offset ${next ?? "none"}]`;
-      const prefix = first.text.slice(0, first.text.indexOf(" | ") + 3);
-      const noteBlock = noteText ? `${noteText}\n` : "";
-      const available = Math.max(0, budgetChars - prefix.length - noteBlock.length - footer.length - 2);
-      if (available > 0) {
-        const shortened = `${prefix}${first.text.slice(prefix.length, prefix.length + Math.max(0, available - 1))}…`;
-        const shortenedOutput = `${shortened}${noteBlock}\n${footer}`;
-        if (shortenedOutput.length <= budgetChars) return shortenedOutput;
-      }
+    const first = rows[0]!;
+    const firstSuffix = suffixAt(from);
+    const visibleChars = budgetChars - firstSuffix.length - 1;
+    const gutterChars = first[0].length - first[2]!.length;
+    if (Number(first[1]) === from && visibleChars >= gutterChars) {
+      return `${first[0].slice(0, visibleChars)}…${firstSuffix}`;
     }
     return output.slice(0, Math.max(0, budgetChars));
   }
@@ -477,7 +516,7 @@ async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionConte
 
   try {
     resolution.revalidate();
-    const { text, bytesRead, totalBytes, totalLines, fingerprint } = await readBytePrefix(
+    const { text, bytesRead, totalBytes, totalLines, sha256 } = await readBytePrefix(
       path, MAX_TOOL_FILE_BYTES, { signal: ctx.signal },
     );
     resolution.revalidate();
@@ -500,9 +539,10 @@ async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionConte
     }
 
     const numbered = lines.slice(start, end).map((line, i) => `${(start + i + 1).toString().padStart(6)} | ${capLineChars(line)}`);
-    if (fingerprint) ctx.onFileFingerprint?.(fingerprint);
+    const fingerprint = { path, exists: true, bytes: totalBytes, sha256 };
+    ctx.onFileFingerprint?.(fingerprint);
     if (coversWholeFile && ctx.onWholeFileRead && lines.every((line) => line.length <= READ_FILE_MAX_LINE_CHARS)) {
-      ctx.onWholeFileRead(fingerprint ?? fingerprintBytes(text, path));
+      ctx.onWholeFileRead(fingerprint);
     }
     const lineTotal = `${totalLines} total`;
     const emptyPage = end <= start;
@@ -525,7 +565,14 @@ async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionConte
       : "";
     const pageMetadata = numbered.length === 0
       ? ""
-      : `\n[lines ${start + 1}-${start + numbered.length} of ${totalLines} · sha ${fingerprint.sha256!.slice(0, 8)} · next offset ${end < lines.length || (!byteTruncated && end < totalLines) ? end + 1 : "none"}]`;
+      : `\n${formatReadFilePageMetadata({
+        from: start + 1,
+        to: start + numbered.length,
+        total: totalLines,
+        sha8: sha256.slice(0, 8),
+        nextOffset: end < lines.length ? end + 1 : null,
+        byteCapLines: byteTruncated && end >= lines.length ? lines.length : undefined,
+      })}`;
     return numbered.join("\n") + continuation + byteNote + pageMetadata;
   } catch {
     throw new Error(`File not found: ${resolution.path}. Use glob with pattern to find the correct path before retrying.`);
