@@ -89,10 +89,17 @@ test("a write-shaped objective with no recorded write never ends success", async
   expect(result.text).toContain("No workspace write was recorded for a requested deliverable.");
 });
 
-test("a planner report delivers a requested plan without writing files", async () => {
-  const request = "plan how to build the game";
+test.each([
+  "plan how to build the game",
+  "Make a plan for the game.",
+  "Create a plan for the game.",
+  "Write a plan for src/game.js.",
+  "Draft the plan for the game.",
+  "Put together my plan for the game.",
+])("a planner report delivers a requested plan without writing files (%s)", async (request) => {
+  const planning = isPlanningRequest(request);
   const result = await runSelectorLoop({
-    request, readOnly: false, planning: isPlanningRequest(request), gaps: [], requiredIds: [],
+    request, readOnly: false, planning, gaps: [], requiredIds: [],
     deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
     choose: async () => JSON.stringify({ choice: "planner" }),
     runAttachment: async (harnessId): Promise<AttachmentEvidence> => ({
@@ -103,6 +110,9 @@ test("a planner report delivers a requested plan without writing files", async (
   expect(result.kind).toBe("done");
   expect(result.subtype).toBe("success");
   expect(result.text).toContain("Plan the playfield, controls, and scoring tests.");
+  expect(planning).toBe(true);
+  expect(isArtifactRequest(request)).toBe(false);
+  expect(isSelectorWork(request)).toBe(true);
 });
 
 test.each([false, true])("a mixed plan and build needs a recorded write (force planning: %s)", async (forcePlanning) => {
@@ -124,8 +134,11 @@ test.each([false, true])("a mixed plan and build needs a recorded write (force p
   expect(planning).toBe(false);
 });
 
-test("writing a plan to a named file is an artifact request", () => {
-  const request = "Write a plan in plan.md.";
+test.each([
+  "Write a plan in plan.md.",
+  "Draft a plan for the game in docs/plan.md.",
+  "Put together a plan in `docs/game plan.md`.",
+])("writing a plan to a named file is an artifact request (%s)", (request) => {
   expect(isPlanningRequest(request)).toBe(false);
   expect(isArtifactRequest(request)).toBe(true);
 });

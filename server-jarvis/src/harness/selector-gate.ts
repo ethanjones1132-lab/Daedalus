@@ -10,6 +10,8 @@ const CREATIVE_TEXT_REQUEST = /^(?:(?:can|could|would|will)\s+you\s+)?(?:please\
 const ACTION_REQUEST = /\b(?:build|make|produce|write)\b/i;
 const RUN_CHECK_REQUEST = /\brun\s+(?:the\s+)?(?:tests?|checks?|typecheck)\b|\btypecheck\b/i;
 const WORK_TARGET = /\b(?:app|application|browser|cli|code|command|component|css|diff|engine|feature|function|game|javascript|module|page|program|puzzle|python|rust|script|site|tetris|typescript|website)\b/i;
+const PLAN_CREATION = /^(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:make|create|write|draft|put\s+together)\s+(?:(?:a|an|the|my)\s+)?plan\b/i;
+const PLAN_FILE_DESTINATION = /\b(?:in|into|to|as|at)\s+(?:(?:(?:a|an|the)\s+)?(?:workspace\s+)?file\b|["'`][^"'`\r\n]+\.[a-z][\w-]*["'`]|[\w./\\:-]+\.[a-z][\w-]*\b)/i;
 const CODE_ARTIFACT_REQUEST = /\b(?:build|make|produce|write|implement|fix|edit|change|update|refactor)\b[\s\S]{0,160}(?:\b(?:code|script|javascript|typescript|python|rust|engine|function|module|component|cli|command|tests?|bug|issue)\b|[\w-]+\.[a-z][\w-]*)/i;
 const CONTEXT_NOISE = new Set([
   "a", "an", "and", "app", "application", "are", "as", "at", "already", "be", "been", "but", "by",
@@ -46,7 +48,7 @@ export function isSelectorWork(message: string): boolean {
   const text = message.trim();
   if (!text || isDirectConversation(text)) return false;
   return EXPLICIT_WORK.test(text)
-    || (ACTION_REQUEST.test(text) && (FILE_REFERENCE.test(text) || WORK_TARGET.test(text)))
+    || ((ACTION_REQUEST.test(text) || PLAN_CREATION.test(text)) && (FILE_REFERENCE.test(text) || WORK_TARGET.test(text)))
     || RUN_CHECK_REQUEST.test(text);
 }
 
@@ -78,8 +80,9 @@ export interface RouteDecision {
 
 export function isArtifactRequest(message: string): boolean {
   const text = message.trim();
-  return Boolean(text) && !isDirectConversation(text)
-    && (ARTIFACT_REQUEST.test(text) || CODE_ARTIFACT_REQUEST.test(text)) && !isPlanningRequest(text);
+  if (!text || isDirectConversation(text)) return false;
+  return isPlanFileRequest(text)
+    || ((ARTIFACT_REQUEST.test(text) || CODE_ARTIFACT_REQUEST.test(text)) && !isPlanningRequest(text));
 }
 
 function scopedUnfinished(input: RouteDecisionInput): UnfinishedWork | undefined {
@@ -173,11 +176,18 @@ export function requestedScope(message: string): string[] {
   return [...found];
 }
 
+function isPlanFileRequest(text: string): boolean {
+  const planStart = PLAN_CREATION.exec(text)?.[0];
+  return planStart !== undefined && PLAN_FILE_DESTINATION.test(text.slice(planStart.length));
+}
+
 /** A planning request can finish on the plan. An implementation request cannot. */
 export function isPlanningRequest(message: string): boolean {
-  if (!/\bplan\b/i.test(message)) return false;
-  // In "plan how to build", building is the subject of the plan.
-  const outsidePlan = message.replace(/\bplan\s+(?:(?:for\s+)?how\s+)?to\s+(?:build|make|produce|remake|deliver)\b/gi, "plan");
+  const text = message.trim();
+  if (!/\bplan\b/i.test(text) || isPlanFileRequest(text)) return false;
+  // Remove the plan's opening verb and any implementation verb that introduces its subject.
+  const outsidePlan = text.replace(PLAN_CREATION, "plan")
+    .replace(/\bplan\s+(?:(?:for\s+)?how\s+)?to\s+(?:build|make|produce|remake|deliver)\b/gi, "plan");
   return !/\b(?:fix|implement|edit|change|update|create|write|failing|failed|build|make|produce|remake|deliver)\b/i.test(outsidePlan);
 }
 
