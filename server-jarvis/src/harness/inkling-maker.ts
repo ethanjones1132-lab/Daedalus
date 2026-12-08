@@ -89,6 +89,7 @@ export type HarnessMakerActivityEvent =
     tool: string;
     path?: string;
     reason: "generation cut off" | "invalid action";
+    output_tokens?: number;
   }
   | {
     type: "usage";
@@ -158,6 +159,11 @@ type DuplicateReadPage = { key: string; fullContent: string };
 export interface HarnessMakerConversation {
   messages?: Message[];
   suppliedReadPages?: Map<string, Message>;
+  inspectionState?: {
+    seenCalls: Set<string>;
+    previousRequestRedundant: boolean;
+    redirectUsed: boolean;
+  };
   round?: number;
 }
 
@@ -177,6 +183,12 @@ interface InklingMakerInput {
   onModelOutput?: (snapshot: LocalModelOutput) => Promise<void> | void;
   /** Browser-build feedback for a changed index.html, before the maker's next request. */
   browserWriteFeedback?: BrowserWriteFeedback;
+  /** Latest confirmed ledger write, formatted for a cut-off recovery note. */
+  lastConfirmedEffect?: () => string | undefined;
+  /** Whether a returned read page is already covered at the ledger's current file hash. */
+  alreadySeen?: (path: string, from: number, to: number, sha256: string) => boolean;
+  /** Open requirement descriptions, ordered by the work ledger. */
+  openRequirements?: () => string[];
   request?: HarnessMakerRequest;
   /** Optional history compaction before each request. Retain message objects that still reach the model. */
   compactMessages?: (messages: Message[]) => void;
@@ -217,6 +229,7 @@ function closedObject(properties: JsonObject, required = Object.keys(properties)
 }
 
 const MUTATING_TOOLS = new Set(["write_file", "edit_file", "multi_edit"]);
+const REPEATABLE_INSPECTION_TOOLS = new Set(["grep", "glob", "list_directory", "read_bundle"]);
 const LARGE_WRITE_HISTORY_BYTES = 2_048;
 const WRITE_DENIALS = new Set(["approval_required", "approval_unavailable", "approval_rejected", "policy_denied"]);
 const BATCH_HUNK = closedObject({ old_string: { type: "string", minLength: 1 }, new_string: { type: "string" } });
@@ -761,6 +774,11 @@ function decodeAction(content: unknown): JsonObject | undefined {
   return undefined;
 }
 
+function partialToolName(content: unknown): string | undefined {
+  if (typeof content !== "string") return undefined;
+  return /"tool"\s*:\s*"([^"\\]{1,100})"/.exec(content)?.[1];
+}
+
 const REFUSAL_TEXT: Record<RefusalReason, string> = {
   repeated_call: "The previous call had the same tool and arguments. Choose a different action.",
   dead_tool: "This tool has already failed twice in the run. Choose another tool or finish.",
@@ -943,6 +961,14 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
     } | undefined;
     let retryFirstAction = false;
     let truncatedActionCorrectionUsed = false;
+    let sawCutoff = false;
+    let effectAtLastCutoff = "none";
+    const inspectionState = input.conversation?.inspectionState ?? {
+      seenCalls: new Set<string>(),
+      previousRequestRedundant: false,
+      redirectUsed: false,
+    };
+    if (input.conversation) input.conversation.inspectionState = inspectionState;
     for (let step = 0; step < MAX_REQUESTS_PER_ROUND; step++) {
       signal.throwIfAborted();
       if (workWindowClosed()) return finalizeForChecks();
@@ -1211,6 +1237,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const action = choice?.finish_reason === "stop" ? decodeAction(choice.message?.content) : undefined;
       const narrative = action ? finishNarrative(action, input.audit === true) : undefined;
       if (narrative !== undefined) {
+        inspectionState.previousRequestRedundant = false;
         if (continuationEnabled && action) messages.push({ role: "assistant", content: JSON.stringify(action) });
         evidence.outcome = "finished";
         if (narrative.length > 0) evidence.report = Array.from(narrative).slice(0, 8_000).join("");
@@ -1222,17 +1249,36 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       }
       if (action?.action !== "tool_call") {
         if (action) messages.push({ role: "assistant", content: JSON.stringify(action) });
+        inspectionState.previousRequestRedundant = false;
         evidence.invalid_replies++;
+        const cutOff = choice?.finish_reason === "length";
+        const lastConfirmedEffect = cutOff ? input.lastConfirmedEffect?.() ?? "none" : "none";
         await emitActivity({
-          type: "failed_attempt", round, request: activityRequest.request, tool: "maker",
-          reason: choice?.finish_reason === "length" ? "generation cut off" : "invalid action",
+          type: "failed_attempt", round, request: activityRequest.request,
+          tool: cutOff ? partialToolName(choice?.message?.content) ?? "maker" : "maker",
+          reason: cutOff ? "generation cut off" : "invalid action",
+          ...(cutOff ? { output_tokens: completion.usage?.completion_tokens ?? outputTokens } : {}),
         });
-        const boundedTruncationCorrection = !input.audit && choice?.finish_reason === "length" && !truncatedActionCorrectionUsed;
+        const boundedTruncationCorrection = !input.audit && cutOff && !truncatedActionCorrectionUsed;
         if (boundedTruncationCorrection) truncatedActionCorrectionUsed = true;
+        if (cutOff) {
+          if (sawCutoff && lastConfirmedEffect === effectAtLastCutoff) {
+            evidence.outcome = "error";
+            if (findings) evidence.report = findings;
+            return {
+              ok: false,
+              errorCode: "generation_cut_off",
+              failureDetail: "The local model was cut off twice without a new confirmed effect.",
+              narrative: findings,
+            };
+          }
+          sawCutoff = true;
+          effectAtLastCutoff = lastConfirmedEffect;
+        }
         appendUserText(input.audit && action?.action === "finish"
           ? `The findings report is incomplete. ${AUDIT_FINISH}`
           : boundedTruncationCorrection
-            ? "The previous response hit the output limit before a complete action arrived; no tool was run and no file changed. If you were trying to write a large file, return a smaller runnable slice first, then add remaining behavior in later actions. Make one complete JSON action now; do not repeat the oversized payload."
+            ? `Your last reply was cut off before a valid action. Last confirmed effect: ${lastConfirmedEffect}. No tool was run and no file changed. Make one smaller, independently valid edit now.`
             : "No complete maker action was returned. Send one complete JSON action.");
         continue;
       }
@@ -1243,6 +1289,12 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const tool = tools.find(({ definition }) => definition.name === action.tool);
       const name = tool?.definition.name ?? "unknown";
       const args = action.arguments;
+      let redundantInspectionRequest = false;
+      if (tool && REPEATABLE_INSPECTION_TOOLS.has(name) && isObject(args)) {
+        const signature = `${name}\0${canonicalArguments(args)}`;
+        redundantInspectionRequest = inspectionState.seenCalls.has(signature);
+        inspectionState.seenCalls.add(signature);
+      }
       const requestedTarget = safeActivityTarget(isObject(args) ? args.path : undefined);
       const callId = crypto.randomUUID();
       await emitActivity({
@@ -1329,6 +1381,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           result.range = { ...result.range, from: page.from, to: page.to };
           const rawPath = isObject(args) && typeof args.path === "string" ? args.path : result.path ?? "";
           const pagePath = safeActivityTarget(result.path) ?? safeActivityTarget(rawPath) ?? rawPath;
+          if (input.alreadySeen?.(pagePath, page.from, page.to, result.range.sha256)) {
+            redundantInspectionRequest = true;
+          }
           const key = JSON.stringify([pagePath, page.from, page.to, result.range.sha256]);
           const previousResult = suppliedReadPages.get(key);
           if (previousResult && messages.includes(previousResult)) {
@@ -1369,6 +1424,17 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       messages.push(actionMessage, resultMessage);
       lastToolExchange = { action: actionMessage, result: resultMessage, duplicatePage };
       if (suppliedReadPageKey) suppliedReadPages.set(suppliedReadPageKey, resultMessage);
+      if (redundantInspectionRequest && inspectionState.previousRequestRedundant && !inspectionState.redirectUsed) {
+        const openRequirement = input.openRequirements?.().map((requirement) => requirement.trim()).find(Boolean);
+        if (openRequirement) {
+          messages.push({
+            role: "user",
+            content: `You have already seen this. Still missing: ${openRequirement}. Make the change now, or finish with the exact blocker.`,
+          });
+          inspectionState.redirectUsed = true;
+        }
+      }
+      inspectionState.previousRequestRedundant = redundantInspectionRequest;
 
       function refuse(reason: RefusalReason) {
         evidence.refused_calls++;

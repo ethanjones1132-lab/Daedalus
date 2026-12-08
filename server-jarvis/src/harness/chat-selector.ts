@@ -91,6 +91,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     objective: input.handoff?.objective ?? input.message,
     workspace: input.workspace,
   });
+  let latestWrittenPath = [...ledger.files].reverse().find((file) => file.written)?.path;
   const renderLedgerCard = (audience: "maker" | "selector", budget: StateCardBudget): string =>
     renderStateCard(ledger, { audience, budget, ...(input.resumeNote ? { resumeNote: input.resumeNote } : {}) });
   const deletedPaths = new Set<string>();
@@ -263,6 +264,27 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           continueConversation: flags.continueConversation,
           conversation: makerConversation,
           chat_authority: true,
+          lastConfirmedEffect: () => {
+            const latest = (latestWrittenPath
+              ? ledger.files.find((file) => file.path === latestWrittenPath && file.written)
+              : undefined) ?? [...ledger.files].reverse().find((file) => file.written);
+            return latest ? `${latest.path} + ${latest.sha256.slice(0, 8)}` : undefined;
+          },
+          alreadySeen: (path, from, to, sha256) => {
+            const file = ledger.files.find((item) => item.path === path && item.sha256 === sha256);
+            if (!file) return false;
+            let coveredThrough = from - 1;
+            const ranges = file.seen.filter((range) => range.sha256 === sha256).sort((a, b) => a.from - b.from);
+            for (const range of ranges) {
+              if (range.from > coveredThrough + 1) break;
+              coveredThrough = Math.max(coveredThrough, range.to);
+              if (coveredThrough >= to) return true;
+            }
+            return false;
+          },
+          openRequirements: () => ledger.requirements
+            .filter((requirement) => requirement.state === "open" || requirement.state === "unverified")
+            .map((requirement) => requirement.text.trim() || requirement.id),
           ...(input.onModelOutput ? { onModelOutput: input.onModelOutput } : {}),
           ...(flags.stableCache ? { stableCache: true } : { stableCache: false }),
           ...(flags.readBundle ? { readBundle: true } : {}),
@@ -334,7 +356,9 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               ledger = recordFailedAttempt(ledger, {
                 tool: event.tool,
                 path: event.path ?? null,
-                reason: event.reason,
+                reason: event.reason === "generation cut off" && event.output_tokens !== undefined
+                  ? `generation cut off at ${event.output_tokens} tokens`
+                  : event.reason,
               });
             }
           },
@@ -373,7 +397,10 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             if (effect.changed) {
               const relative = workspaceRelativePath(input.workspace, effect.path);
               const bytes = relative ? readLedgerFile(input.workspace, relative) : undefined;
-              if (relative && bytes) ledger = recordWrite(ledger, { path: relative, bytes });
+              if (relative && bytes) {
+                ledger = recordWrite(ledger, { path: relative, bytes });
+                latestWrittenPath = relative;
+              }
             }
           },
           onFileEvidence: (kind, file) => {

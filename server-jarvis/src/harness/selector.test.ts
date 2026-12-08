@@ -1053,7 +1053,7 @@ test("truncated generations and invalid actions are recorded as failed attempts"
 
   expect(requestCount).toBeGreaterThanOrEqual(3);
   expect(result.ledger?.failedAttempts).toContainEqual(expect.objectContaining({
-    tool: "maker", path: null, reason: "generation cut off", count: 1,
+    tool: "maker", path: null, reason: expect.stringMatching(/^generation cut off at \d+ tokens$/), count: 1,
   }));
   expect(result.ledger?.failedAttempts).toContainEqual(expect.objectContaining({
     tool: "maker", path: null, reason: "invalid action", count: 1,

@@ -656,6 +656,196 @@ describe("Inkling maker tool loop", () => {
     }
   });
 
+  test("a finish_reason length reply discards partial tool arguments and asks for a smaller edit", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const activities: HarnessMakerActivityEvent[] = [];
+    const executed: string[] = [];
+    const partialAction = '{"action":"tool_call","tool":"write_file","arguments":{"path":"engine.js","content":"partial';
+    const tools: HarnessMakerTool[] = [{
+      definition: {
+        name: "write_file", description: "write",
+        parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
+      },
+      execute: async () => { executed.push("write_file"); return { ok: true, output: "written" }; },
+    }];
+    const input = {
+      prompt: "Create engine.js", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, appRunsChecks: true, tools, recordEvent: () => {},
+      lastConfirmedEffect: () => "engine.js + abcdef01",
+      onActivity: (event: HarnessMakerActivityEvent) => { activities.push(event); },
+      request: async (_url: URL, init: RequestInit) => {
+        requests.push(JSON.parse(String(init.body)));
+        return requests.length === 1
+          ? Response.json({ choices: [{ finish_reason: "length", message: { content: partialAction } }], usage: { completion_tokens: 777 } })
+          : actionReply(finish);
+      },
+    };
+
+    const result = await runInklingMaker(input);
+
+    expect(result).toEqual({ ok: true, narrative: "Done" });
+    expect(executed).toEqual([]);
+    expect(requests).toHaveLength(2);
+    const secondMessages = requests[1]!.messages as Array<{ role: string; content: string }>;
+    expect(secondMessages.some((item) => item.content.includes(partialAction))).toBe(false);
+    expect(secondMessages.at(-1)?.content).toContain(
+      "Your last reply was cut off before a valid action. Last confirmed effect: engine.js + abcdef01. No tool was run and no file changed. Make one smaller, independently valid edit now.",
+    );
+    expect(activities.find((event) => event.type === "failed_attempt")).toMatchObject({
+      tool: "write_file", reason: "generation cut off", output_tokens: 777,
+    });
+  });
+
+  test("a second cut-off with no new effect ends the attachment with the checkpoint", async () => {
+    const requests: Array<Record<string, any>> = [];
+    let writes = 0;
+    const partialAction = '{"action":"tool_call","tool":"write_file","arguments":';
+    const write = { action: "tool_call", tool: "write_file", arguments: { path: "engine.js", content: "first slice" }, findings: "Saved the first runnable engine slice." };
+    const tools: HarnessMakerTool[] = [{
+      definition: {
+        name: "write_file", description: "write",
+        parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
+      },
+      execute: async () => { writes++; return { ok: true, changed: true, path: "engine.js", output: "written" }; },
+    }];
+    const result = await runInklingMaker({
+      prompt: "Create engine.js", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, appRunsChecks: true, tools, recordEvent: () => {},
+      lastConfirmedEffect: () => "engine.js + abcdef01",
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        if (requests.length === 1) return actionReply(write);
+        return Response.json({ choices: [{ finish_reason: "length", message: { content: partialAction } }] });
+      },
+    });
+
+    expect(result).toMatchObject({
+      ok: false, errorCode: "generation_cut_off", narrative: "Saved the first runnable engine slice.",
+    });
+    expect(requests).toHaveLength(3);
+    expect(writes).toBe(1);
+  });
+
+  test("a worker that rereads CSS while the engine file is missing gets one redirect naming the missing deliverable", async () => {
+    const requests: Array<Record<string, any>> = [];
+    let reads = 0;
+    const sha = "abcdef12deadbeefabcdef12deadbeefabcdef12deadbeefabcdef12deadbeef";
+    const tool: HarnessMakerTool = {
+      capability: { class: "read", evidence: "content" },
+      definition: {
+        name: "read_file", description: "read source",
+        parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      },
+      execute: async () => {
+        reads++;
+        return {
+          ok: true,
+          output: `     1 | body { color: red; }\n[lines 1-1 of 1 · sha ${sha.slice(0, 8)} · next offset none]`,
+          range: { from: 1, to: 1, sha256: sha },
+        };
+      },
+    };
+    const result = await runInklingMaker({
+      prompt: "Create engine.js", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, tools: [tool], recordEvent: () => {},
+      alreadySeen: (path, from, to, hash) => path === "style.css" && from === 1 && to === 1 && hash === sha,
+      openRequirements: () => ["engine.js"],
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        const reply = requests.length <= 2 ? read("style.css") : finish;
+        return actionReply(reply);
+      },
+    });
+
+    expect(result).toEqual({ ok: true, narrative: "Done" });
+    expect(reads).toBe(2);
+    const nextMessages = requests[2]!.messages as Array<{ role: string; content: string }>;
+    expect(nextMessages.map((item) => item.content).join("\n")).toContain(
+      "You have already seen this. Still missing: engine.js. Make the change now, or finish with the exact blocker.",
+    );
+    expect(nextMessages.map((item) => item.content).join("\n").match(/You have already seen this\./g)).toHaveLength(1);
+  });
+
+  test("a worker that legitimately needs distinct pages gets none", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const sha = "abcdef12deadbeefabcdef12deadbeefabcdef12deadbeefabcdef12deadbeef";
+    const seen: Array<{ from: number; to: number; sha256: string }> = [];
+    let reads = 0;
+    const tool: HarnessMakerTool = {
+      capability: { class: "read", evidence: "content" },
+      definition: {
+        name: "read_file", description: "read source",
+        parameters: { type: "object", properties: {
+          path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" },
+        }, required: ["path"] },
+      },
+      execute: async () => {
+        const range = reads++ === 0 ? { from: 1, to: 2 } : { from: 3, to: 4 };
+        return {
+          ok: true,
+          output: `${range.from} | css ${range.from}\n${range.to} | css ${range.to}\n[lines ${range.from}-${range.to} of 4 · sha ${sha.slice(0, 8)} · next offset ${range.to < 4 ? range.to + 1 : "none"}]`,
+          range: { ...range, sha256: sha },
+        };
+      },
+    };
+    const result = await runInklingMaker({
+      prompt: "Read both CSS sections before creating engine.js", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, tools: [tool], recordEvent: () => {},
+      alreadySeen: (path, from, to, hash) => path === "style.css" && seen.some((range) =>
+        range.sha256 === hash && range.from <= from && range.to >= to,
+      ),
+      openRequirements: () => ["engine.js"],
+      onActivity: (event) => {
+        if (event.type === "tool_result" && event.ok && event.tool === "read_file" && event.range) {
+          seen.push(event.range);
+        }
+      },
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        const reply = requests.length === 1
+          ? { ...read("style.css"), arguments: { path: "style.css", offset: 1, limit: 2 } }
+          : requests.length === 2
+            ? { ...read("style.css"), arguments: { path: "style.css", offset: 3, limit: 2 } }
+            : finish;
+        return actionReply(reply);
+      },
+    });
+
+    expect(result).toEqual({ ok: true, narrative: "Done" });
+    expect(reads).toBe(2);
+    const nextMessages = requests[2]!.messages as Array<{ role: string; content: string }>;
+    expect(nextMessages.map((item) => item.content).join("\n")).not.toContain("You have already seen this.");
+  });
+
+  test("two consecutive identical read-only tool requests get one redirect", async () => {
+    const requests: Array<Record<string, any>> = [];
+    let grepCalls = 0;
+    const result = await runInklingMaker({
+      prompt: "Create engine.js", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, tools: [{
+        capability: { class: "read", evidence: "content" },
+        definition: {
+          name: "grep", description: "search text",
+          parameters: { type: "object", properties: { pattern: { type: "string" } }, required: ["pattern"] },
+        },
+        execute: async () => { grepCalls++; return { ok: true, output: "style.css:1:color" }; },
+      }], recordEvent: () => {}, openRequirements: () => ["engine.js"],
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        return actionReply(requests.length <= 3
+          ? { action: "tool_call", tool: "grep", arguments: { pattern: "color" } }
+          : finish);
+      },
+    });
+
+    expect(result).toEqual({ ok: true, narrative: "Done" });
+    expect(grepCalls).toBe(3);
+    const nextMessages = requests[3]!.messages as Array<{ role: string; content: string }>;
+    const redirectMessages = nextMessages.filter((item) => item.content.includes("You have already seen this."));
+    expect(redirectMessages).toHaveLength(1);
+    expect(redirectMessages[0]?.content).toContain("Still missing: engine.js.");
+  });
+
   test("one non-first truncated action gets a bounded smaller-slice correction without replaying prior reads", async () => {
     const requests: Array<Record<string, any>> = [];
     let readCalls = 0;
@@ -686,7 +876,7 @@ describe("Inkling maker tool loop", () => {
           const action = { action: "tool_call", tool: "read_file", arguments: { path: "index.html" } };
           return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(action) } }] });
         }
-        if (requests.length === 2 || requests.length === 3) {
+        if (requests.length === 2) {
           return Response.json({ choices: [{ finish_reason: "length", message: { content: '{"action":"tool_call","tool":"write_file","arguments":' } }] });
         }
         return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(finish) } }] });
@@ -694,13 +884,11 @@ describe("Inkling maker tool loop", () => {
     });
 
     expect(result).toMatchObject({ ok: true });
-    expect(requests).toHaveLength(4);
+    expect(requests).toHaveLength(3);
     expect(readCalls).toBe(1);
     const thirdHistory = requests[2]!.messages as Array<{ role: string; content: string }>;
-    expect(thirdHistory.at(-1)?.content).toContain("smaller runnable slice");
-    const fourthHistory = requests[3]!.messages as Array<{ role: string; content: string }>;
-    expect(fourthHistory.filter((message) => message.content.includes("smaller runnable slice"))).toHaveLength(1);
-    expect(fourthHistory.at(-1)?.content).toContain("No complete maker action was returned");
+    expect(thirdHistory.at(-1)?.content).toContain("Last confirmed effect: none.");
+    expect(thirdHistory.filter((message) => message.content.includes("Make one smaller, independently valid edit now."))).toHaveLength(1);
   });
 
   test("an audit finish names each defect and its proposed change", async () => {

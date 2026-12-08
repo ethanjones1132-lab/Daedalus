@@ -239,7 +239,7 @@ import {
   logCachedTokensProbe,
 } from "./orchestration/prompt-cache-stable";
 import { defineAgent } from "./orchestration/define-agent";
-import { lengthLimitRecovery, repeatedReadRedirect, toolArgumentsComplete } from "./generation-recovery";
+import { lengthLimitRecovery, repeatedInspectionCall, repeatedInspectionRedirect, repeatedReadRedirect, toolArgumentsComplete } from "./generation-recovery";
 import { readFileContext } from "./filesystem-bundle";
 import { prepareToolResultForContext } from "./tool-result-truncation";
 import { detectDegenerateTail } from "./stream-degeneration";
@@ -5707,9 +5707,28 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       let verifiedWebSearchDone = false;
       let toolExecutionCount = 0;
       let lengthRecoveryUsed = false;
-      let readRedirectUsed = false;
+      let inspectionRedirectUsed = false;
+      let previousRequestRedundantInspection = false;
       const verifiedWritePaths: string[] = [];
       const seenReads: Array<{ path: string; start: number; end: number }> = [];
+      const seenInspectionCalls = new Set<string>();
+      const repeatedReadRange = (path: string, start: number, end: number): boolean => {
+        const repeated = repeatedReadRedirect({ path, start, end, seen: seenReads, missing: [], used: false }).redirect;
+        seenReads.push({ path, start, end });
+        return repeated;
+      };
+      const redirectAfterInspectionRequests = (statuses: boolean[]): string => {
+        const currentRequestRedundant = statuses.length > 0 && statuses.every(Boolean);
+        const decision = repeatedInspectionRedirect({
+          previousRequestRedundant: previousRequestRedundantInspection,
+          currentRequestRedundant,
+          missing: [message.trim().replace(/\s+/g, " ").slice(0, 300) || "the requested change"],
+          used: inspectionRedirectUsed,
+        });
+        previousRequestRedundantInspection = currentRequestRedundant;
+        if (decision.redirect) inspectionRedirectUsed = true;
+        return decision.note;
+      };
       // DD-088: `<tool_call>` blocks the model emitted that could not be
       // parsed. They never execute, but they are reported and stop a turn
       // with no other calls from settling as a clean success.
@@ -6463,6 +6482,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         }
 
         if (localFinishReason === "length") {
+          previousRequestRedundantInspection = false;
           const complete = activeToolCalls.length > 0 && activeToolCalls.every((call) =>
             Boolean(call?.name) && toolArgumentsComplete(call?.arguments ?? ""),
           );
@@ -6475,7 +6495,6 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             const recovery = lengthLimitRecovery({
               argumentsText: activeToolCalls.map((call) => call?.arguments ?? "").join(""),
               verifiedPaths: verifiedWritePaths,
-              nextAction: "Make one smaller edit toward the unfinished file.",
               used: lengthRecoveryUsed,
             });
             if (recovery.retry) {
@@ -6512,6 +6531,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           ? extractTextToolCalls(turnText, runtime.listTools())
           : { cleanedText: turnText, calls: [], rejected: [] };
         const runnableTextCalls = forceFinalAnswerOnly ? [] : textExtraction.calls;
+        const inspectionStatuses: boolean[] = [];
         const fullTextBeforeTurn = fullText.slice(0, Math.max(0, fullText.length - turnText.length));
         fullText = `${fullTextBeforeTurn}${textExtraction.cleanedText}`;
         const shouldForceWebSearch = validCalls.length === 0
@@ -6591,6 +6611,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         });
 
         if (shouldForceWebSearch) {
+          previousRequestRedundantInspection = false;
           fullText = fullTextBeforeTurn;
           inTurnHistoryAppended = true;
           if (currentPrompt) {
@@ -6638,6 +6659,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         }
 
         if (shouldForceLocalInspection) {
+          previousRequestRedundantInspection = false;
           fullText = fullTextBeforeTurn;
           inTurnHistoryAppended = true;
           if (currentPrompt) {
@@ -6688,6 +6710,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
 
           const toolResults = [];
           for (const call of runnableTextCalls) {
+            let redundantInspection = repeatedInspectionCall({ name: call.name, args: call.arguments, seen: seenInspectionCalls });
             await writer.write(encoder.encode(`data: ${JSON.stringify({
               type: "tool_use",
               id: call.id,
@@ -6704,6 +6727,14 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             const toolOutput = toolResult.is_error ? (toolResult.error || toolResult.output) : toolResult.output;
             toolResults.push(toolResult);
             toolExecutionCount++;
+            if (call.name === "read_file" && !toolResult.is_error) {
+              const numbers = [...toolOutput.matchAll(/^\s*(\d+)\s\|/gm)].map((match) => Number(match[1]));
+              const readPath = typeof call.arguments.path === "string" ? call.arguments.path : "";
+              if (readPath && numbers.length > 0) {
+                redundantInspection = repeatedReadRange(readPath, numbers[0]!, numbers[numbers.length - 1]!);
+              }
+            }
+            inspectionStatuses.push(redundantInspection);
             // DD-048: a text-fallback web_search only counts as verified when
             // the runtime result succeeded; prior success stays sticky.
             if (nextVerifiedWebSearchState(verifiedWebSearchDone, call.name, toolResult)) {
@@ -6730,6 +6761,8 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
 
           if (loopDone) break;
           currentPrompt = textToolResultsPrompt(toolResults);
+          const inspectionRedirect = redirectAfterInspectionRequests(inspectionStatuses);
+          if (inspectionRedirect) currentPrompt += `\n\n${inspectionRedirect}`;
           useTextToolProtocol = true;
           continue;
         }
@@ -6749,6 +6782,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           // providers/models transiently return empty on the first attempt
           // due to rate-limiting, timing, or model-specific edge cases.
           if (resultText.trim().length === 0 && !emptyFinalAnswerRetryDone) {
+            previousRequestRedundantInspection = false;
             fullText = fullTextBeforeTurn;
             const retryPrompt = toolExecutionCount > 0
               ? "Tool use is complete. Do not call tools or emit <tool_call> blocks. Write the final visible answer now using the tool results already provided. If the requested app or file is not present, say that plainly. Do not emit hidden reasoning tags."
@@ -6816,6 +6850,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             // history and stream record the error instead of a normal result.
             const toolArgs = classifySinglePassToolArgs(tc.function.arguments);
             if (!toolArgs.ok) {
+              inspectionStatuses.push(false);
               console.warn(`[Jarvis] Rejected tool ${tc.function.name}: ${toolArgs.error} raw=${toolArgs.raw}`);
 
               // Show the attempt so the client can surface the rejection,
@@ -6851,6 +6886,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             }
 
             const parsedArgs = toolArgs.args;
+            let redundantInspection = repeatedInspectionCall({ name: tc.function.name, args: parsedArgs, seen: seenInspectionCalls });
 
             // Stream tool call event to client
             await writer.write(encoder.encode(`data: ${JSON.stringify({
@@ -6879,24 +6915,10 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               const numbers = [...toolOutput.matchAll(/^\s*(\d+)\s\|/gm)].map((match) => Number(match[1]));
               const readPath = typeof parsedArgs.path === "string" ? parsedArgs.path : "";
               if (readPath && numbers.length > 0) {
-                const start = numbers[0]!;
-                const end = numbers[numbers.length - 1]!;
-                const decision = repeatedReadRedirect({
-                  path: readPath,
-                  start,
-                  end,
-                  seen: seenReads,
-                  missing: [],
-                  used: readRedirectUsed,
-                });
-                if (decision.redirect) {
-                  readRedirectUsed = true;
-                  modelToolOutput = decision.note;
-                } else {
-                  seenReads.push({ path: readPath, start, end });
-                }
+                redundantInspection = repeatedReadRange(readPath, numbers[0]!, numbers[numbers.length - 1]!);
               }
             }
+            inspectionStatuses.push(redundantInspection);
             const preparedToolResult = prepareToolResultForContext(modelToolOutput, MAX_TOOL_RESULT_CHARS);
             toolExecutionCount++;
             // DD-048: a native web_search only counts as verified when the
@@ -6936,6 +6958,10 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
 
           // Track tool calls this turn for nudge logic
           prevToolCallCount = formattedToolCalls.length;
+          if (!loopDone) {
+            const inspectionRedirect = redirectAfterInspectionRequests(inspectionStatuses);
+            if (inspectionRedirect) activeHistory.push({ role: "user", content: inspectionRedirect });
+          }
 
           // Continue the loop to get assistant's next turn with tool results!
         }

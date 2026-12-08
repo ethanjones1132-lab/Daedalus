@@ -10,6 +10,14 @@ test("repairs invalid disk limits and honors a small completion request", () => 
   expect(request).toMatchObject({ max_tokens: 256, reasoning_budget_tokens: 192 });
 });
 
+test("the configured completion cap is unchanged", () => {
+  const configuredCap = 3_072;
+  const request = { max_tokens: configuredCap, messages: [{ role: "user", content: "Make one small edit" }] };
+  applyLlamaGenerationBounds(request, 32_768, 1_024);
+  expect(request.max_tokens).toBe(configuredCap);
+  expect(normalizeLlamaOutputTokens(request.max_tokens)).toBe(configuredCap);
+});
+
 test("reserves prompt and answer space and bounds unlimited reasoning", () => {
   const request = {
     max_tokens: 32_768,

@@ -100,6 +100,12 @@ export interface HarnessMakerInput {
   onActivity?: (event: import("./inkling-maker").HarnessMakerActivityEvent) => void | Promise<void>;
   /** Browser-build feedback after a changed index.html settles, before the next maker request. */
   browserWriteFeedback?: import("./inkling-maker").BrowserWriteFeedback;
+  /** Latest confirmed ledger write for cut-off recovery. */
+  lastConfirmedEffect?: () => string | undefined;
+  /** Whether a file page is covered by a current-hash seen range. */
+  alreadySeen?: (path: string, from: number, to: number, sha256: string) => boolean;
+  /** Open requirement descriptions, ordered by the work ledger. */
+  openRequirements?: () => string[];
   /** Scoped tool receipts used for artifact read-back in a chat turn. */
   onFileEvidence?: (kind: "read" | "write", file: ContentFingerprint) => void;
   onWriteIntent?: import("../tool-runtime").ExecutionContext["onWriteIntent"];
