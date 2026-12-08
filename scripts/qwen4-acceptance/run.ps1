@@ -30,6 +30,11 @@ param(
   [ValidateRange(5, 50)]
   [double]$MinFreeDiskPercent = 10,
 
+  # Free RAM is measured before the trial starts; with Jarvis's llama-server already loaded it reads low.
+  [Parameter(ParameterSetName = 'Prepare')]
+  [ValidateRange(0, 64)]
+  [double]$MinFreeRamGB = 4,
+
   [Parameter(ParameterSetName = 'Collect', Mandatory = $true)]
   [switch]$Collect,
 
@@ -40,7 +45,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-$MinFreeRamGB = 4
 
 function Get-Preconditions {
   $drive = Get-PSDrive -Name C
