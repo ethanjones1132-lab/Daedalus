@@ -153,6 +153,7 @@ export type HarnessMakerRequest = (url: URL, init: RequestInit) => Promise<Respo
 export type BrowserWriteFeedback = (path: string, budgetMs: number) => Promise<{ text: string; repairNeeded: boolean } | undefined>;
 
 type Message = { role: "system" | "user" | "assistant"; content: string };
+type DuplicateReadPage = { key: string; fullContent: string };
 
 export interface HarnessMakerConversation {
   messages?: Message[];
@@ -352,7 +353,9 @@ function modelEndpoint(baseUrl: string): URL {
 
 const DEFAULT_CONTEXT_SIZE = 32_768;
 const PROPS_TIMEOUT_MS = 1_500;
-const contextSizeByBaseUrl = new Map<string, Promise<number>>();
+const PROPS_FAILURE_TTL_MS = 30_000;
+type ContextSizeLookup = { size: Promise<number>; retryAt?: number };
+const contextSizeByBaseUrl = new Map<string, ContextSizeLookup>();
 
 function contextPropsEndpoint(baseUrl: string): URL {
   const url = modelEndpoint(baseUrl);
@@ -361,39 +364,50 @@ function contextPropsEndpoint(baseUrl: string): URL {
   return url;
 }
 
-async function readContextSize(baseUrl: string, request: HarnessMakerRequest): Promise<number> {
+function readContextSize(baseUrl: string, request: HarnessMakerRequest, now: () => number): Promise<number> {
   const existing = contextSizeByBaseUrl.get(baseUrl);
-  if (existing) return existing;
-  const pending = (async () => {
-    const controller = new AbortController();
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<undefined>((resolve) => {
-      timeout = setTimeout(() => {
-        controller.abort();
-        resolve(undefined);
-      }, PROPS_TIMEOUT_MS);
-    });
-    try {
-      const props = request(contextPropsEndpoint(baseUrl), {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        signal: controller.signal,
-      }).then(async (response) => response.ok ? await response.json() as unknown : undefined)
-        .catch(() => undefined);
-      const value = await Promise.race([props, timedOut]);
-      if (!isObject(value)) return DEFAULT_CONTEXT_SIZE;
-      const defaultSettings = isObject(value.default_generation_settings) ? value.default_generation_settings : undefined;
-      const candidate = [defaultSettings?.n_ctx, value.n_ctx].find((entry) =>
-        typeof entry === "number" && Number.isFinite(entry) && entry > 0,
-      );
-      return typeof candidate === "number" ? Math.floor(candidate) : DEFAULT_CONTEXT_SIZE;
-    } finally {
-      if (timeout !== undefined) clearTimeout(timeout);
+  if (existing && (existing.retryAt === undefined || now() < existing.retryAt)) return existing.size;
+
+  const entry: ContextSizeLookup = {
+    size: fetchContextSize(baseUrl, request).then((size) => {
+      if (size !== undefined) return size;
+      entry.retryAt = now() + PROPS_FAILURE_TTL_MS;
+      return DEFAULT_CONTEXT_SIZE;
+    }),
+  };
+  contextSizeByBaseUrl.set(baseUrl, entry);
+  return entry.size;
+}
+
+async function fetchContextSize(baseUrl: string, request: HarnessMakerRequest): Promise<number | undefined> {
+  const controller = new AbortController();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<undefined>((resolve) => {
+    timeout = setTimeout(() => {
       controller.abort();
-    }
-  })().catch(() => DEFAULT_CONTEXT_SIZE);
-  contextSizeByBaseUrl.set(baseUrl, pending);
-  return pending;
+      resolve(undefined);
+    }, PROPS_TIMEOUT_MS);
+  });
+  try {
+    const props = request(contextPropsEndpoint(baseUrl), {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+      redirect: "error",
+    }).then(async (response) => response.ok ? await response.json() as unknown : undefined);
+    const value = await Promise.race([props, timedOut]);
+    if (!isObject(value)) return;
+    const defaultSettings = isObject(value.default_generation_settings) ? value.default_generation_settings : undefined;
+    const candidate = [defaultSettings?.n_ctx, value.n_ctx].find((entry) =>
+      typeof entry === "number" && Number.isFinite(entry) && entry >= 1,
+    );
+    return typeof candidate === "number" ? Math.floor(candidate) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
+    controller.abort();
+  }
 }
 
 function roundConversationMessage(round: number, stateCard: string | undefined, prompt: string): string {
@@ -900,11 +914,13 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
     const suppliedReadPages = canContinue
       ? previousConversation!.suppliedReadPages ?? new Map<string, Message>()
       : new Map<string, Message>();
+    const appendUserText = (content: string) => {
+      const last = messages.at(-1);
+      if (continuationEnabled && last?.role === "user") last.content += "\n\n" + content;
+      else messages.push({ role: "user", content });
+    };
     if (canContinue) {
-      messages.push({
-        role: "user",
-        content: roundConversationMessage(round, input.stateCard, input.conversationPrompt ?? input.prompt),
-      });
+      appendUserText(roundConversationMessage(round, input.stateCard, input.conversationPrompt ?? input.prompt));
       evidence.conversation = "continued";
     }
     if (continuationEnabled && previousConversation) {
@@ -912,7 +928,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       previousConversation.suppliedReadPages = suppliedReadPages;
       previousConversation.round = round;
     }
-    const contextSize = continuationEnabled ? await readContextSize(backend.base_url, request) : DEFAULT_CONTEXT_SIZE;
+    const contextSize = continuationEnabled ? await readContextSize(backend.base_url, request, clock) : DEFAULT_CONTEXT_SIZE;
     const pruneReadPages = () => {
       for (const [key, message] of suppliedReadPages) {
         if (!messages.includes(message)) suppliedReadPages.delete(key);
@@ -920,6 +936,11 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
     };
 
     if (input.profile) evidence.profile_id = input.profile.id;
+    let lastToolExchange: {
+      action: Message;
+      result: Message;
+      duplicatePage?: DuplicateReadPage;
+    } | undefined;
     let retryFirstAction = false;
     let truncatedActionCorrectionUsed = false;
     for (let step = 0; step < MAX_REQUESTS_PER_ROUND; step++) {
@@ -927,16 +948,15 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       if (workWindowClosed()) return finalizeForChecks();
       input.compactMessages?.(messages);
       pruneReadPages();
-      const requestAdditions: Message[] = [];
+      const requestNotes: string[] = [];
       if (step === MAX_REQUESTS_PER_ROUND - 1) {
-        requestAdditions.push({
-          role: "user",
-          content: input.audit
+        requestNotes.push(
+          input.audit
             ? `This is your last reply. ${AUDIT_FINISH} Do not call a tool.`
             : input.appRunsChecks
             ? 'This is your last reply. Return {"action":"finish","summary":"what you delivered and what remains open"}. Follow the requested report format. Do not call a tool.'
             : 'This is your last reply. Return {"action":"finish","summary":"what changed and what the sensors showed"}. Do not call a tool.',
-        });
+        );
       }
       // A diagnosed broken entry has concrete browser evidence and a file
       // inventory. Allow two targeted inspections, then use the next request
@@ -945,20 +965,27 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const format = repairDue
         ? responseFormat(tools.filter(tool => MUTATING_TOOLS.has(tool.definition.name)), input.audit)
         : normalFormat;
-      if (repairDue) requestAdditions.push({
-        role: "user",
-        content: "Act on the browser failure using the evidence already collected. Make a focused repair now, or finish with the exact blocker.",
-      });
-      messages.push(...requestAdditions);
-      if (continuationEnabled && promptTokenEstimate(messages) > contextSize * 0.7) {
-        const systemMessage = messages.find((message) => message.role === "system");
-        if (systemMessage) {
-          const roundPrompt = roundConversationMessage(round, input.stateCard, input.conversationPrompt ?? input.prompt);
-          const compactedPrompt = [roundPrompt, ...requestAdditions.map((message) => message.content)].filter(Boolean).join("\n\n");
-          messages.splice(0, messages.length, systemMessage, { role: "user", content: compactedPrompt });
-          suppliedReadPages.clear();
-          evidence.conversation = "compacted";
+      if (repairDue) requestNotes.push("Act on the browser failure using the evidence already collected. Make a focused repair now, or finish with the exact blocker.");
+      const noteCharacters = requestNotes.reduce((total, note) => total + note.length + 2, 0);
+      const system = messages[0];
+      if (continuationEnabled && system?.role === "system" &&
+          promptTokenEstimate(messages) + noteCharacters / 4 > contextSize * 0.7) {
+        const roundPrompt = roundConversationMessage(round, input.stateCard, input.conversationPrompt ?? input.prompt);
+        const compacted: Message[] = [
+          system, { role: "user", content: [roundPrompt, ...requestNotes].join("\n\n") },
+        ];
+        if (lastToolExchange) compacted.push(lastToolExchange.action, lastToolExchange.result);
+        messages.splice(0, messages.length, ...compacted);
+        pruneReadPages();
+        // A retained duplicate note needs the page itself once its earlier copy is dropped.
+        const duplicate = lastToolExchange?.duplicatePage;
+        if (lastToolExchange && duplicate && !suppliedReadPages.has(duplicate.key)) {
+          lastToolExchange.result.content = duplicate.fullContent;
+          suppliedReadPages.set(duplicate.key, lastToolExchange.result);
         }
+        evidence.conversation = "compacted";
+      } else {
+        for (const note of requestNotes) appendUserText(note);
       }
       const compactFirstAction = input.appRunsChecks === true && round === 1 && step === 0;
       const phase = retryFirstAction ? PHASES.planning : round === 1 && step === 0
@@ -1179,6 +1206,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       });
 
       const choice = completion.choices?.[0];
+      lastToolExchange = undefined;
       retryFirstAction = compactFirstAction && choice?.finish_reason === "length";
       const action = choice?.finish_reason === "stop" ? decodeAction(choice.message?.content) : undefined;
       const narrative = action ? finishNarrative(action, input.audit === true) : undefined;
@@ -1192,12 +1220,8 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         });
         return { ok: true, narrative };
       }
-      let actionMessageIndex: number | undefined;
-      if (action) {
-        messages.push({ role: "assistant", content: JSON.stringify(action) });
-        actionMessageIndex = messages.length - 1;
-      }
       if (action?.action !== "tool_call") {
+        if (action) messages.push({ role: "assistant", content: JSON.stringify(action) });
         evidence.invalid_replies++;
         await emitActivity({
           type: "failed_attempt", round, request: activityRequest.request, tool: "maker",
@@ -1205,14 +1229,16 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         });
         const boundedTruncationCorrection = !input.audit && choice?.finish_reason === "length" && !truncatedActionCorrectionUsed;
         if (boundedTruncationCorrection) truncatedActionCorrectionUsed = true;
-        messages.push({ role: "user", content: input.audit && action?.action === "finish"
+        appendUserText(input.audit && action?.action === "finish"
           ? `The findings report is incomplete. ${AUDIT_FINISH}`
           : boundedTruncationCorrection
             ? "The previous response hit the output limit before a complete action arrived; no tool was run and no file changed. If you were trying to write a large file, return a smaller runnable slice first, then add remaining behavior in later actions. Make one complete JSON action now; do not repeat the oversized payload."
-            : "No complete maker action was returned. Send one complete JSON action." });
+            : "No complete maker action was returned. Send one complete JSON action.");
         continue;
       }
 
+      // Snapshot the action before tool execution, then publish it with its result.
+      const actionMessage: Message = { role: "assistant", content: JSON.stringify(action) };
       evidence.tool_calls++;
       const tool = tools.find(({ definition }) => definition.name === action.tool);
       const name = tool?.definition.name ?? "unknown";
@@ -1288,11 +1314,14 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       }
       const browserFeedbackAvailable = Boolean(input.browserWriteFeedback) && /(?:^|\/)index\.html$/i.test(resultTarget ?? "");
       const writeReceipt = successfulLargeWriteReceipt(name, args, result, resultTarget, !browserFeedbackAvailable);
-      if (writeReceipt && actionMessageIndex !== undefined) {
-        messages[actionMessageIndex] = { role: "assistant", content: writeReceipt };
-      }
+      if (writeReceipt) actionMessage.content = writeReceipt;
+      const serializeResult = (output: string) => JSON.stringify({
+        tool_result: name, ok: result.ok,
+        output: compressToolOutput(output, { toolName: name, maxChars: MAKER_TOOL_OUTPUT_MAX_CHARS }),
+      });
       let modelToolOutput = result.output;
       let suppliedReadPageKey: string | undefined;
+      let duplicatePage: DuplicateReadPage | undefined;
       if (name === "read_file" && result.ok) {
         modelToolOutput = readFileContext(result.output, MAKER_TOOL_OUTPUT_MAX_CHARS);
         const page = readFilePageMetadata(modelToolOutput);
@@ -1303,6 +1332,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           const key = JSON.stringify([pagePath, page.from, page.to, result.range.sha256]);
           const previousResult = suppliedReadPages.get(key);
           if (previousResult && messages.includes(previousResult)) {
+            if (continuationEnabled) duplicatePage = { key, fullContent: serializeResult(modelToolOutput) };
             modelToolOutput = `Unchanged: you received lines ${page.from}-${page.to} of ${pagePath} (sha ${page.sha8}) earlier in this conversation.`;
           } else {
             suppliedReadPageKey = key;
@@ -1318,7 +1348,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         summary: boundedActivityText(toolActivitySummary(name, result, resultTarget, toolRefusal), 500),
       });
       signal.throwIfAborted();
+      const resultMessage: Message = { role: "user", content: serializeResult(modelToolOutput) };
       if (input.stopOnWriteDenial && !result.ok && result.errorCode && WRITE_DENIALS.has(result.errorCode) && MUTATING_TOOLS.has(name)) {
+        if (continuationEnabled) messages.push(actionMessage, resultMessage);
         const block: WriteBlock = {
           code: result.errorCode as WriteBlock["code"],
           path: boundedPath(result.path ?? (isObject(args) ? args.path : undefined)),
@@ -1334,10 +1366,8 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           writeBlock: block,
         };
       }
-      const resultMessage: Message = { role: "user", content: JSON.stringify({ tool_result: name, ok: result.ok,
-        output: compressToolOutput(modelToolOutput, { toolName: name, maxChars: MAKER_TOOL_OUTPUT_MAX_CHARS }),
-      }) };
-      messages.push(resultMessage);
+      messages.push(actionMessage, resultMessage);
+      lastToolExchange = { action: actionMessage, result: resultMessage, duplicatePage };
       if (suppliedReadPageKey) suppliedReadPages.set(suppliedReadPageKey, resultMessage);
 
       function refuse(reason: RefusalReason) {
