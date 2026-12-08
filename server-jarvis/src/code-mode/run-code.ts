@@ -8,6 +8,7 @@ export type { ToolInvoker } from "./ws-api";
 
 const DEFAULT_OUTPUT_MAX_CHARS = 6_000;
 const ERROR_MAX_CHARS = 1_000;
+const PATH_MAX_CHARS = 200;
 const TRUNCATED = "[run_code output truncated]";
 
 export interface RunCodeOptions {
@@ -19,27 +20,92 @@ export interface RunCodeOptions {
   outputMaxChars?: number;
 }
 
+interface RunCodeCall {
+  tool: string;
+  ok: boolean;
+  path?: string;
+}
+
 export interface RunCodeResult {
   ok: boolean;
   value?: unknown;
   error?: string;
-  calls: Array<{ tool: string; ok: boolean; path?: string }>;
+  calls: Array<RunCodeCall | { omitted: number }>;
   stopped_at?: number;
 }
 
-function boundedValue(value: unknown, maxChars: number): unknown {
-  const serialized = JSON.stringify(value);
-  if (serialized === undefined || serialized.length <= maxChars) return value;
-
-  // The preview is itself encoded as a JSON string in the result envelope.
+function fitJsonString(text: string, maxChars: number, marker = ""): string | undefined {
+  if (maxChars < 2) return undefined;
+  const suffix = marker.slice(0, maxChars - 2);
   let low = 0;
-  let high = Math.min(serialized.length, maxChars);
+  let high = Math.min(text.length, maxChars - 2 - suffix.length);
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
-    if (JSON.stringify(serialized.slice(0, mid) + TRUNCATED).length <= maxChars) low = mid;
+    if (JSON.stringify(text.slice(0, mid) + suffix).length <= maxChars) low = mid;
     else high = mid - 1;
   }
-  return serialized.slice(0, low) + TRUNCATED;
+  return text.slice(0, low) + suffix;
+}
+
+function summarizeCalls(calls: RunCodeCall[], maxChars: number): RunCodeResult["calls"] {
+  let charsWithTrailingComma = 2;
+  for (const call of calls) {
+    charsWithTrailingComma += JSON.stringify(call).length + 1;
+    if (charsWithTrailingComma > maxChars + 1) break;
+  }
+  if (charsWithTrailingComma <= maxChars + 1) return calls;
+  if (JSON.stringify([{ omitted: calls.length }]).length > maxChars) return [];
+
+  let head = 0;
+  let tail = calls.length;
+  let retainedChars = 2;
+  // Alternate ends so both the initial calls and the most recent effects are visible.
+  while (head + 1 < tail) {
+    let advanced = false;
+    for (const fromHead of [true, false]) {
+      const omitted = tail - head - 1;
+      if (omitted === 0) break;
+      const call = calls[fromHead ? head : tail - 1]!;
+      const chars = JSON.stringify(call).length + 1;
+      if (retainedChars + chars + JSON.stringify({ omitted }).length > maxChars) continue;
+      if (fromHead) head++;
+      else tail--;
+      retainedChars += chars;
+      advanced = true;
+    }
+    if (!advanced) break;
+  }
+  return [...calls.slice(0, head), { omitted: tail - head }, ...calls.slice(tail)];
+}
+
+function serializeResult(result: RunCodeResult & { calls: RunCodeCall[] }, maxChars: number): string {
+  const report: RunCodeResult = { ok: result.ok, calls: [] };
+  const remaining = () => maxChars - JSON.stringify(report).length;
+  const clippedMarker = () => {
+    const marker = fitJsonString("", maxChars, TRUNCATED);
+    return marker === undefined ? TRUNCATED.slice(0, maxChars) : JSON.stringify(marker);
+  };
+  if (remaining() < 0) return clippedMarker();
+
+  const stoppedAt = result.stopped_at;
+  if (stoppedAt !== undefined && remaining() >= ',"stopped_at":'.length + String(stoppedAt).length) {
+    report.stopped_at = stoppedAt;
+  }
+  if (result.error !== undefined) {
+    // Reserve room for the omission marker even when the error uses the rest of the budget.
+    const callMarkerChars = result.calls.length ? JSON.stringify({ omitted: result.calls.length }).length : 0;
+    report.error = fitJsonString(result.error.slice(0, ERROR_MAX_CHARS), remaining() - callMarkerChars - ',"error":'.length);
+  }
+  report.calls = summarizeCalls(result.calls, remaining() + 2);
+
+  const valueJson = JSON.stringify(result.value);
+  if (valueJson !== undefined) {
+    const valueChars = remaining() - ',"value":'.length;
+    if (valueJson.length <= valueChars) report.value = result.value;
+    else if (valueChars >= 3) report.value = fitJsonString(valueJson, valueChars, TRUNCATED);
+    else if (!report.calls.length && report.error === undefined && report.stopped_at === undefined) return clippedMarker();
+  }
+  return JSON.stringify(report);
 }
 
 function isArgumentObject(value: unknown): value is Record<string, unknown> {
@@ -54,6 +120,8 @@ export function createRunCodeTool(options: RunCodeOptions): {
   const outline = options.outline;
   if (outline) available.add("outline");
   const mutating = hasMutatingWsMethod(available);
+  const requestedMaxChars = options.outputMaxChars ?? DEFAULT_OUTPUT_MAX_CHARS;
+  const maxChars = Number.isFinite(requestedMaxChars) ? Math.max(0, Math.floor(requestedMaxChars)) : DEFAULT_OUTPUT_MAX_CHARS;
   const definition: ToolDefinition = {
     type: "function",
     function: {
@@ -77,15 +145,15 @@ export function createRunCodeTool(options: RunCodeOptions): {
   return {
     definition,
     async execute({ code }) {
-      const calls: RunCodeResult["calls"] = [];
+      const calls: RunCodeCall[] = [];
       if (typeof code !== "string") {
-        return { ok: false, output: JSON.stringify({ ok: false, error: "code must be a string", calls }) };
+        return { ok: false, output: serializeResult({ ok: false, error: "code must be a string", calls }, maxChars) };
       }
 
       const result = await runSandboxedScript(code, async (tool, [args, ...extra]) => {
         const path = isArgumentObject(args) && typeof args.path === "string" ? args.path : undefined;
-        const record: RunCodeResult["calls"][number] = { tool, ok: false };
-        if (path !== undefined) record.path = path;
+        const record: RunCodeCall = { tool, ok: false };
+        if (path !== undefined) record.path = path.slice(0, PATH_MAX_CHARS);
         const index = calls.push(record);
         const fail = (output: string) => ({ ok: false, message: `${tool}: ${output}`.slice(0, ERROR_MAX_CHARS), index });
 
@@ -110,14 +178,8 @@ export function createRunCodeTool(options: RunCodeOptions): {
         tag_guest_errors: true,
       });
 
-      const report: RunCodeResult = { ok: result.ok, calls };
-      if (result.ok) {
-        report.value = boundedValue(result.value, options.outputMaxChars ?? DEFAULT_OUTPUT_MAX_CHARS);
-      } else {
-        report.error = result.error;
-        if (result.error_tag !== undefined) report.stopped_at = result.error_tag;
-      }
-      return { ok: report.ok, output: JSON.stringify(report) };
+      const { ok, value, error, error_tag: stopped_at } = result;
+      return { ok, output: serializeResult({ ok, calls, value, error, stopped_at }, maxChars) };
     },
   };
 }

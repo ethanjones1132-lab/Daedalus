@@ -159,7 +159,8 @@ async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes
 
 self.onmessage = async ({ data }: MessageEvent<SandboxJob>) => {
   const result = await run(data);
-  // The parent terminates the worker on receipt, so close our port first.
+  // Close first so the parent's terminate() cannot interrupt port cleanup and keep Bun tests alive.
+  // send uses self.postMessage, so it can still deliver the result after this port closes.
   data.port.close();
   send({ kind: "result", result });
 };

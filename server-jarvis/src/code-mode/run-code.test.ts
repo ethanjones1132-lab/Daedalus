@@ -18,12 +18,16 @@ function setup(
     },
     ...options,
   });
+  async function execute(code: string) {
+    expiresAt = Date.now() + 3_000;
+    return tool.execute({ code });
+  }
   return {
     tool,
     invoked,
+    execute,
     async run(code: string): Promise<RunCodeResult> {
-      expiresAt = Date.now() + 3_000;
-      const result = await tool.execute({ code });
+      const result = await execute(code);
       const parsed: RunCodeResult = JSON.parse(result.output);
       expect(result.ok).toBe(parsed.ok);
       return parsed;
@@ -58,6 +62,17 @@ test("a read-only available set exposes no write methods", async () => {
   expect(tool.definition.capability).toMatchObject({ class: "read", read_only_profile: true });
 });
 
+test("an available sensor check makes run_code ineligible for read-only execution", () => {
+  const { tool } = setup(["read_file", "grep", "run_sensors"]);
+  expect(tool.definition.capability).toMatchObject({ class: "write", read_only_profile: false });
+});
+
+test("outline is absent unless the caller supplies the outline callback", async () => {
+  const { run, tool } = setup([...CODE_MODE_TOOLS, "outline"]);
+  expect(await run("typeof ws.outline")).toEqual({ ok: true, value: "undefined", calls: [] });
+  expect(tool.definition.function.description).not.toContain("ws.outline");
+});
+
 test("a throw after two edits reports both effects and stopped_at 3", async () => {
   const files = new Map([["a.ts", "a"], ["b.ts", "b"], ["c.ts", "c"]]);
   const { run, invoked, tool } = setup(["edit_file"], async (_name, args) => {
@@ -87,14 +102,12 @@ test("a throw after two edits reports both effects and stopped_at 3", async () =
 test("every call goes through invoke", async () => {
   const { run, invoked } = setup(["read_file", "shell_execute"]);
   const result = await run(`
-    const globals = [typeof fetch, typeof require, typeof Bun, typeof process, typeof Deno, typeof fs, typeof readFile];
-    try { globalThis.__proto__ = { ambient: true }; } catch {}
     try { host.call("shell_execute", {}); } catch {}
     try { host.call("write_file", { path: "notes.txt", content: "no" }); } catch {}
-    return [...globals, typeof globalThis.__proto__, typeof globalThis.ambient, ws.read("notes.txt")];
+    return ws.read("notes.txt");
   `);
   expect(result.ok).toBe(true);
-  expect(result.value).toEqual([...Array(9).fill("undefined"), "read_file output"]);
+  expect(result.value).toBe("read_file output");
   expect(invoked).toEqual([{ name: "read_file", args: { path: "notes.txt" } }]);
   expect(result.calls).toEqual([
     { tool: "shell_execute", ok: false },
@@ -104,14 +117,35 @@ test("every call goes through invoke", async () => {
   expect(result).not.toHaveProperty("stopped_at");
 });
 
-test("output over 6,000 characters is truncated with the marker", async () => {
+test("scripts see only standard JavaScript globals and the code mode bindings", async () => {
   const { run } = setup([]);
-  const result = await run('return { text: "x".repeat(6_001) };');
+  const allowed = new Set(`
+    globalThis Infinity NaN undefined eval isFinite isNaN parseFloat parseInt
+    decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape
+    Object Function Boolean Symbol Error AggregateError EvalError RangeError ReferenceError
+    SyntaxError TypeError URIError Number BigInt Math Date String RegExp Array
+    Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array
+    BigInt64Array BigUint64Array Float16Array Float32Array Float64Array Map Set WeakMap WeakSet
+    ArrayBuffer SharedArrayBuffer DataView Atomics JSON WeakRef FinalizationRegistry
+    Promise Reflect Proxy Intl Iterator DisposableStack AsyncDisposableStack SuppressedError
+    host ws WsError
+  `.trim().split(/\s+/));
+  const result = await run("return Reflect.ownKeys(globalThis);");
+  expect(result.ok).toBe(true);
+  const names = result.value as string[];
+  expect(names.filter((name) => !allowed.has(name))).toEqual([]);
+  expect(names).toEqual(expect.arrayContaining(["Object", "host", "ws", "WsError"]));
+});
+
+test("output over 6,000 characters is truncated with the marker", async () => {
+  const { execute } = setup([]);
+  const response = await execute('return { text: "x".repeat(6_001) };');
+  const result = JSON.parse(response.output);
   expect(result.ok).toBe(true);
   expect(typeof result.value).toBe("string");
   expect(String(result.value)).toStartWith('{"text":"');
   expect(String(result.value)).toEndWith("[run_code output truncated]");
-  expect(JSON.stringify(result.value).length).toBeLessThanOrEqual(6_000);
+  expect(response.output.length).toBeLessThanOrEqual(6_000);
   expect(result.calls).toEqual([]);
 });
 
@@ -172,8 +206,8 @@ test("the remaining methods use canonical tool arguments and the supplied outlin
 
 test("a caught WsError exposes its name and a later script error has no stopped_at", async () => {
   const { run } = setup(["read_file"], async () => ({ ok: false, output: "missing" }));
-  expect(await run('try { ws.read("a"); } catch (e) { [e.name, e.message]; }')).toEqual({
-    ok: true, value: ["WsError", "read_file: missing"], calls: [{ tool: "read_file", ok: false, path: "a" }],
+  expect(await run('try { ws.read("a"); } catch (e) { [e instanceof WsError, e.name, e.message]; }')).toEqual({
+    ok: true, value: [true, "WsError", "read_file: missing"], calls: [{ tool: "read_file", ok: false, path: "a" }],
   });
   expect(await run('try { ws.read("a"); } catch (e) { throw new Error(e.message); }')).toEqual({
     ok: false, error: "read_file: missing", calls: [{ tool: "read_file", ok: false, path: "a" }],
@@ -196,8 +230,52 @@ test("rethrowing the first of two identical tool failures reports the first call
 });
 
 test("a custom output cap accounts for JSON escaping", async () => {
-  const { run } = setup([], undefined, { outputMaxChars: 65 });
-  const result = await run('return String.fromCharCode(34).repeat(50);');
+  const { execute } = setup([], undefined, { outputMaxChars: 65 });
+  const response = await execute('return String.fromCharCode(34).repeat(50);');
+  const result = JSON.parse(response.output);
   expect(String(result.value)).toEndWith("[run_code output truncated]");
-  expect(JSON.stringify(result.value).length).toBeLessThanOrEqual(65);
+  expect(response.output.length).toBeLessThanOrEqual(65);
+});
+
+test("a 5,000-read script fits its whole result and keeps both ends of the call log", async () => {
+  const { execute, invoked } = setup(["read_file"], undefined, { outputMaxChars: 1_000 });
+  const response = await execute(`
+    for (let i = 0; i < 5_000; i++) ws.read(i + ":" + "x".repeat(201));
+    return "done";
+  `);
+  expect(response.ok).toBe(true);
+  expect(invoked).toHaveLength(5_000);
+  expect(invoked.at(-1)?.args.path).toBe("4999:" + "x".repeat(201));
+  expect(response.output.length).toBeLessThanOrEqual(1_000);
+  const result: RunCodeResult = JSON.parse(response.output);
+  const retained = result.calls.filter((entry) => "path" in entry);
+  expect(retained.every(({ path }) => typeof path === "string" && path.length <= 200)).toBe(true);
+  expect(result.calls[0]).toEqual({ tool: "read_file", ok: true, path: "0:" + "x".repeat(198) });
+  expect(result.calls.at(-1)).toEqual({ tool: "read_file", ok: true, path: "4999:" + "x".repeat(195) });
+  expect(result.calls.filter((entry) => "omitted" in entry)).toEqual([{ omitted: 5_000 - retained.length }]);
+});
+
+test("ordinary script errors are capped within the whole result budget", async () => {
+  const script = 'throw new Error("x".repeat(2_000));';
+  const ordinary = await setup([]).run(script);
+  expect(ordinary.error).toBe("x".repeat(1_000));
+  const response = await setup([], undefined, { outputMaxChars: 65 }).execute(script);
+  expect(response.ok).toBe(false);
+  expect(response.output.length).toBeLessThanOrEqual(65);
+  expect(JSON.parse(response.output).error).toMatch(/^x+$/);
+});
+
+test("a budget smaller than the marker emits a clipped marker within the cap", async () => {
+  const { execute } = setup([], undefined, { outputMaxChars: 16 });
+  const response = await execute('return "x".repeat(100);');
+  expect(response.ok).toBe(true);
+  expect(response.output.length).toBeLessThanOrEqual(16);
+  expect(JSON.parse(response.output)).toBe("[run_code outp");
+});
+
+test("a cap that can hold the result but only part of the marker clips the marker in place", async () => {
+  const { execute } = setup([], undefined, { outputMaxChars: 37 });
+  const response = await execute('return "x".repeat(100);');
+  expect(response.output.length).toBeLessThanOrEqual(37);
+  expect(JSON.parse(response.output)).toEqual({ ok: true, calls: [], value: "[run" });
 });

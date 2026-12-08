@@ -29,7 +29,7 @@ const methods = {
     args: "({ mode, staged, maxFiles } = {}) => ({ mode, staged, max_files: maxFiles })",
   },
   gitLog: { tool: "git_log", signature: "{ limit?, path? }?", args: "({ limit, path } = {}) => ({ limit, path })" },
-  check: { tool: "run_sensors", signature: "", args: "() => ({})" },
+  check: { tool: "run_sensors", mutating: true, signature: "", args: "() => ({})" },
   outline: { tool: "outline", signature: "path", args: "path => ({ path })" },
 } as const;
 
@@ -68,9 +68,14 @@ export function buildWsPrelude(available: ReadonlySet<string>, _helpers: HelperS
     };
     const ws = Object.create(null);
     ${wrappers.join("\n    ")}
+    // QuickJS installs these globals in addition to the ECMAScript builtins.
+    for (const name of ["InternalError", "queueMicrotask", "DOMException", "btoa", "atob", "performance"]) {
+      delete globalThis[name];
+    }
+    delete globalThis[Symbol.toStringTag];
     Object.defineProperties(globalThis, {
       ws: { value: Object.freeze(ws) },
-      ["__proto__"]: { value: undefined },
+      WsError: { value: WsError },
     });
     return failureIndex;
   })();`;
