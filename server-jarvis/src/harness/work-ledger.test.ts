@@ -37,6 +37,8 @@ function budget() {
   return { segmentsLeft: 4, segmentMsLeft: 180_000, sessionMsLeft: 720_000, attachmentsLeft: 2 };
 }
 
+const audienceCaps = [["maker", 10_000], ["selector", 6_000], ["review", 6_000]] as const;
+
 test("creates a version 2 ledger and labels its current boundary", () => {
   const ledger = makeLedger();
   expect(ledger).toEqual({
@@ -78,6 +80,18 @@ test("recordWrite invalidates seen ranges at the old hash", () => {
   expect(read.files[0]?.seen).toHaveLength(1);
 });
 
+test("an identical-content write preserves the current read", () => {
+  const path = "src/parser.ts";
+  const text = Array(40).fill("// parser").join("\n");
+  const observed = observeFile(frozen(makeLedger()), { path, text });
+  const read = recordRead(frozen(observed), { path, sha256: sha256(text), from: 1, to: 40 });
+  const written = recordWrite(frozen(read), { path, text });
+
+  expect(written.files[0]?.seen).toEqual(read.files[0]?.seen);
+  expect(renderStateCard(frozen(written), { audience: "maker", budget: budget() }))
+    .toContain("You last saw lines 1-40 at this version");
+});
+
 test("observeFile with a new hash and no write marks changedOutside", () => {
   const first = "function first() {}";
   const second = "function second() {}";
@@ -88,8 +102,42 @@ test("observeFile with a new hash and no write marks changedOutside", () => {
   const changed = observeFile(frozen(read), { path: "src/parser.ts", text: second });
 
   expect(changed.files[0]?.changedOutside).toBe(true);
-  expect(changed.files[0]?.seen).toEqual(read.files[0]?.seen);
+  expect(changed.files[0]?.seen).toEqual([]);
   expect(changed.files[0]?.sha256).toBe(sha256(second));
+});
+
+test("the state card shows only reads of the current file version", () => {
+  const path = "src/parser.ts";
+  const textA = "// A";
+  const textB = "// B";
+  const textC = "// C";
+  const card = (ledger: WorkLedger) => renderStateCard(frozen(ledger), { audience: "maker", budget: budget() });
+  const observed = observeFile(frozen(makeLedger()), { path, text: textA });
+  const readA = recordRead(frozen(observed), { path, sha256: sha256(textA), from: 1, to: 1 });
+  const changed = observeFile(frozen(readA), { path, text: textB });
+  expect(card(changed)).not.toContain("You last saw");
+
+  const written = recordWrite(frozen(changed), { path, text: textC });
+  expect(written.files[0]?.seen).toEqual([]);
+  expect(card(written)).not.toContain("You last saw");
+
+  const delayedReadA = recordRead(frozen(written), { path, sha256: sha256(textA), from: 1, to: 1 });
+  expect(card(delayedReadA)).not.toContain("You last saw");
+  const readC = recordRead(frozen(delayedReadA), { path, sha256: sha256(textC), from: 1, to: 1 });
+  expect(card(readC).match(/You last saw lines 1-1 at this version/g)).toHaveLength(1);
+});
+
+test("a changed hash retains only reads that already match the new version", () => {
+  const path = "src/parser.ts";
+  const observed = observeFile(frozen(makeLedger()), { path, text: "// A" });
+  const readA = recordRead(frozen(observed), { path, sha256: sha256("// A"), from: 1, to: 1 });
+  const readB = recordRead(frozen(readA), { path, sha256: sha256("// B"), from: 1, to: 1 });
+  const readC = recordRead(frozen(readB), { path, sha256: sha256("// C"), from: 1, to: 1 });
+
+  expect(observeFile(frozen(readC), { path, text: "// B" }).files[0]?.seen.map((range) => range.sha256))
+    .toEqual([sha256("// B")]);
+  expect(recordWrite(frozen(readC), { path, text: "// B" }).files[0]?.seen.map((range) => range.sha256))
+    .toEqual([sha256("// B")]);
 });
 
 test("counts editor lines including a final unterminated line", () => {
@@ -193,6 +241,7 @@ test("renderStateCard maker audience matches the golden card", () => {
   ledger = observeFile(frozen(ledger), { path: "src/parse.ts", text: oldText });
   ledger = recordRead(frozen(ledger), { path: "src/parse.ts", sha256: sha256(oldText), from: 1, to: 1 });
   ledger = observeFile(frozen(ledger), { path: "src/parse.ts", text: currentText });
+  ledger = recordRead(frozen(ledger), { path: "src/parse.ts", sha256: sha256(currentText), from: 1, to: 1 });
   ledger = recordFailedAttempt(frozen(ledger), { tool: "bun", path: "src/parse.ts", reason: "typecheck failed" });
   ledger = recordCheck(frozen(ledger), { id: "R2", outcome: "fail", excerpt: "type mismatch", fingerprint: "fp-2" });
   ledger = recordBlocker(frozen(ledger), { kind: "approval_denied", detail: "Needs approval" });
@@ -207,7 +256,8 @@ Requirements:
   R3 Errors include a useful message . UNVERIFIED
 Files you have worked on (current version):
   src/parse.ts  1 lines  faa1171e  outline: function parse L1-1
-    You last saw lines 1-1 at this version (s2·a1·r3).   | Changed outside this run since you read it.
+    You last saw lines 1-1 at this version (s2·a1·r3).
+    Changed outside this run.
 Tried and failed: bun src/parse.ts (typecheck failed, 1x)
 Checks: R2 fail type mismatch
 Blocked by: approval_denied: Needs approval
@@ -275,6 +325,55 @@ test("renderStateCard labels model text as the model's", () => {
 
   expect(card).toContain("Last report (yours, s1·a1·r1): \"Done D1: created the API\"");
   expect(card).toContain("Next (yours): Run the focused checks");
+});
+
+test("renderStateCard bounds unresolved requirements, blockers and the escaped report", () => {
+  let ledger = setRequirements(frozen(makeLedger()), Array.from({ length: 60 }, (_, index) => ({
+    id: `R${index + 1}`, text: "R".repeat(200), state: "open", evidence: null,
+  })));
+  for (let index = 1; index <= 20; index += 1) {
+    ledger = recordBlocker(frozen(ledger), { kind: "tool_unavailable", detail: `blocker-${index}` });
+  }
+  ledger = applyMakerReport(frozen(ledger), '"'.repeat(5_000));
+  ledger = setModelNext(frozen(ledger), "Fix the latest failure");
+  ledger = recordCheck(frozen(ledger), { id: "latest", outcome: "fail", excerpt: "latest failure", fingerprint: null });
+
+  for (const [audience, cap] of audienceCaps) {
+    const card = renderStateCard(frozen(ledger), { audience, budget: budget() });
+    const lines = card.split("\n");
+    expect(card.length).toBeLessThanOrEqual(cap);
+    expect(lines.at(-1)?.startsWith("Budget:")).toBe(true);
+    expect(lines.filter((line) => /^  R\d+ /.test(line))).toHaveLength(12);
+    const overflow = lines.find((line) => line.includes("more open requirements"));
+    expect(overflow?.trim()).toMatch(/^…and 48 more open requirements \(R13, R14, .*\)$/);
+    expect(overflow!.length).toBeLessThanOrEqual(200);
+    expect(lines.filter((line) => line.includes("tool_unavailable: blocker-")).map((line) => line.split("blocker-")[1]))
+      .toEqual(["16", "17", "18", "19", "20"]);
+    const report = lines.find((line) => line.startsWith("Last report"))!.split(': "')[1]!.slice(0, -1);
+    expect(report.length).toBeLessThanOrEqual(800);
+    expect(report).toEndWith("…");
+    expect(card).toContain("Next (yours): Fix the latest failure");
+    expect(card).toContain("Checks: latest fail latest failure");
+  }
+});
+
+test("renderStateCard hard truncation preserves the open summary, failure, next step and final budget", () => {
+  let ledger = setRequirements(frozen(makeLedger()), Array.from({ length: 13 }, (_, index) => ({
+    id: `R${index + 1}`, text: "R".repeat(1_000), state: "unverified", evidence: null,
+  })));
+  ledger = recordCheck(frozen(ledger), { id: "latest", outcome: "fail", excerpt: "latest failure", fingerprint: null });
+  ledger = setModelNext(frozen(ledger), "Fix the latest failure");
+
+  for (const [audience, cap] of audienceCaps) {
+    const card = renderStateCard(frozen(ledger), { audience, budget: budget() });
+    const lines = card.split("\n");
+    expect(card.length).toBeLessThanOrEqual(cap);
+    expect(lines.at(-2)).toBe("[state card truncated]");
+    expect(lines.at(-1)?.startsWith("Budget:")).toBe(true);
+    expect(card).toContain("…and 1 more open requirements (R13)");
+    expect(card).toContain("Next (yours): Fix the latest failure");
+    expect(card).toContain("Checks: latest fail latest failure");
+  }
 });
 
 test("renderStateCard caps objective, report, evidence and failure excerpts", () => {

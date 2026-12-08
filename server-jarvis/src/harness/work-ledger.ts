@@ -130,10 +130,12 @@ function oneLine(value: string): string {
   return value.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
+function ellipsize(value: string, limit: number): string {
+  return value.length <= limit ? value : `${value.slice(0, limit - 1)}…`;
+}
+
 function capped(value: string, limit: number): string {
-  const text = oneLine(value);
-  if (text.length <= limit) return text;
-  return `${text.slice(0, Math.max(0, limit - 1))}…`;
+  return ellipsize(oneLine(value), limit);
 }
 
 function lineCountMinutes(milliseconds: number): number {
@@ -170,13 +172,14 @@ export function boundaryLabel(ledger: WorkLedger): string {
 export function observeFile(ledger: WorkLedger, input: { path: string; text: string }): WorkLedger {
   const next = cloneLedger(ledger);
   const hash = sha256(input.text);
-  const existing = findFile(next, input.path);
   const file = ensureFile(next, input.path, hash);
-  const sawNewExternalVersion = Boolean(existing && existing.sha256 !== hash);
+  if (file.sha256 !== hash) {
+    file.seen = file.seen.filter((range) => range.sha256 === hash);
+    file.changedOutside = true;
+  }
   file.lines = editorLineCount(input.text);
   file.sha256 = hash;
   file.outline = outlineFile(input.path, input.text);
-  file.changedOutside = file.changedOutside || sawNewExternalVersion;
   return next;
 }
 
@@ -193,9 +196,8 @@ export function recordRead(ledger: WorkLedger, input: { path: string; sha256: st
 export function recordWrite(ledger: WorkLedger, input: { path: string; text: string }): WorkLedger {
   const next = cloneLedger(ledger);
   const hash = sha256(input.text);
-  const prior = findFile(next, input.path);
   const file = ensureFile(next, input.path, hash);
-  if (prior) file.seen = file.seen.filter((range) => range.sha256 !== prior.sha256);
+  if (file.sha256 !== hash) file.seen = file.seen.filter((range) => range.sha256 === hash);
   file.lines = editorLineCount(input.text);
   file.sha256 = hash;
   file.outline = outlineFile(input.path, input.text);
@@ -298,6 +300,32 @@ function requirementLine(ledger: WorkLedger, requirement: LedgerRequirement): st
   return `  ${oneLine(requirement.id)} ${oneLine(requirement.text)} . UNVERIFIED${evidence}`;
 }
 
+interface CardLine {
+  text: string;
+  keep?: boolean;
+}
+
+function requirementLines(ledger: WorkLedger): CardLine[] {
+  if (ledger.requirements.length === 0) return [];
+  const lines: CardLine[] = [{ text: "Requirements:", keep: true }];
+  const omitted: string[] = [];
+  let unresolved = 0;
+  for (const requirement of ledger.requirements) {
+    const open = requirement.state !== "verified";
+    if (open && ++unresolved > 12) {
+      omitted.push(oneLine(requirement.id));
+    } else {
+      lines.push({ text: requirementLine(ledger, requirement), keep: open });
+    }
+  }
+  if (omitted.length > 0) {
+    const prefix = `  …and ${omitted.length} more open requirements (`;
+    const ids = ellipsize(omitted.join(", "), 200 - prefix.length - 1);
+    lines.push({ text: `${prefix}${ids})`, keep: true });
+  }
+  return lines;
+}
+
 function fileLines(file: LedgerFile, audience: "maker" | "selector" | "review", keepUntouchedOutlines: boolean): string[] {
   const lines: string[] = [];
   const includeOutline = audience === "maker" && (keepUntouchedOutlines || file.written);
@@ -307,18 +335,21 @@ function fileLines(file: LedgerFile, audience: "maker" | "selector" | "review", 
   lines.push(`  ${oneLine(file.path)}  ${file.lines} lines  ${file.sha256.slice(0, 8)}${outline}`);
   if (audience === "maker") {
     for (const seen of file.seen) {
-      const changed = file.changedOutside ? "   | Changed outside this run since you read it." : "";
-      lines.push(`    You last saw lines ${seen.from}-${seen.to} at this version (${oneLine(seen.boundary)}).${changed}`);
+      if (seen.sha256 === file.sha256) {
+        lines.push(`    You last saw lines ${seen.from}-${seen.to} at this version (${oneLine(seen.boundary)}).`);
+      }
     }
+    if (file.changedOutside) lines.push("    Changed outside this run.");
   }
   return lines;
 }
 
-function checkLines(ledger: WorkLedger, compressOlderGreen: boolean): string[] {
+function checkLines(ledger: WorkLedger, compressOlderGreen: boolean): CardLine[] {
   if (ledger.checks.length === 0) return [];
   const checks = ledger.checks;
   const latestGreen = checks.findLastIndex((check) => check.outcome === "pass");
-  const lines: string[] = [];
+  const latestFailure = checks.findLastIndex((check) => check.outcome === "fail");
+  const lines: CardLine[] = [];
   let collapsed = 0;
   for (let index = 0; index < checks.length; index += 1) {
     const check = checks[index]!;
@@ -327,36 +358,41 @@ function checkLines(ledger: WorkLedger, compressOlderGreen: boolean): string[] {
       continue;
     }
     const excerpt = capped(check.excerpt, 200);
-    lines.push(`${check.id} ${check.outcome}${excerpt ? ` ${excerpt}` : ""}`);
+    lines.push({
+      text: `${oneLine(check.id)} ${check.outcome}${excerpt ? ` ${excerpt}` : ""}`,
+      keep: index === latestFailure,
+    });
   }
   if (collapsed > 0) {
     const firstGreen = checks.findIndex((check, index) => check.outcome === "pass" && index !== latestGreen);
-    lines.splice(Math.min(firstGreen, lines.length), 0, `${collapsed} older passing checks collapsed`);
+    lines.splice(Math.min(firstGreen, lines.length), 0, { text: `${collapsed} older passing checks collapsed` });
   }
-  return lines.map((line, index) => `${index === 0 ? "Checks: " : "  "}${line}`);
+  return lines.map(({ text, keep }, index) => ({ text: `${index === 0 ? "Checks: " : "  "}${text}`, keep }));
 }
 
-function attemptLines(ledger: WorkLedger, keepLatestOnly: boolean): string[] {
+function attemptLines(ledger: WorkLedger, keepLatestOnly: boolean): CardLine[] {
   if (ledger.failedAttempts.length === 0) return [];
   const attempts = keepLatestOnly ? ledger.failedAttempts.slice(-1) : ledger.failedAttempts;
   return attempts.map((attempt, index) => {
     const path = attempt.path ? ` ${oneLine(attempt.path)}` : "";
     const line = `${oneLine(attempt.tool)}${path} (${capped(attempt.reason, 200)}, ${attempt.count}x)`;
-    return `${index === 0 ? "Tried and failed: " : "  "}${line}`;
+    return {
+      text: `${index === 0 ? "Tried and failed: " : "  "}${line}`,
+      keep: index === attempts.length - 1,
+    };
   });
 }
 
-function blockerLines(ledger: WorkLedger): string[] {
-  return ledger.blockers.map((blocker, index) => {
+function blockerLines(ledger: WorkLedger): CardLine[] {
+  return ledger.blockers.slice(-5).map((blocker, index) => {
     const line = `${blocker.kind}: ${oneLine(blocker.detail)}`;
-    return `${index === 0 ? "Blocked by: " : "  "}${line}`;
+    return { text: `${index === 0 ? "Blocked by: " : "  "}${line}` };
   });
 }
 
 function renderLines(
   ledger: WorkLedger,
   audience: "maker" | "selector" | "review",
-  budget: StateCardBudget,
   opts: {
     compressOlderGreen: boolean;
     keepUntouchedOutlines: boolean;
@@ -364,32 +400,55 @@ function renderLines(
     visibleFiles: LedgerFile[];
     hiddenFiles: number;
   },
-): string[] {
-  const lines = [`Objective: ${capped(ledger.objective, 600)}`];
-  if (ledger.requirements.length > 0) {
-    lines.push("Requirements:", ...ledger.requirements.map((requirement) => requirementLine(ledger, requirement)));
-  }
+): CardLine[] {
+  const lines: CardLine[] = [{ text: `Objective: ${capped(ledger.objective, 600)}`, keep: true }];
+  for (const line of requirementLines(ledger)) lines.push(line);
   if (ledger.files.length > 0) {
-    lines.push("Files you have worked on (current version):");
-    for (const file of opts.visibleFiles) lines.push(...fileLines(file, audience, opts.keepUntouchedOutlines));
-    if (opts.hiddenFiles > 0) lines.push(`  and ${opts.hiddenFiles} more`);
+    lines.push({ text: "Files you have worked on (current version):" });
+    for (const file of opts.visibleFiles) {
+      for (const text of fileLines(file, audience, opts.keepUntouchedOutlines)) lines.push({ text });
+    }
+    if (opts.hiddenFiles > 0) lines.push({ text: `  and ${opts.hiddenFiles} more` });
   }
-  lines.push(...attemptLines(ledger, opts.keepLatestAttemptOnly));
-  lines.push(...checkLines(ledger, opts.compressOlderGreen));
-  lines.push(...blockerLines(ledger));
+  for (const line of attemptLines(ledger, opts.keepLatestAttemptOnly)) lines.push(line);
+  for (const line of checkLines(ledger, opts.compressOlderGreen)) lines.push(line);
+  for (const line of blockerLines(ledger)) lines.push(line);
   if (ledger.lastReport?.trim()) {
-    const escaped = capped(ledger.lastReport, 800).replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
-    lines.push(`Last report (yours, ${boundaryLabel(ledger)}): "${escaped}"`);
+    const escaped = oneLine(ledger.lastReport).replace(/[\\"]/g, "\\$&");
+    lines.push({ text: `Last report (yours, ${boundaryLabel(ledger)}): "${ellipsize(escaped, 800)}"` });
   }
-  if (ledger.nextAction?.trim()) lines.push(`Next (yours): ${oneLine(ledger.nextAction)}`);
-  const attachmentBudget = budget.attachmentsLeft === undefined ? "" : ` · ${budget.attachmentsLeft} attachments left`;
-  lines.push(`Budget: segment ${ledger.segment} · ${budget.segmentsLeft} segments left · ${lineCountMinutes(budget.segmentMsLeft)} min left in segment · ${lineCountMinutes(budget.sessionMsLeft)} min left in session${attachmentBudget}`);
+  if (ledger.nextAction?.trim()) {
+    lines.push({ text: `Next (yours): ${oneLine(ledger.nextAction)}`, keep: true });
+  }
   return lines;
+}
+
+function truncateCard(lines: CardLine[], budget: string, cap: number): string {
+  const tail = `[state card truncated]\n${budget}`;
+  const available = cap - tail.length;
+  const kept = lines.filter((line) => line.keep);
+  const keptLength = kept.reduce((length, { text }) => length + text.length + 1, 0);
+  // Reserve space for unresolved work, the latest failures, and the next step before cutting the rest.
+  const limit = keptLength <= available ? Infinity : Math.floor(available / kept.length) - 1;
+  let spare = available - kept.reduce((length, { text }) => length + Math.min(text.length, limit) + 1, 0);
+  const body: string[] = [];
+  for (const { text, keep } of lines) {
+    if (keep) {
+      body.push(ellipsize(text, limit));
+    } else if (spare > 1) {
+      const fitted = ellipsize(text, spare - 1);
+      body.push(fitted);
+      spare -= fitted.length + 1;
+    }
+  }
+  return [...body, tail].join("\n");
 }
 
 export function renderStateCard(ledger: WorkLedger, options: { audience: "maker" | "selector" | "review"; budget: StateCardBudget }): string {
   const { audience, budget } = options;
   const cap = STATE_CARD_CAPS[audience];
+  const attachmentBudget = budget.attachmentsLeft === undefined ? "" : ` · ${budget.attachmentsLeft} attachments left`;
+  const budgetLine = `Budget: segment ${ledger.segment} · ${budget.segmentsLeft} segments left · ${lineCountMinutes(budget.segmentMsLeft)} min left in segment · ${lineCountMinutes(budget.sessionMsLeft)} min left in session${attachmentBudget}`;
   const opts = {
     compressOlderGreen: false,
     keepUntouchedOutlines: true,
@@ -397,26 +456,28 @@ export function renderStateCard(ledger: WorkLedger, options: { audience: "maker"
     visibleFiles: [...ledger.files],
     hiddenFiles: 0,
   };
-  let lines = renderLines(ledger, audience, budget, opts);
-  if (lines.join("\n").length > cap) {
+  let lines = renderLines(ledger, audience, opts);
+  const overCap = () => lines.reduce((length, { text }) => length + text.length + 1, budgetLine.length) > cap;
+  if (overCap()) {
     opts.compressOlderGreen = true;
-    lines = renderLines(ledger, audience, budget, opts);
+    lines = renderLines(ledger, audience, opts);
   }
-  if (lines.join("\n").length > cap && audience === "maker") {
+  if (overCap() && audience === "maker") {
     opts.keepUntouchedOutlines = false;
-    lines = renderLines(ledger, audience, budget, opts);
+    lines = renderLines(ledger, audience, opts);
   }
-  if (lines.join("\n").length > cap) {
+  if (overCap()) {
     opts.keepLatestAttemptOnly = true;
-    lines = renderLines(ledger, audience, budget, opts);
+    lines = renderLines(ledger, audience, opts);
   }
-  while (lines.join("\n").length > cap && opts.visibleFiles.length > 0) {
+  while (overCap() && opts.visibleFiles.length > 0) {
     // Drop older, untouched files before written files; among equal priority, retain newer paths.
     let removable = opts.visibleFiles.findIndex((file) => !file.written);
     if (removable < 0) removable = 0;
     opts.visibleFiles = opts.visibleFiles.filter((_file, index) => index !== removable);
     opts.hiddenFiles += 1;
-    lines = renderLines(ledger, audience, budget, opts);
+    lines = renderLines(ledger, audience, opts);
   }
-  return lines.join("\n");
+  if (overCap()) return truncateCard(lines, budgetLine, cap);
+  return [...lines.map(({ text }) => text), budgetLine].join("\n");
 }
