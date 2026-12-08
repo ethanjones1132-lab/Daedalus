@@ -181,6 +181,29 @@ function isPlanFileRequest(text: string): boolean {
   return planStart !== undefined && PLAN_FILE_DESTINATION.test(text.slice(planStart.length));
 }
 
+/** A prose-only plan may close without writes. Classifier hints are not authority. */
+export function isPlanningOnlyRequest(message: string): boolean {
+  const text = message.trim();
+  if (!/\bplan\b/i.test(text) || isDirectConversation(text)) return false;
+
+  // Check targets on the original request, before considering plan verb exceptions.
+  if (/\b(?:workspace|project|repo|repository|file)\b/i.test(text) || PLAN_FILE_DESTINATION.test(text)) return false;
+  const references = text.matchAll(/(?:[A-Za-z]:[\\/][^\s"'`]+|\.{1,2}[\\/][^\s"'`]+|[\\/][\w.-]+|[\w.-]+(?:[\\/][\w.-]+)+[\\/]?|[\w-]+\.[a-z][\w-]*)/gi);
+  for (const reference of references) {
+    // "a plan for src/game.js" names the plan's subject, not its destination.
+    if (!/\bplan\s+for\s+["'`]?$/i.test(text.slice(0, reference.index))) return false;
+  }
+
+  const verbs = "build|make|create|write|implement|fix|edit|change|update|produce|remake|deliver";
+  const planPhrases = [...text.matchAll(new RegExp(`\\bplan\\s+(?:(?:for\\s+)?how\\s+to|to)\\s+(?:${verbs})\\b`, "gi"))];
+  planPhrases.push(...text.matchAll(/\b(?:make|create|write|draft|put\s+together)\s+(?:(?:a|an|the|my)\s+)?plan\b/gi));
+
+  // Inspect verb positions in the original text; never erase words and reparse.
+  return [...text.matchAll(new RegExp(`\\b(?:${verbs})\\b`, "gi"))].every((verb) =>
+    planPhrases.some((phrase) => verb.index >= phrase.index &&
+      verb.index + verb[0].length <= phrase.index + phrase[0].length));
+}
+
 /** A planning request can finish on the plan. An implementation request cannot. */
 export function isPlanningRequest(message: string): boolean {
   const text = message.trim();

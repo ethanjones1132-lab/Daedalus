@@ -9,7 +9,7 @@ import { parsePythonUnittest, getHarnessCommand } from "./commands";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import {
-  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, isAuditTurn, isPlanningRequest, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
+  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, isAuditTurn, isPlanningOnlyRequest, isPlanningRequest, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
 } from "./selector-gate";
 import { runSelectorLoop, type AttachmentEvidence } from "./selector-loop";
 import { runChatHarnessSelector } from "./chat-selector";
@@ -91,6 +91,8 @@ test("a write-shaped objective with no recorded write never ends success", async
 
 test.each([
   "plan how to build the game",
+  "Plan how to build the game.",
+  "Make a plan to build the game.",
   "Make a plan for the game.",
   "Create a plan for the game.",
   "Write a plan for src/game.js.",
@@ -135,12 +137,52 @@ test.each([false, true])("a mixed plan and build needs a recorded write (force p
 });
 
 test.each([
+  "Make a plan to build the game in this workspace.",
+  "Make a plan and build the game in this workspace.",
+  "Write a plan in plan.md.",
+  "Make a plan for the game in this workspace.",
+  "Plan how to build the game in this project.",
+  "Make a plan to build the game in C:/work/night-shift.",
+  "Make a plan to build the game in ./night-shift/.",
+  "Make a plan to build the game in `docs/game plan.md`.",
+  "Make a plan for the game. Update it.",
+])("planning words cannot exempt a targeted or mixed request from the write fence (%s)", async (request) => {
+  // Passing checks and a Done report reach delivered(); neither proves a write.
+  // Exercise both the normal classifier and a caller that forces planning on.
+  for (const planning of new Set([isPlanningRequest(request), true])) {
+    const result = await runSelectorLoop({
+      request, readOnly: false, planning, gaps: [], requiredIds: ["tests"],
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      choose: async () => JSON.stringify({ choice: "worker" }),
+      runAttachment: async (harnessId): Promise<AttachmentEvidence> => ({
+        harnessId, run_id: "r", stop_reason: "passed", rounds: 1,
+        narrative: "Done D1: made the plan and built the game.",
+        sensors: { counter_vector: { tests: 0 }, sensors: [passed("tests")] },
+      }),
+    });
+    expect(result.subtype).toBe("partial");
+    expect(result.code).toBe("missing_deliverable");
+    expect(result.text).toContain("No workspace write was recorded for a requested deliverable.");
+  }
+});
+
+test.each([
   "Write a plan in plan.md.",
   "Draft a plan for the game in docs/plan.md.",
   "Put together a plan in `docs/game plan.md`.",
 ])("writing a plan to a named file is an artifact request (%s)", (request) => {
   expect(isPlanningRequest(request)).toBe(false);
   expect(isArtifactRequest(request)).toBe(true);
+});
+
+test.each([
+  "build", "make", "create", "write", "implement", "fix", "edit", "change", "update", "produce", "remake", "deliver",
+])("planning-only exemption checks implementation verb positions (%s)", (verb) => {
+  expect(isPlanningOnlyRequest(`Plan how to ${verb} the game.`)).toBe(true);
+  expect(isPlanningOnlyRequest(`Make a plan to ${verb} the game.`)).toBe(true);
+  expect(isPlanningOnlyRequest(`I need you to create a plan to ${verb} the game.`)).toBe(true);
+  expect(isPlanningOnlyRequest(`Make a plan and ${verb} the game.`)).toBe(false);
+  expect(isPlanningOnlyRequest(`Make a plan to ${verb} the game in this workspace.`)).toBe(false);
 });
 
 test("a saved finding survives the cap and the deadline", async () => {

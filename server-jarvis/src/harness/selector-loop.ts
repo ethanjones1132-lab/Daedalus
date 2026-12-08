@@ -1,7 +1,7 @@
 import type { HarnessRunResult } from "./controller";
 import { catalogue } from "./module";
 import {
-  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, parseChoice, parseFusedChoice, requestedScope, selectableHarnesses,
+  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, isPlanningOnlyRequest, parseChoice, parseFusedChoice, requestedScope, selectableHarnesses,
   type Deliverable,
 } from "./selector-gate";
 import { renderMakerHandoff, renderSelectorSnapshot, renderSensorEvidence, type HandoffInput } from "./selector-handoff";
@@ -338,7 +338,9 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
   }
 
   function delivered(): SelectorLoopResult {
-    if (!input.readOnly && !input.audit && paths.length === 0 && isArtifactRequest(input.request)) {
+    // Legacy artifact/planning classification must not exempt a targeted plan.
+    const requestsDeliverable = isArtifactRequest(input.request) || /\bplan\b/i.test(input.request);
+    if (!input.readOnly && !input.audit && paths.length === 0 && requestsDeliverable && !isPlanningOnlyRequest(input.request)) {
       const refusal = "No workspace write was recorded for a requested deliverable.";
       return finish("partial", finalText(input, deliverables, paths, sensors, refusal, "missing_deliverable", lastReport), "missing_deliverable");
     }
