@@ -249,6 +249,7 @@ test("a 5,000-read script fits its whole result and keeps both ends of the call 
   expect(response.output.length).toBeLessThanOrEqual(1_000);
   const result: RunCodeResult = JSON.parse(response.output);
   const retained = result.calls.filter((entry) => "path" in entry);
+  expect(result.value).toBe("done");
   expect(retained.every(({ path }) => typeof path === "string" && path.length <= 200)).toBe(true);
   expect(result.calls[0]).toEqual({ tool: "read_file", ok: true, path: "0:" + "x".repeat(198) });
   expect(result.calls.at(-1)).toEqual({ tool: "read_file", ok: true, path: "4999:" + "x".repeat(195) });
@@ -258,11 +259,11 @@ test("a 5,000-read script fits its whole result and keeps both ends of the call 
 test("ordinary script errors are capped within the whole result budget", async () => {
   const script = 'throw new Error("x".repeat(2_000));';
   const ordinary = await setup([]).run(script);
-  expect(ordinary.error).toBe("x".repeat(1_000));
+  expect(ordinary.error).toBe("x".repeat(999) + "…");
   const response = await setup([], undefined, { outputMaxChars: 65 }).execute(script);
   expect(response.ok).toBe(false);
   expect(response.output.length).toBeLessThanOrEqual(65);
-  expect(JSON.parse(response.output).error).toMatch(/^x+$/);
+  expect(JSON.parse(response.output).error).toMatch(/^x+…$/);
 });
 
 test("a budget smaller than the marker emits a clipped marker within the cap", async () => {
@@ -278,4 +279,62 @@ test("a cap that can hold the result but only part of the marker clips the marke
   const response = await execute('return "x".repeat(100);');
   expect(response.output.length).toBeLessThanOrEqual(37);
   expect(JSON.parse(response.output)).toEqual({ ok: true, calls: [], value: "[run" });
+});
+
+const crowdedCallLog = 'for (let i = 0; i < 400; i++) ws.read("notes/summary.json");';
+
+test("400 short calls leave room for a short returned value at the default cap", async () => {
+  const { execute, invoked } = setup(["read_file"]);
+  const response = await execute(`${crowdedCallLog}\nreturn "done";`);
+  expect(response.ok).toBe(true);
+  expect(invoked).toHaveLength(400);
+  expect(response.output.length).toBeLessThanOrEqual(6_000);
+  const result: RunCodeResult = JSON.parse(response.output);
+  expect(result.value).toBe("done");
+  expect(result.calls.some((call) => "omitted" in call)).toBe(true);
+});
+
+test("a large answer reserves 40 percent of the default cap ahead of the call log", async () => {
+  const { execute } = setup(["read_file"]);
+  const response = await execute(`${crowdedCallLog}\nreturn "x".repeat(6_000);`);
+  expect(response.ok).toBe(true);
+  expect(response.output.length).toBeLessThanOrEqual(6_000);
+  const result: RunCodeResult = JSON.parse(response.output);
+  expect(String(result.value)).toEndWith("[run_code output truncated]");
+  expect(JSON.stringify(result.value).length).toBe(2_400);
+  expect(result.calls.length).toBeGreaterThan(1);
+  expect(result.calls.some((call) => "omitted" in call)).toBe(true);
+});
+
+test("a large answer reserves at least 200 characters when the cap allows it", async () => {
+  const { execute } = setup(["read_file"], undefined, { outputMaxChars: 450 });
+  const response = await execute(`${crowdedCallLog}\nreturn "🐾".repeat(300);`);
+  expect(response.ok).toBe(true);
+  expect(response.output.length).toBeLessThanOrEqual(450);
+  const result: RunCodeResult = JSON.parse(response.output);
+  expect(String(result.value)).toMatch(/^"(?:🐾)+\[run_code output truncated\]$/u);
+  expect(JSON.stringify(result.value).length).toBeGreaterThanOrEqual(199);
+  expect(JSON.stringify(result.value).length).toBeLessThanOrEqual(200);
+  expect(result.calls.length).toBeGreaterThan(1);
+});
+
+test("a crowded failure keeps stopped_at and at least 200 error characters plus an ellipsis", async () => {
+  const { execute } = setup(["read_file"], async (_name, args) => args.path === "fail"
+    ? { ok: false, output: "x".repeat(2_000) }
+    : { ok: true, output: "read" }, { outputMaxChars: 255 });
+  const response = await execute(`${crowdedCallLog}\nws.read("fail");`);
+  expect(response.ok).toBe(false);
+  expect(response.output.length).toBeLessThanOrEqual(255);
+  const result: RunCodeResult = JSON.parse(response.output);
+  expect(result.stopped_at).toBe(401);
+  expect(result.error).toStartWith(("read_file: " + "x".repeat(200)).slice(0, 200));
+  expect(result.error).toEndWith("…");
+});
+
+test("a tiny failure result keeps stopped_at and signals the clipped error", async () => {
+  const { execute } = setup(["read_file"], async () => ({ ok: false, output: "missing file" }), { outputMaxChars: 32 });
+  const response = await execute('ws.read("missing");');
+  expect(response.ok).toBe(false);
+  expect(response.output.length).toBeLessThanOrEqual(32);
+  expect(JSON.parse(response.output)).toMatchObject({ stopped_at: 1, error: expect.stringMatching(/^r.*…$/) });
 });

@@ -8,8 +8,10 @@ export type { ToolInvoker } from "./ws-api";
 
 const DEFAULT_OUTPUT_MAX_CHARS = 6_000;
 const ERROR_MAX_CHARS = 1_000;
+const ERROR_PREFIX_CHARS = 200;
 const PATH_MAX_CHARS = 200;
 const TRUNCATED = "[run_code output truncated]";
+const ELLIPSIS = "…";
 
 export interface RunCodeOptions {
   invoke: ToolInvoker;
@@ -37,14 +39,41 @@ export interface RunCodeResult {
 function fitJsonString(text: string, maxChars: number, marker = ""): string | undefined {
   if (maxChars < 2) return undefined;
   const suffix = marker.slice(0, maxChars - 2);
-  let low = 0;
-  let high = Math.min(text.length, maxChars - 2 - suffix.length);
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (JSON.stringify(text.slice(0, mid) + suffix).length <= maxChars) low = mid;
-    else high = mid - 1;
+  let remaining = maxChars - 2 - suffix.length;
+  let end = 0;
+  for (const character of text) {
+    const chars = JSON.stringify(character).length - 2;
+    if (chars > remaining) break;
+    remaining -= chars;
+    end += character.length;
   }
-  return text.slice(0, low) + suffix;
+  return text.slice(0, end) + suffix;
+}
+
+function clipError(error: string, maxChars: number): string {
+  return error.length <= maxChars ? error : error.slice(0, maxChars - 1) + ELLIPSIS;
+}
+
+function fitError(error: string, maxChars: number): string | undefined {
+  if (JSON.stringify(error).length <= maxChars) return error;
+  if (maxChars >= 3) return fitJsonString(error, maxChars, ELLIPSIS);
+}
+
+function serializeMarker(maxChars: number): string {
+  const marker = fitJsonString("", maxChars, TRUNCATED);
+  return marker === undefined ? TRUNCATED.slice(0, maxChars) : JSON.stringify(marker);
+}
+
+function serializeCompactFailure(error: string | undefined, stoppedAt: number | undefined, maxChars: number): string {
+  // A tiny budget may not fit the normal envelope alongside the failure details.
+  const index = { stopped_at: stoppedAt };
+  const indexJson = JSON.stringify(index);
+  const errorFieldChars = stoppedAt === undefined ? '"error":'.length : ',"error":'.length;
+  const preview = error === undefined ? undefined : fitError(error, maxChars - indexJson.length - errorFieldChars);
+  if (preview !== undefined) return JSON.stringify({ ...index, error: preview });
+  if (stoppedAt !== undefined && indexJson.length <= maxChars) return indexJson;
+  const message = error === undefined ? undefined : fitError(error, maxChars);
+  return message === undefined ? serializeMarker(maxChars) : JSON.stringify(message);
 }
 
 function summarizeCalls(calls: RunCodeCall[], maxChars: number): RunCodeResult["calls"] {
@@ -79,32 +108,30 @@ function summarizeCalls(calls: RunCodeCall[], maxChars: number): RunCodeResult["
 }
 
 function serializeResult(result: RunCodeResult & { calls: RunCodeCall[] }, maxChars: number): string {
-  const report: RunCodeResult = { ok: result.ok, calls: [] };
+  const report: RunCodeResult = { ok: result.ok, calls: [], stopped_at: result.stopped_at };
   const remaining = () => maxChars - JSON.stringify(report).length;
-  const clippedMarker = () => {
-    const marker = fitJsonString("", maxChars, TRUNCATED);
-    return marker === undefined ? TRUNCATED.slice(0, maxChars) : JSON.stringify(marker);
-  };
-  if (remaining() < 0) return clippedMarker();
-
-  const stoppedAt = result.stopped_at;
-  if (stoppedAt !== undefined && remaining() >= ',"stopped_at":'.length + String(stoppedAt).length) {
-    report.stopped_at = stoppedAt;
-  }
   if (result.error !== undefined) {
-    // Reserve room for the omission marker even when the error uses the rest of the budget.
+    const error = clipError(result.error, ERROR_MAX_CHARS);
+    const errorChars = remaining() - ',"error":'.length;
+    const minimumError = error.length <= ERROR_PREFIX_CHARS ? error : error.slice(0, ERROR_PREFIX_CHARS) + ELLIPSIS;
+    // Leave room for a log omission marker only if the error keeps its required prefix.
+    const minimumChars = Math.min(errorChars, JSON.stringify(minimumError).length);
     const callMarkerChars = result.calls.length ? JSON.stringify({ omitted: result.calls.length }).length : 0;
-    report.error = fitJsonString(result.error.slice(0, ERROR_MAX_CHARS), remaining() - callMarkerChars - ',"error":'.length);
+    const preview = fitError(error, Math.max(minimumChars, errorChars - callMarkerChars));
+    if (preview === undefined) return serializeCompactFailure(error, report.stopped_at, maxChars);
+    report.error = preview;
   }
-  report.calls = summarizeCalls(result.calls, remaining() + 2);
+  if (remaining() < 0) return serializeCompactFailure(undefined, report.stopped_at, maxChars);
 
   const valueJson = JSON.stringify(result.value);
   if (valueJson !== undefined) {
-    const valueChars = remaining() - ',"value":'.length;
+    const valueShare = Math.max(Math.floor(maxChars * 0.4), 200);
+    const valueChars = Math.min(valueShare, remaining() - ',"value":'.length);
     if (valueJson.length <= valueChars) report.value = result.value;
     else if (valueChars >= 3) report.value = fitJsonString(valueJson, valueChars, TRUNCATED);
-    else if (!report.calls.length && report.error === undefined && report.stopped_at === undefined) return clippedMarker();
+    else return serializeMarker(maxChars);
   }
+  report.calls = summarizeCalls(result.calls, remaining() + 2);
   return JSON.stringify(report);
 }
 
@@ -155,7 +182,7 @@ export function createRunCodeTool(options: RunCodeOptions): {
         const record: RunCodeCall = { tool, ok: false };
         if (path !== undefined) record.path = path.slice(0, PATH_MAX_CHARS);
         const index = calls.push(record);
-        const fail = (output: string) => ({ ok: false, message: `${tool}: ${output}`.slice(0, ERROR_MAX_CHARS), index });
+        const fail = (output: string) => ({ ok: false, message: clipError(`${tool}: ${output}`, ERROR_MAX_CHARS), index });
 
         if (!available.has(tool)) return fail("tool is unavailable");
         if (!isArgumentObject(args) || extra.length > 0) return fail("expected one argument object");
