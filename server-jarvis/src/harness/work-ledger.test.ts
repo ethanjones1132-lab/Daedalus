@@ -257,7 +257,7 @@ Requirements:
 Files you have worked on (current version):
   src/parse.ts  1 lines  faa1171e  outline: function parse L1-1
     You last saw lines 1-1 at this version (s2·a1·r3).
-    Changed outside this run.
+    Changed outside this run since you read it.
 Tried and failed: bun src/parse.ts (typecheck failed, 1x)
 Checks: R2 fail type mismatch
 Blocked by: approval_denied: Needs approval

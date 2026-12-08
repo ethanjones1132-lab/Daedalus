@@ -339,7 +339,7 @@ function fileLines(file: LedgerFile, audience: "maker" | "selector" | "review", 
         lines.push(`    You last saw lines ${seen.from}-${seen.to} at this version (${oneLine(seen.boundary)}).`);
       }
     }
-    if (file.changedOutside) lines.push("    Changed outside this run.");
+    if (file.changedOutside) lines.push("    Changed outside this run since you read it.");
   }
   return lines;
 }
