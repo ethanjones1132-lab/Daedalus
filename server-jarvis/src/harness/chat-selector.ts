@@ -9,7 +9,7 @@ import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import { MAX_ATTACHMENTS, runSelectorLoop, type SelectorLoopResult } from "./selector-loop";
 import { renderSensorEvidence } from "./selector-handoff";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
-import { createTurnJournal, projectWorkHandoff, saveLedger, type TurnJournal } from "./selector-checkpoints";
+import { createTurnJournal, projectWorkHandoff, reportLedgerPersistenceFailure, saveLedger, type TurnJournal } from "./selector-checkpoints";
 import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evaluateContract, missingBrowserDependencies, receiptsFromSensors, type CheckReceipt, type ReceiptOutcome } from "./selector-contract";
 import { fingerprintTextFiles, runBrowserInteractionVerifier, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-verify";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
@@ -18,7 +18,7 @@ import type { HarnessMakerActivityEvent, HarnessMakerReadRange } from "./inkling
 import type { HarnessRunResult } from "./controller";
 import {
   applyMakerReport, createLedger, observeFile, recordBlocker, recordCheck as recordLedgerCheck,
-  recordFailedAttempt, recordRead, recordWrite, renderStateCard, setRequirements, type LedgerCheck, type StateCardBudget, type WorkLedger,
+  recordFailedAttempt, recordRead, recordWrite, recordWriteConflict, renderStateCard, setRequirements, type LedgerCheck, type StateCardBudget, type WorkLedger,
 } from "./work-ledger";
 
 export interface ChatSelectorInput {
@@ -89,10 +89,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     objective: input.handoff?.objective ?? input.message,
     workspace: input.workspace,
   });
-  const renderLedgerCard = (audience: "maker" | "selector", budget: StateCardBudget): string => {
-    const card = renderStateCard(ledger, { audience, budget });
-    return input.resumeNote ? `${card}\n\nResume note: ${input.resumeNote}` : card;
-  };
+  const renderLedgerCard = (audience: "maker" | "selector", budget: StateCardBudget): string =>
+    renderStateCard(ledger, { audience, budget, ...(input.resumeNote ? { resumeNote: input.resumeNote } : {}) });
   const deletedPaths = new Set<string>();
   for (const file of ledger.files) {
     const bytes = readLedgerFile(input.workspace, file.path);
@@ -353,11 +351,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               ...(input.handoff.dbPath ? { dbPath: input.handoff.dbPath } : {}),
             },
             onResumeWriteConflict: (filePath: string) => {
-              ledger = recordFailedAttempt(ledger, {
-                tool: "write_file",
-                path: filePath,
-                reason: "write path is recorded under another work",
-              });
+              ledger = recordWriteConflict(ledger, filePath);
             },
           } : {}),
           onWriteSettled: (effect) => {
@@ -464,8 +458,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       await input.onArtifact?.(verifiedEntry);
       text += "\nOpen in browser: " + verifiedEntry;
     }
-    const persisted = input.handoff
-      ? persistSelectorLedger(input, journal, selected, text, ledger)
+    const persisted = input.handoff && selected.kind === "done"
+      ? await persistSelectorLedger(input, journal, selected, text, ledger)
       : { text, ledger };
     return { ...selected, text: persisted.text, ledger: persisted.ledger };
   } finally {
@@ -501,13 +495,13 @@ function openSelectorJournal(input: ChatSelectorInput): TurnJournal {
   }
 }
 
-function persistSelectorLedger(
+async function persistSelectorLedger(
   input: ChatSelectorInput,
   journal: TurnJournal | undefined,
   selected: SelectorLoopResult,
   text: string,
   ledger: WorkLedger,
-): { text: string; ledger: WorkLedger } {
+): Promise<{ text: string; ledger: WorkLedger }> {
   const handoff = input.handoff;
   if (!handoff) return { text, ledger };
   const activity = journal?.checkpoint().makerActivity;
@@ -521,16 +515,18 @@ function persistSelectorLedger(
     },
   } : ledger;
   const unresolved = withUsage.requirements.find((requirement) => requirement.state !== "verified");
-  const nextAction = withUsage.nextAction?.trim()
-    ? withUsage.nextAction
-    : unresolved
-      ? `Resolve ${unresolved.id}: ${unresolved.text}`
-      : selected.subtype === "success" ? "Review the completed result." : null;
-  const persistedLedger = { ...withUsage, nextAction };
+  let nextAction = withUsage.nextAction;
+  if (selected.subtype === "success") nextAction = "Review the completed result.";
+  else if (!nextAction?.trim()) nextAction = unresolved ? `Resolve ${unresolved.id}: ${unresolved.text}` : null;
+  const persistedLedger: WorkLedger = {
+    ...withUsage,
+    terminalSubtype: selected.subtype,
+    nextAction,
+  };
   try {
     saveLedger(persistedLedger, handoff.dbPath);
-  } catch {
-    return { text, ledger };
+  } catch (error) {
+    await reportLedgerPersistenceFailure("save", persistedLedger.workId, error, input.onProgress);
   }
   if (selected.subtype === "success") return { text, ledger: persistedLedger };
   const rendered = projectWorkHandoff(persistedLedger).rendered;

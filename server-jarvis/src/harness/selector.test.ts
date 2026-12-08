@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +12,7 @@ import { parsePythonUnittest, getHarnessCommand } from "./commands";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import {
-  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, isAuditTurn, isPlanningOnlyRequest, isPlanningRequest, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
+  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, decideWorkspaceRoute, isArtifactRequest, isAuditTurn, isPlanningOnlyRequest, isPlanningRequest, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
 } from "./selector-gate";
 import { runSelectorLoop, type AttachmentEvidence } from "./selector-loop";
 import { runChatHarnessSelector } from "./chat-selector";
@@ -19,7 +20,7 @@ import { createHarnessMakerTools } from "./maker-tools";
 import { runInklingMaker } from "./inkling-maker";
 import { deriveContract } from "./selector-contract";
 import { HarnessStore } from "./store";
-import { loadLedger } from "./selector-checkpoints";
+import { loadLedger, recordDispatchRoute, recoverUnfinishedWork, saveLedger } from "./selector-checkpoints";
 import { createLedger, observeFile, recordRead, renderStateCard } from "./work-ledger";
 
 const ROOT = "/workspace/project";
@@ -499,7 +500,91 @@ test("a seven-read zero-write partial result persists real activity and an hones
   expect(ledger?.usage.requests).toBeGreaterThan(0);
   expect(ledger?.requirements.some((requirement) => requirement.state !== "verified")).toBe(true);
   expect(ledger?.nextAction).toMatch(/^Resolve /);
+  expect(ledger?.checks.at(-1)).toMatchObject({
+    id: "browser_interaction", outcome: "missing", excerpt: expect.stringMatching(/index\.html/i),
+  });
+  expect(result.text).toMatch(/Browser interaction · missing · .*index\.html/i);
+  expect(result.text).toContain("Tool calls: 7");
   expect(result.text).toContain(`Next (yours): ${ledger?.nextAction}`);
+});
+
+test("a successful resumed turn closes the partial work even when it had a next action", async () => {
+  const workspace = ROOT;
+  const databaseDir = await mkdtemp(path.join(tmpdir(), "jarvis-resume-terminal-"));
+  const dbPath = path.join(databaseDir, "state.db");
+  const sessionId = "resume-terminal";
+  const objective = "Fix stock.py";
+  const route = { eligible: true, explicitMode: "orchestrated" as const, workspace };
+  const { workId } = recordDispatchRoute({
+    sessionId, workspace, dbPath, decision: decideWorkspaceRoute({ ...route, message: objective }),
+  });
+  const initial = createLedger({ workId: workId!, sessionId, objective, workspace });
+  initial.nextAction = "Accumulate stock before running unittest.";
+  const turn = {
+    workspace, sessionId, message: objective, baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: Date.now() + 600_000, files: files({ "pyproject.toml": "", "stock.py": "" }),
+    fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] })) as typeof fetch,
+    runMaker: async () => ({ narrative: "Done D1: stock now accumulates.", written_paths: ["stock.py"] }),
+    sensors: async () => ({ sensors: [passed("python_unittest")], counter_vector: { python_unittest: 0 } }),
+    handoff: { workId: workId!, objective, model: "fixture", startedAt: new Date().toISOString(), dbPath },
+  };
+  expect((await runChatHarnessSelector({
+    ...turn, turnId: "first", ledger: initial, signal: AbortSignal.abort(),
+  })).subtype).toBe("partial");
+  const unfinished = recoverUnfinishedWork(sessionId, workspace, dbPath);
+  expect(unfinished?.workId).toBe(workId!);
+  const decision = decideWorkspaceRoute({ ...route, message: "continue", unfinished });
+  expect(decision.reason).toBe("resume_unfinished");
+  recordDispatchRoute({ sessionId, workspace, dbPath, decision });
+  const ledger = loadLedger(workId!, dbPath)!;
+  expect(ledger.nextAction).toBe("Accumulate stock before running unittest.");
+
+  const resumed = await runChatHarnessSelector({
+    ...turn, turnId: "resumed", ledger, signal: new AbortController().signal, resumeNote: "continue",
+  });
+  expect(resumed.subtype).toBe("success");
+  expect(loadLedger(workId!, dbPath)?.nextAction).toBe("Review the completed result.");
+  expect(recoverUnfinishedWork(sessionId, workspace, dbPath)).toBeUndefined();
+
+  saveLedger({ ...loadLedger(workId!, dbPath)!, nextAction: "A different review message." }, dbPath);
+  expect(recoverUnfinishedWork(sessionId, workspace, dbPath)).toBeUndefined();
+});
+
+test("a rejected ledger save is logged and reported without aborting the turn", async () => {
+  const workspace = ROOT;
+  const databaseDir = await mkdtemp(path.join(tmpdir(), "jarvis-ledger-save-error-"));
+  const dbPath = path.join(databaseDir, "state.db");
+  const objective = "Fix stock.py";
+  const ledger = createLedger({ workId: "save-error", sessionId: "save-error-session", objective, workspace });
+  const progress: string[] = [];
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    saveLedger(ledger, dbPath);
+    const db = new Database(dbPath);
+    try {
+      db.exec(`CREATE TRIGGER reject_ledger_save BEFORE INSERT ON selector_work_ledger
+        BEGIN SELECT RAISE(ABORT, 'fixture ledger write refused'); END`);
+    } finally {
+      db.close();
+    }
+    const result = await runChatHarnessSelector({
+      workspace, ledger, message: objective, baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      files: files({ "pyproject.toml": "", "stock.py": "" }),
+      fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] })) as typeof fetch,
+      runMaker: async () => ({ narrative: "Done D1: stock now accumulates.", written_paths: ["stock.py"] }),
+      sensors: async () => ({ sensors: [passed("python_unittest")], counter_vector: { python_unittest: 0 } }),
+      handoff: { workId: ledger.workId, objective, model: "fixture", startedAt: new Date().toISOString(), dbPath },
+      onProgress: (line) => { progress.push(line); },
+    });
+    expect(result).toMatchObject({ kind: "done", subtype: "success" });
+    expect(result.text).toContain("stock now accumulates");
+    expect(progress).toContain("Could not save the work ledger. Resume may use older state.");
+    expect(warn.mock.calls.flat().map(String).join(" ")).toMatch(/save-error.*fixture ledger write refused/);
+    expect(loadLedger(ledger.workId, dbPath)?.nextAction).toBeNull();
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 test("a scripted segment fills the ledger from receipts", async () => {

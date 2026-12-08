@@ -66,8 +66,10 @@ export interface WorkLedger {
   failedAttempts: FailedAttempt[];
   checks: LedgerCheck[];
   blockers: LedgerBlocker[];
+  writeConflicts?: string[];
   lastReport: string | null;
   nextAction: string | null;
+  terminalSubtype?: "success" | "partial";
   ambiguousClaims: number;
   segment: number;
   attachment: number;
@@ -91,6 +93,7 @@ function cloneLedger(ledger: WorkLedger): WorkLedger {
     deliverables: ledger.deliverables.map((item) => ({ ...item })),
     ...(ledger.suggestion ? { suggestion: { ...ledger.suggestion } } : {}),
     ...(ledger.gaps ? { gaps: [...ledger.gaps] } : {}),
+    ...(ledger.writeConflicts ? { writeConflicts: [...ledger.writeConflicts] } : {}),
     files: ledger.files.map((file) => ({
       ...file,
       outline: file.outline.map((entry) => ({ ...entry })),
@@ -241,6 +244,11 @@ export function recordBlocker(ledger: WorkLedger, blocker: Omit<LedgerBlocker, "
   const next = cloneLedger(ledger);
   next.blockers.push({ ...blocker, boundary: boundaryLabel(ledger) });
   return next;
+}
+
+export function recordWriteConflict(ledger: WorkLedger, path: string): WorkLedger {
+  const previous = ledger.writeConflicts ?? [];
+  return { ...ledger, writeConflicts: [...previous.filter((item) => item !== path), path] };
 }
 
 export function applyMakerReport(ledger: WorkLedger, narrative: string | undefined): WorkLedger {
@@ -484,6 +492,9 @@ function renderLines(
     if (opts.hiddenFiles > 0) lines.push({ text: `  and ${opts.hiddenFiles} more` });
   }
   for (const line of attemptLines(ledger, opts.keepLatestAttemptOnly)) lines.push(line);
+  for (const path of ledger.writeConflicts?.slice(-5) ?? []) {
+    lines.push({ text: `Note: ${capped(path, 200)} was last written by another task` });
+  }
   for (const line of checkLines(ledger, opts.compressOlderGreen)) lines.push(line);
   for (const line of blockerLines(ledger)) lines.push(line);
   if (ledger.lastReport?.trim()) {
@@ -496,8 +507,8 @@ function renderLines(
   return lines;
 }
 
-function truncateCard(lines: CardLine[], budget: string, cap: number): string {
-  const tail = `[state card truncated]\n${budget}`;
+function truncateCard(lines: CardLine[], footer: string, cap: number): string {
+  const tail = `[state card truncated]\n${footer}`;
   const available = cap - tail.length;
   const kept = lines.filter((line) => line.keep);
   const keptLength = kept.reduce((length, { text }) => length + text.length + 1, 0);
@@ -520,11 +531,17 @@ function truncateCard(lines: CardLine[], budget: string, cap: number): string {
   return [...body, tail].join("\n");
 }
 
-export function renderStateCard(ledger: WorkLedger, options: { audience: "maker" | "selector" | "review"; budget: StateCardBudget }): string {
-  const { audience, budget } = options;
+export function renderStateCard(ledger: WorkLedger, options: {
+  audience: "maker" | "selector" | "review";
+  budget: StateCardBudget;
+  resumeNote?: string;
+}): string {
+  const { audience, budget, resumeNote } = options;
   const cap = STATE_CARD_CAPS[audience];
   const attachmentBudget = budget.attachmentsLeft === undefined ? "" : ` · ${budget.attachmentsLeft} attachments left`;
   const budgetLine = `Budget: segment ${ledger.segment} · ${budget.segmentsLeft} segments left · ${lineCountMinutes(budget.segmentMsLeft)} min left in segment · ${lineCountMinutes(budget.sessionMsLeft)} min left in session${attachmentBudget}`;
+  const note = resumeNote ? oneLine(resumeNote) : "";
+  const footer = note ? `${ellipsize(`Resume note: ${note}`, 600)}\n${budgetLine}` : budgetLine;
   const opts = {
     compressOlderGreen: false,
     keepOptionalContext: true,
@@ -534,7 +551,7 @@ export function renderStateCard(ledger: WorkLedger, options: { audience: "maker"
     hiddenFiles: 0,
   };
   let lines = renderLines(ledger, audience, opts);
-  const overCap = () => lines.reduce((length, { text }) => length + text.length + 1, budgetLine.length) > cap;
+  const overCap = () => lines.reduce((length, { text }) => length + text.length + 1, footer.length) > cap;
   if (overCap()) {
     opts.compressOlderGreen = true;
     lines = renderLines(ledger, audience, opts);
@@ -559,6 +576,6 @@ export function renderStateCard(ledger: WorkLedger, options: { audience: "maker"
     opts.hiddenFiles += 1;
     lines = renderLines(ledger, audience, opts);
   }
-  if (overCap()) return truncateCard(lines, budgetLine, cap);
-  return [...lines.map(({ text }) => text), budgetLine].join("\n");
+  if (overCap()) return truncateCard(lines, footer, cap);
+  return [...lines.map(({ text }) => text), footer].join("\n");
 }

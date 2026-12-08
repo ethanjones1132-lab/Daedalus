@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, type Dirent } from "node:fs";
+import { lstatSync, mkdirSync, opendirSync, readFileSync, realpathSync, type Dir } from "node:fs";
 import path, { dirname } from "node:path";
 import { contentSha256 } from "../orchestration/content-fingerprint";
 import type { RouteDecision, UnfinishedWork } from "./selector-gate";
@@ -134,6 +134,7 @@ export function migrateSelectorJournal(db: Database): void {
       sha256 TEXT NOT NULL,
       PRIMARY KEY (work_id, path)
     );
+    CREATE INDEX IF NOT EXISTS selector_work_files_path ON selector_work_files (path);
     CREATE TABLE IF NOT EXISTS selector_dispatch (
       session_id TEXT NOT NULL,
       seq INTEGER NOT NULL,
@@ -200,12 +201,18 @@ export function recoverUnfinishedWork(sessionId: string, workspace: string, dbPa
        ORDER BY seq DESC LIMIT 1`,
     ).get(sessionId) as { work_id: string; objective: string; workspace: string } | null;
     if (!row || !sameWorkspace(row.workspace, workspace)) return undefined;
-    const savedLedger = db.query("SELECT payload_json FROM selector_work_ledger WHERE work_id = ? AND session_id = ?")
-      .get(row.work_id, sessionId) as { payload_json: string } | null;
-    if (savedLedger && (JSON.parse(savedLedger.payload_json) as WorkLedger).nextAction === "Review the completed result.") return undefined;
-    const savedHandoff = db.query("SELECT payload_json FROM selector_work_handoff WHERE work_id = ? AND session_id = ?")
-      .get(row.work_id, sessionId) as { payload_json: string } | null;
-    if (savedHandoff && (JSON.parse(savedHandoff.payload_json) as WorkHandoff).stopReason === "success") return undefined;
+    const savedLedger = db.query(
+      `SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.terminalSubtype') END AS terminal
+       FROM selector_work_ledger WHERE work_id = ? AND session_id = ?`,
+    ).get(row.work_id, sessionId) as { terminal: string | null } | null;
+    if (savedLedger?.terminal === "success") return undefined;
+    if (!savedLedger?.terminal) {
+      const savedHandoff = db.query(
+        `SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.stopReason') END AS stop_reason
+         FROM selector_work_handoff WHERE work_id = ? AND session_id = ?`,
+      ).get(row.work_id, sessionId) as { stop_reason: string | null } | null;
+      if (savedHandoff?.stop_reason === "success") return undefined;
+    }
     return { workId: row.work_id, objective: row.objective, workspace: row.workspace };
   } finally {
     db.close();
@@ -246,6 +253,7 @@ export function ledgerFromHandoffV1(handoff: WorkHandoff): WorkLedger {
     workspace: handoff.workspace,
   });
   const files = new Map<string, WorkLedger["files"][number]>();
+  const written = handoff.stopReason !== "unjournaled";
   for (const observed of handoff.observed) {
     const filePath = observed.path.replace(/\\/g, "/");
     files.set(filePath, {
@@ -254,9 +262,9 @@ export function ledgerFromHandoffV1(handoff: WorkHandoff): WorkLedger {
       sha256: observed.sha256,
       outline: [],
       seen: [],
-      written: true,
+      written,
       changedOutside: false,
-      writtenHashes: [observed.sha256],
+      writtenHashes: written ? [observed.sha256] : [],
     });
   }
   ledger.files = [...files.values()];
@@ -280,6 +288,7 @@ export function ledgerFromHandoffV1(handoff: WorkHandoff): WorkLedger {
     })),
   ];
   ledger.nextAction = handoff.nextAction || null;
+  ledger.terminalSubtype = handoff.stopReason === "success" ? "success" : "partial";
   ledger.usage = {
     requests: handoff.modelRequestCount ?? 0,
     toolCalls: handoff.toolCount ?? 0,
@@ -304,6 +313,7 @@ export function compactLedger(ledger: WorkLedger): WorkLedger {
     deliverables: ledger.deliverables.map((deliverable) => ({ ...deliverable })),
     ...(ledger.suggestion ? { suggestion: { ...ledger.suggestion } } : {}),
     ...(ledger.gaps ? { gaps: [...ledger.gaps] } : {}),
+    ...(ledger.writeConflicts ? { writeConflicts: ledger.writeConflicts.slice(-30) } : {}),
     files,
     failedAttempts: ledger.failedAttempts.slice(-30).map((attempt) => ({ ...attempt })),
     checks: ledger.checks.slice(-50).map((check) => ({ ...check })),
@@ -347,6 +357,47 @@ export function loadLedger(workId: string, dbPath = serverStateDbPath()): WorkLe
   }
 }
 
+/** A resume can proceed with the original objective even if its ledger is unavailable. */
+export async function resolveResumeLedger(input: UnfinishedWork & {
+  sessionId: string;
+  dbPath?: string;
+  onProgress?: (line: string) => void | Promise<void>;
+}): Promise<WorkLedger | undefined> {
+  const { workId, workspace, sessionId, objective, dbPath, onProgress } = input;
+  let operation: "load" | "save" = "load";
+  try {
+    const saved = loadLedger(workId, dbPath);
+    if (saved) return saved;
+    const recovered = ledgerFromHandoffV1({
+      ...recoverLegacyWorkspace({ workspace }),
+      workId, sessionId, objective,
+    });
+    operation = "save";
+    saveLedger(recovered, dbPath);
+    return recovered;
+  } catch (error) {
+    await reportLedgerPersistenceFailure(operation, workId, error, onProgress);
+    return undefined;
+  }
+}
+
+export async function reportLedgerPersistenceFailure(
+  operation: "load" | "save",
+  workId: string,
+  error: unknown,
+  onProgress?: (line: string) => void | Promise<void>,
+): Promise<void> {
+  console.warn(`[selector] Could not ${operation} the work ledger for ${workId}`, error);
+  const message = operation === "save"
+    ? "Could not save the work ledger. Resume may use older state."
+    : "Could not load the work ledger. Continuing without saved state.";
+  try {
+    await onProgress?.(message);
+  } catch {
+    // The progress stream may already be closed.
+  }
+}
+
 function saveLedgerToDb(db: Database, value: WorkLedger): void {
   const ledger = compactLedger(value);
   const updatedAt = new Date().toISOString();
@@ -364,8 +415,9 @@ function saveLedgerToDb(db: Database, value: WorkLedger): void {
     );
     db.run("DELETE FROM selector_work_files WHERE work_id = ?", [ledger.workId]);
     for (const file of ledger.files) {
-      const writtenHash = file.writtenHashes.at(-1) ?? (file.written ? file.sha256 : "");
-      if (!file.written || !file.path || !writtenHash) continue;
+      if (!file.written || !file.path) continue;
+      const writtenHash = file.writtenHashes.at(-1) ?? file.sha256;
+      if (!writtenHash) continue;
       db.run(
         `INSERT INTO selector_work_files (work_id, path, sha256) VALUES (?, ?, ?)
          ON CONFLICT(work_id, path) DO UPDATE SET sha256 = excluded.sha256`,
@@ -478,6 +530,7 @@ export function resumeWorkWrite(input: {
       .all() as Array<{ work_id: string; workspace: string; payload_json: string }>;
     const legacyOwners = legacyRows.flatMap((row) => {
       const handoff = JSON.parse(row.payload_json) as WorkHandoff;
+      if (handoff.stopReason === "unjournaled") return [];
       const file = handoff.observed.find((item) => normalizeWorkspacePath(row.workspace, item.path) === exactPath);
       return file ? [{ work_id: row.work_id, sha256: file.sha256, handoff }] : [];
     });
@@ -503,10 +556,11 @@ export function resumeWorkWrite(input: {
 
 export function projectWorkHandoff(source: WorkHandoff | WorkLedger): { journal: string; nativeMessage: string; rendered: string } {
   const ledger = isWorkLedger(source) ? source : ledgerFromHandoffV1(source);
-  const rendered = renderStateCard(ledger, {
+  const card = renderStateCard(ledger, {
     audience: "selector",
     budget: { segmentsLeft: 1, segmentMsLeft: 0, sessionMsLeft: 0 },
   });
+  const rendered = `${card}\nTool calls: ${ledger.usage.toolCalls}`;
   return { journal: `${rendered}\nWork: ${ledger.workId}.`, nativeMessage: rendered, rendered };
 }
 
@@ -551,24 +605,32 @@ function isWorkLedger(value: WorkHandoff | WorkLedger): value is WorkLedger {
 
 function inspectLegacyWorkspaceFiles(workspace: string): Array<{ path: string; sha256: string; text?: string }> {
   const files: Array<{ path: string; sha256: string; text?: string }> = [];
+  const skippedNames = new Set([".git", "node_modules", "target", "dist", ".venv", "venv", "__pycache__", "build", "out", ".next"]);
+  const maxDepth = 8;
+  let entriesLeft = 10_000;
   let bytesLeft = 4 * 1024 * 1024;
   let root: string;
   try { root = realpathSync(workspace); }
   catch { return files; }
-  const visit = (directory: string): void => {
-    if (files.length >= 2_000 || bytesLeft <= 0) return;
-    let entries: Dirent[];
-    try { entries = readdirSync(directory, { withFileTypes: true }); }
+  const visit = (directory: string, depth: number): void => {
+    let entries: Dir;
+    try { entries = opendirSync(directory); }
     catch { return; }
-    entries.sort((left, right) => left.name.localeCompare(right.name));
-    for (const entry of entries) {
-      if (entry.name === ".git" || entry.name === "node_modules" || entry.name === "target" || entry.name === "dist") continue;
-      const target = path.join(directory, entry.name);
-      try {
-        const info = lstatSync(target);
-        if (info.isSymbolicLink()) continue;
-        if (info.isDirectory()) visit(target);
-        else if (info.isFile() && info.size <= 200_000 && info.size <= bytesLeft) {
+    try {
+      while (entriesLeft > 0 && files.length < 2_000 && bytesLeft > 0) {
+        const entry = entries.readSync();
+        if (!entry) break;
+        entriesLeft--;
+        if (skippedNames.has(entry.name.toLowerCase())) continue;
+        const target = path.join(directory, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < maxDepth && entriesLeft > 0) visit(target, depth + 1);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        try {
+          const info = lstatSync(target);
+          if (!info.isFile() || info.size > 200_000 || info.size > bytesLeft) continue;
           const canonical = realpathSync(target);
           const relative = path.relative(root, canonical);
           if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
@@ -580,13 +642,16 @@ function inspectLegacyWorkspaceFiles(workspace: string): Array<{ path: string; s
           };
           if (!bytes.includes(0)) item.text = bytes.toString("utf8");
           files.push(item);
-        }
-      } catch { /* Ignore files that changed or disappeared during inspection. */ }
-      if (files.length >= 2_000 || bytesLeft <= 0) break;
+        } catch { /* Ignore files that changed or disappeared during inspection. */ }
+      }
+    } catch {
+      // Retain the evidence gathered before the directory became unreadable.
+    } finally {
+      entries.closeSync();
     }
   };
-  visit(root);
-  return files;
+  visit(root, 0);
+  return files.sort((left, right) => left.path.localeCompare(right.path));
 }
 
 function sameWorkspace(left: string, right: string): boolean {
@@ -594,10 +659,16 @@ function sameWorkspace(left: string, right: string): boolean {
 }
 
 function openJournalDb(dbPath: string): Database {
-  mkdirSync(dirname(dbPath), { recursive: true });
+  if (dbPath !== ":memory:") mkdirSync(dirname(path.resolve(dbPath)), { recursive: true });
   const db = new Database(dbPath);
-  migrateSelectorJournal(db);
-  return db;
+  try {
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    migrateSelectorJournal(db);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 class BoundJournal implements TurnJournal {
