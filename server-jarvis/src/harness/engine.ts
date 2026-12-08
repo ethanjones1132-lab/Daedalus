@@ -419,9 +419,9 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
         briefValues = { ...briefValues, task: [briefValues?.task,
           `Runtime check evidence for this audit:\n${renderSensorEvidence(auditBatch, true)}`].filter(Boolean).join("\n\n") };
       }
+      const stateCard = input.stateCard?.();
       let maker: Awaited<ReturnType<typeof input.runMaker>>;
       try {
-        const stateCard = input.stateCard?.();
         maker = await wait(input.runMaker({
           manifest, round: rounds, signal: abort.signal, budget_left: budgetLeft(),
           ...(stateCard !== undefined ? { stateCard } : {}),

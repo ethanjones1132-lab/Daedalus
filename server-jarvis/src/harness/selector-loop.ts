@@ -7,7 +7,10 @@ import {
 } from "./selector-gate";
 import { renderSensorEvidence } from "./selector-handoff";
 import { browserDependencyReceipt, evaluateContract, receiptsFromSensors, type CheckReceipt, type TaskContract } from "./selector-contract";
-import { applyMakerReport, createLedger, renderStateCard, type StateCardBudget, type WorkLedger } from "./work-ledger";
+import {
+  applyMakerReport, createLedger, recordCheck, renderStateCard, setGaps, setPlan, setRefusal, setSuggestion,
+  type StateCardBudget, type WorkLedger,
+} from "./work-ledger";
 import {
   fingerprintTextFiles,
   runBrowserInteractionVerifier,
@@ -44,6 +47,8 @@ export interface SelectorLoopInput {
   now?: () => number;
   /** Render the current ledger for selector and maker audiences. */
   stateCard?: (audience: "maker" | "selector", budget: StateCardBudget) => string;
+  /** Apply selector state changes to the ledger shared with the maker. */
+  onState?(update: (ledger: WorkLedger) => WorkLedger): void;
   signal: AbortSignal;
   choose(snapshot: string, allowed: readonly string[], timing: { deadlineAt: number; now: number }): Promise<string>;
   runAttachment(harnessId: string, brief: string): Promise<AttachmentEvidence>;
@@ -89,6 +94,11 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
   let missingWorkRecoveryUsed = false;
   let recoveryDirective: string | undefined;
   const requested = input.audit ? requestedScope(input.request) : [];
+  let fallbackLedger = createLedger({ workId: "loop", sessionId: "loop", objective: input.request, workspace: "" });
+  const updateState = (update: (ledger: WorkLedger) => WorkLedger) => {
+    if (!input.stateCard) fallbackLedger = update(fallbackLedger);
+    input.onState?.(update);
+  };
 
   const finish = (subtype: "success" | "partial", text: string, code?: string): SelectorLoopResult => ({
     kind: "done",
@@ -103,6 +113,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
   };
 
   try {
+    updateState((ledger) => setGaps(ledger, input.gaps));
     for (;;) {
       if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
       if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "segment_budget", lastReport), "segment_budget");
@@ -132,13 +143,13 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       if (input.stateCard) {
         stateCard = input.stateCard("selector", cardBudget);
       } else {
-        let fallbackLedger = createLedger({ workId: "loop", sessionId: "loop", objective: input.request, workspace: "" });
+        let snapshotLedger = fallbackLedger;
         if (deliverables.length > 0) {
-          fallbackLedger = applyMakerReport(fallbackLedger, deliverables.map((item) =>
+          snapshotLedger = applyMakerReport(snapshotLedger, deliverables.map((item) =>
             `${item.status === "done" ? "Done" : "Open"}${/^D\d+$/.test(item.id) ? ` ${item.id}` : ""}: ${item.text}`,
           ).join("\n"));
         }
-        stateCard = renderStateCard(fallbackLedger, { audience: "selector", budget: cardBudget });
+        stateCard = renderStateCard(snapshotLedger, { audience: "selector", budget: cardBudget });
       }
       const snapshot = [
         `Request: ${input.request}`,
@@ -207,6 +218,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         const decision = await completion();
         if (input.signal.aborted || now() >= deadline()) continue;
         if (decision.ok) return delivered();
+        updateState((ledger) => setRefusal(ledger, decision.refusal));
         if (!attachedSinceRefusal) {
           return finish("partial", finalText(input, deliverables, paths, sensors, decision.refusal, "completion_refused", lastReport), "completion_refused");
         }
@@ -232,6 +244,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       const evidence = await input.runAttachment(choice, brief);
       attachments += 1;
       attachedSinceRefusal = true;
+      updateState((ledger) => setSuggestion(setRefusal(ledger, null), evidence.suggestion ?? null));
       if (evidence.written_paths && evidence.written_paths.length > 0) {
         paths = [...new Set([...paths, ...evidence.written_paths])];
         generation += 1;
@@ -243,10 +256,22 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         (evidence.stop_reason === "passed" || evidence.stop_reason === "harness_stop" ||
           evidence.stop_reason === "max_rounds" || evidence.stop_reason === "no_progress") &&
         (choice !== "planner" || input.planning);
-      if (choice !== "planner" || input.planning) {
+      if (choice === "planner" && !input.planning) {
+        const plan = evidence.narrative?.trim();
+        if (plan) updateState((ledger) => setPlan(ledger, plan.slice(0, 1_500)));
+      } else {
         deliverables = applyReport(deliverables, evidence.narrative);
       }
       if (evidence.sensors) sensors = evidence.sensors;
+      if (!input.stateCard && evidence.sensors) {
+        for (const sensor of evidence.sensors.sensors) {
+          if (sensor.status !== "nonzero" && sensor.status !== "failed") continue;
+          fallbackLedger = recordCheck(fallbackLedger, {
+            id: sensor.sensor_id, outcome: "fail", fingerprint: null,
+            excerpt: renderSensorEvidence({ counter_vector: {}, sensors: [sensor] }, true),
+          });
+        }
+      }
       if (!evidence.focused && !evidence.skipped_sensors) {
         const certified = batchCertifies(evidence.sensors, input.requiredIds);
         fullPass = input.requiredIds.length > 0 && certified.fullPass;
@@ -269,6 +294,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       const decision = await completion();
       if (input.signal.aborted || now() >= deadline()) continue;
       if (decision.ok) return delivered();
+      updateState((ledger) => setRefusal(ledger, decision.refusal));
       if (automaticRecovery && paths.length === 0) {
         const open = deliverables.filter((item) => item.status === "open").map((item) => item.text);
         const blocker = open.length > 0 ? open.join("; ") : lastReport || decision.refusal;

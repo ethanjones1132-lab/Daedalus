@@ -58,6 +58,10 @@ export interface WorkLedger {
   workspace: string;
   requirements: LedgerRequirement[];
   deliverables: Deliverable[];
+  plan?: string | null;
+  suggestion?: { id: string; why: string } | null;
+  gaps?: string[];
+  refusal?: string | null;
   files: LedgerFile[];
   failedAttempts: FailedAttempt[];
   checks: LedgerCheck[];
@@ -85,6 +89,8 @@ function cloneLedger(ledger: WorkLedger): WorkLedger {
     ...ledger,
     requirements: ledger.requirements.map((item) => ({ ...item })),
     deliverables: ledger.deliverables.map((item) => ({ ...item })),
+    ...(ledger.suggestion ? { suggestion: { ...ledger.suggestion } } : {}),
+    ...(ledger.gaps ? { gaps: [...ledger.gaps] } : {}),
     files: ledger.files.map((file) => ({
       ...file,
       outline: file.outline.map((entry) => ({ ...entry })),
@@ -156,6 +162,10 @@ export function createLedger(input: { workId: string; sessionId: string; objecti
     workspace: input.workspace,
     requirements: [],
     deliverables: [],
+    plan: null,
+    suggestion: null,
+    gaps: [],
+    refusal: null,
     files: [],
     failedAttempts: [],
     checks: [],
@@ -251,6 +261,22 @@ export function setRequirements(ledger: WorkLedger, requirements: LedgerRequirem
   return next;
 }
 
+export function setPlan(ledger: WorkLedger, plan: string | null): WorkLedger {
+  return { ...ledger, plan };
+}
+
+export function setSuggestion(ledger: WorkLedger, suggestion: { id: string; why: string } | null): WorkLedger {
+  return { ...ledger, suggestion: suggestion && { ...suggestion } };
+}
+
+export function setGaps(ledger: WorkLedger, gaps: readonly string[]): WorkLedger {
+  return { ...ledger, gaps: [...gaps] };
+}
+
+export function setRefusal(ledger: WorkLedger, refusal: string | null): WorkLedger {
+  return { ...ledger, refusal };
+}
+
 export function setModelNext(ledger: WorkLedger, nextAction: string): WorkLedger {
   const next = cloneLedger(ledger);
   next.nextAction = nextAction;
@@ -307,7 +333,7 @@ function requirementLine(ledger: WorkLedger, requirement: LedgerRequirement): st
 
 interface CardLine {
   text: string;
-  keep?: boolean;
+  keep?: boolean | "full";
 }
 
 function requirementLines(ledger: WorkLedger): CardLine[] {
@@ -327,6 +353,35 @@ function requirementLines(ledger: WorkLedger): CardLine[] {
     const prefix = `  …and ${omitted.length} more open requirements (`;
     const ids = ellipsize(omitted.join(", "), 200 - prefix.length - 1);
     lines.push({ text: `${prefix}${ids})`, keep: true });
+  }
+  return lines;
+}
+
+function deliverableLines(deliverables: Deliverable[]): CardLine[] {
+  if (deliverables.length === 0) return [];
+  const open = deliverables.filter((item) => item.status === "open");
+  const done = deliverables.filter((item) => item.status === "done");
+  const visibleOpen = open.slice(0, 12);
+  const visibleDone = done.slice(0, 12 - visibleOpen.length);
+  const visible = new Set([...visibleDone, ...visibleOpen]);
+  const lines: CardLine[] = [{ text: "Deliverables: (your reports)", keep: open.length > 0 }];
+  for (const item of deliverables) {
+    if (!visible.has(item)) continue;
+    const id = /^D\d+$/.test(item.id) ? ` ${item.id}` : "";
+    lines.push({
+      text: `  ${item.status === "open" ? "Open" : "Done"}${id}: ${oneLine(item.text)}`,
+      keep: item.status === "open",
+    });
+  }
+  const omittedOpen = open.slice(visibleOpen.length);
+  const omittedDone = done.length - visibleDone.length;
+  if (omittedOpen.length > 0) {
+    const prefix = `  …and ${omittedOpen.length} more open deliverables (`;
+    const suffix = omittedDone > 0 ? `), plus ${omittedDone} done` : ")";
+    const ids = ellipsize(omittedOpen.map((item) => oneLine(item.id)).join(", "), 200 - prefix.length - suffix.length);
+    lines.push({ text: `${prefix}${ids}${suffix}`, keep: true });
+  } else if (omittedDone > 0) {
+    lines.push({ text: `  …and ${omittedDone} more done deliverables` });
   }
   return lines;
 }
@@ -364,8 +419,8 @@ function checkLines(ledger: WorkLedger, compressOlderGreen: boolean): CardLine[]
     }
     const excerpt = capped(check.excerpt, 200);
     lines.push({
-      text: `${oneLine(check.id)} ${check.outcome}${excerpt ? ` ${excerpt}` : ""}`,
-      keep: index === latestFailure,
+      text: `${capped(check.id, 120)} ${check.outcome}${excerpt ? ` ${excerpt}` : ""}`,
+      keep: index === latestFailure ? "full" : false,
     });
   }
   if (collapsed > 0) {
@@ -400,6 +455,7 @@ function renderLines(
   audience: "maker" | "selector" | "review",
   opts: {
     compressOlderGreen: boolean;
+    keepOptionalContext: boolean;
     keepUntouchedOutlines: boolean;
     keepLatestAttemptOnly: boolean;
     visibleFiles: LedgerFile[];
@@ -408,6 +464,18 @@ function renderLines(
 ): CardLine[] {
   const lines: CardLine[] = [{ text: `Objective: ${capped(ledger.objective, 600)}`, keep: true }];
   for (const line of requirementLines(ledger)) lines.push(line);
+  for (const line of deliverableLines(ledger.deliverables)) lines.push(line);
+  if (ledger.refusal?.trim()) {
+    lines.push({ text: `Refused completion: ${oneLine(ledger.refusal)}`, keep: true });
+  }
+  if (opts.keepOptionalContext) {
+    if (ledger.gaps?.length) lines.push({ text: `Coverage gap: ${ledger.gaps.map(oneLine).join("; ")}` });
+    if (ledger.plan?.trim()) lines.push({ text: capped(`Plan (yours): ${ledger.plan}`, 1_500) });
+    if (audience === "selector" && ledger.suggestion) {
+      const { id, why } = ledger.suggestion;
+      lines.push({ text: `Suggested next (yours): ${oneLine(id)} — ${oneLine(why)}` });
+    }
+  }
   if (ledger.files.length > 0) {
     lines.push({ text: "Files you have worked on (current version):" });
     for (const file of opts.visibleFiles) {
@@ -433,13 +501,16 @@ function truncateCard(lines: CardLine[], budget: string, cap: number): string {
   const available = cap - tail.length;
   const kept = lines.filter((line) => line.keep);
   const keptLength = kept.reduce((length, { text }) => length + text.length + 1, 0);
-  // Reserve space for unresolved work, the latest failures, and the next step before cutting the rest.
-  const limit = keptLength <= available ? Infinity : Math.floor(available / kept.length) - 1;
-  let spare = available - kept.reduce((length, { text }) => length + Math.min(text.length, limit) + 1, 0);
+  // Keep the bounded check diagnostic intact. Share the rest among the other protected lines.
+  const full = kept.filter((line) => line.keep === "full");
+  const fullLength = full.reduce((length, { text }) => length + text.length + 1, 0);
+  const limit = keptLength <= available ? Infinity : Math.floor((available - fullLength) / (kept.length - full.length)) - 1;
+  let spare = available - kept.reduce((length, { text, keep }) =>
+    length + (keep === "full" ? text.length : Math.min(text.length, limit)) + 1, 0);
   const body: string[] = [];
   for (const { text, keep } of lines) {
     if (keep) {
-      body.push(ellipsize(text, limit));
+      body.push(keep === "full" ? text : ellipsize(text, limit));
     } else if (spare > 1) {
       const fitted = ellipsize(text, spare - 1);
       body.push(fitted);
@@ -456,6 +527,7 @@ export function renderStateCard(ledger: WorkLedger, options: { audience: "maker"
   const budgetLine = `Budget: segment ${ledger.segment} · ${budget.segmentsLeft} segments left · ${lineCountMinutes(budget.segmentMsLeft)} min left in segment · ${lineCountMinutes(budget.sessionMsLeft)} min left in session${attachmentBudget}`;
   const opts = {
     compressOlderGreen: false,
+    keepOptionalContext: true,
     keepUntouchedOutlines: true,
     keepLatestAttemptOnly: false,
     visibleFiles: [...ledger.files],
@@ -465,6 +537,10 @@ export function renderStateCard(ledger: WorkLedger, options: { audience: "maker"
   const overCap = () => lines.reduce((length, { text }) => length + text.length + 1, budgetLine.length) > cap;
   if (overCap()) {
     opts.compressOlderGreen = true;
+    lines = renderLines(ledger, audience, opts);
+  }
+  if (overCap()) {
+    opts.keepOptionalContext = false;
     lines = renderLines(ledger, audience, opts);
   }
   if (overCap() && audience === "maker") {

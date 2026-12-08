@@ -7,6 +7,7 @@ import { runEngine } from "./engine";
 import { isArtifactRequest, isAuditTurn, isPlanningRequest, isReadOnlyTurn } from "./selector-gate";
 import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import { MAX_ATTACHMENTS, runSelectorLoop, type SelectorLoopResult } from "./selector-loop";
+import { renderSensorEvidence } from "./selector-handoff";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { createTurnJournal, projectWorkHandoff, recordWorkHandoff, type TurnJournal } from "./selector-checkpoints";
 import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evaluateContract, missingBrowserDependencies, receiptsFromSensors, type CheckReceipt, type ReceiptOutcome } from "./selector-contract";
@@ -150,11 +151,11 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       evidence: receipts.find((receipt) => receipt.requirementIds.includes(requirement.id))?.evidenceRef ?? null,
     })));
   };
-  const recordCheck = async (summary: string, fingerprint: string | null = null, source = "check"): Promise<void> => {
+  const recordCheck = async (summary: string, fingerprint: string | null = null, source = "check", excerpt?: string): Promise<void> => {
     const browserCheck = summary.match(/^(Browser (?:entry|dependencies|interaction)) · (?:pass|fail|missing|stale) · /);
     if (browserCheck) browserChecks.set(browserCheck[1]!, summary);
     const check = parseLedgerCheck(summary, fingerprint);
-    if (check) ledger = recordLedgerCheck(ledger, check);
+    if (check) ledger = recordLedgerCheck(ledger, excerpt ? { ...check, excerpt: excerpt.slice(0, 500) } : check);
     journal?.record({ kind: "check", eventKey: `${source}:${attachmentCount}:${summary}`, payload: { summary } });
     await input.onCheck?.(summary);
   };
@@ -182,6 +183,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
     stateCard: (audience, budget) => renderStateCard(ledger, { audience, budget }),
+    onState: (update) => { ledger = update(ledger); },
     deadlineAt: input.deadlineAt,
     ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}),
     ...(input.now ? { now: input.now } : {}),
@@ -240,7 +242,12 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           if (plan.manifest.sensors.length) await recordCheck("Running " + plan.manifest.sensors.map(sensor => sensor.id).join(", "));
           const batch = await input.sensors(request);
           if (checkAudit) auditBatch = batch;
-          for (const sensor of batch.sensors) await recordCheck(sensor.sensor_id + " · " + sensor.status);
+          for (const sensor of batch.sensors) {
+            const diagnostic = sensor.status === "nonzero" || sensor.status === "failed"
+              ? renderSensorEvidence({ counter_vector: {}, sensors: [sensor] }, true)
+              : undefined;
+            await recordCheck(sensor.sensor_id + " · " + sensor.status, null, "check", diagnostic);
+          }
           return batch;
         },
         stateCard: () => renderStateCard(ledger, { audience: "maker", budget: makerCardBudget() }),

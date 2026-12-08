@@ -331,7 +331,7 @@ test("a Python audit runs discovered unittest and leads with the actual failing 
   expect(result.text.split("\n")[0]).toContain("python_unittest: failed (3 tests");
   expect(result.text).toContain("receive overwrites");
   expect(result.ledger?.checks).toEqual([
-    { id: "python_unittest", outcome: "fail", excerpt: "python_unittest · nonzero", fingerprint: null, boundary: "s1·a1·r1" },
+    { id: "python_unittest", outcome: "fail", excerpt: expect.stringContaining("AssertionError: expected 12, got 7"), fingerprint: null, boundary: "s1·a1·r1" },
   ]);
 });
 
@@ -418,6 +418,51 @@ test("selector snapshots use the state card and eligible choices", async () => {
   expect(snapshot).toContain("State card for selector. 4 attachments left.");
   expect(snapshot).toContain("Eligible choices:");
   expect(snapshot).not.toContain("Last harness:");
+});
+
+test("the chat selector carries plan, refusal and failing check evidence into the next round", async () => {
+  const snapshots: string[] = [];
+  const workerCards: string[] = [];
+  const plan = "Fix the comparison and run the stock tests.";
+  let checks = 0;
+  const result = await runChatHarnessSelector({
+    workspace: ROOT, message: "Fix stock.py", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    files: files({ "stock.py": "", "test_stock.py": "" }), flags: { checkpoints: false },
+    fetch: (async (_url, init) => {
+      snapshots.push(JSON.parse(String(init?.body)).messages[1].content);
+      const choice = ["planner", "request_complete", "worker"][snapshots.length - 1];
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ choice }) } }] });
+    }) as typeof fetch,
+    runMaker: async ({ read_only, stateCard }) => {
+      if (read_only) return { narrative: plan };
+      workerCards.push(stateCard ?? "");
+      return {
+        narrative: snapshots.length < 3
+          ? "Done D1: fix the comparison\nOpen D2: verify the empty stock case"
+          : "Done D2: verified the empty stock case",
+        written_paths: ["stock.py"],
+      };
+    },
+    sensors: async () => {
+      if (++checks === 1) {
+        const batch = failedUnit();
+        batch.sensors[0]!.stdout = "AssertionError: empty stock should be zero";
+        return batch;
+      }
+      return { counter_vector: { python_unittest: 0 }, sensors: [passed("python_unittest")] };
+    },
+  });
+
+  expect(snapshots).toHaveLength(3);
+  expect(workerCards[0]).toContain(`Plan (yours): ${plan}`);
+  expect(workerCards[1]).toContain("AssertionError: empty stock should be zero");
+  expect(snapshots[1]).toContain("Open D2: verify the empty stock case");
+  expect(snapshots[1]).toContain("AssertionError: empty stock should be zero");
+  expect(snapshots[2]).toContain("Refused completion: Still open: verify the empty stock case.");
+  expect(workerCards.at(-1)).toContain("Refused completion: Still open: verify the empty stock case.");
+  expect(result.subtype).toBe("success");
+  expect(result.ledger?.refusal).toBeNull();
 });
 
 test("a seven-read zero-write partial result persists real activity and an honest next action", async () => {
@@ -893,7 +938,7 @@ test("the selector keeps a large transcript out of the next choice", async () =>
     request: "fix the tests in stock.py",
     readOnly: false,
     planning: false,
-    gaps: [],
+    gaps: ["untested package"],
     requiredIds: ["python_unittest"],
     deadlineAt: Date.now() + 60_000 * 10,
     signal: new AbortController().signal,
@@ -907,12 +952,16 @@ test("the selector keeps a large transcript out of the next choice", async () =>
       harnessId, run_id: "r", stop_reason: "passed", rounds: 1,
       narrative: `Done: receive accumulates\nOpen: verify the threshold\n${secret}`,
       written_paths: ["stock.py"],
+      suggestion: { id: "verify", why: "check the threshold" },
       sensors: { counter_vector: { python_unittest: 0 }, sensors: [passed("python_unittest")] },
     }),
   });
   expect(result.code).toBe("completion_refused");
   expect(prompts[1]).not.toContain("SECRET-TRANSCRIPT");
   expect(prompts[1]).toContain("receive accumulates");
+  expect(prompts[1]).toContain("Coverage gap: untested package");
+  expect(prompts[1]).toContain("Suggested next (yours): verify — check the threshold");
+  expect(prompts[1]).toContain("Refused completion: Still open: verify the threshold.");
 });
 
 test("the first answer choice starts no harness and two bad choices recover to worker", async () => {

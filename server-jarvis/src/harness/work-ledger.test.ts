@@ -12,8 +12,12 @@ import {
   recordRead,
   recordWrite,
   renderStateCard,
+  setGaps,
   setModelNext,
+  setPlan,
+  setRefusal,
   setRequirements,
+  setSuggestion,
 } from "./work-ledger";
 import type { LedgerRequirement, WorkLedger } from "./work-ledger";
 
@@ -49,6 +53,10 @@ test("creates a version 2 ledger and labels its current boundary", () => {
     workspace: "C:/repo",
     requirements: [],
     deliverables: [],
+    plan: null,
+    suggestion: null,
+    gaps: [],
+    refusal: null,
     files: [],
     failedAttempts: [],
     checks: [],
@@ -325,6 +333,87 @@ test("renderStateCard labels model text as the model's", () => {
 
   expect(card).toContain("Last report (yours, s1·a1·r1): \"Done D1: created the API\"");
   expect(card).toContain("Next (yours): Run the focused checks");
+});
+
+test("the card lists reported done and open deliverables after requirements", () => {
+  let ledger = setRequirements(frozen(makeLedger()), [
+    { id: "R1", text: "Prove parsing", state: "open", evidence: null },
+  ]);
+  ledger = applyMakerReport(frozen(ledger), "Done D1: parser implemented\nOpen D2: exercise invalid input");
+
+  for (const [audience] of audienceCaps) {
+    const card = renderStateCard(frozen(ledger), { audience, budget: budget() });
+    expect(card).toMatch(/R1 Prove parsing \. UNVERIFIED\nDeliverables:[^\n]*\n  Done D1: parser implemented\n  Open D2: exercise invalid input/);
+  }
+});
+
+test("the card shows why completion was refused", () => {
+  const ledger = frozen(setRefusal(frozen(makeLedger()), "The unit suite did not pass."));
+  for (const [audience] of audienceCaps) {
+    expect(renderStateCard(ledger, { audience, budget: budget() }))
+      .toContain("Refused completion: The unit suite did not pass.");
+  }
+});
+
+test("the card lists the workspace coverage gaps", () => {
+  const ledger = frozen(setGaps(frozen(makeLedger()), ["src/app.ts", "no typecheck script"]));
+  for (const [audience] of audienceCaps) {
+    expect(renderStateCard(ledger, { audience, budget: budget() }))
+      .toContain("Coverage gap: src/app.ts; no typecheck script");
+  }
+});
+
+test("the card labels and bounds the plan", () => {
+  const ledger = frozen(setPlan(frozen(makeLedger()), "Inspect the parser. " + "P".repeat(2_000)));
+  for (const [audience] of audienceCaps) {
+    const plan = renderStateCard(ledger, { audience, budget: budget() }).split("\n").find((line) => line.startsWith("Plan (yours):"));
+    expect(plan).toStartWith("Plan (yours): Inspect the parser.");
+    expect(plan!.length).toBeLessThanOrEqual(1_500);
+    expect(plan).toEndWith("…");
+  }
+});
+
+test("only the selector card shows the suggested next harness", () => {
+  const ledger = frozen(setSuggestion(frozen(makeLedger()), { id: "retry", why: "repair the failing parser" }));
+  for (const [audience] of audienceCaps) {
+    const card = renderStateCard(ledger, { audience, budget: budget() });
+    if (audience === "selector") expect(card).toContain("Suggested next (yours): retry — repair the failing parser");
+    else expect(card).not.toContain("Suggested next");
+  }
+});
+
+test("truncation protects open deliverables, the refusal and the latest failure excerpt", () => {
+  let ledger = setRequirements(frozen(makeLedger()), Array.from({ length: 12 }, (_, index) => ({
+    id: `R${index + 1}`, text: "R".repeat(1_000), state: "open", evidence: null,
+  })));
+  ledger = applyMakerReport(frozen(ledger), [
+    "Done D1: a completed change",
+    ...Array.from({ length: 14 }, (_, index) => `Open D${index + 2}: pending ${index + 1} ${"D".repeat(360)}`),
+  ].join("\n"));
+  const diagnostic = "Expected a closing bracket. " + "X".repeat(156) + " diagnostic end";
+  ledger = recordCheck(frozen(ledger), { id: "parser", outcome: "fail", excerpt: diagnostic, fingerprint: null });
+  ledger = setRefusal(frozen(ledger), "Parsing must be verified first.");
+
+  for (const [audience, cap] of audienceCaps) {
+    const card = renderStateCard(frozen(ledger), { audience, budget: budget() });
+    expect(card.length).toBeLessThanOrEqual(cap);
+    expect(card).toContain("[state card truncated]");
+    expect(card.match(/^  Open D\d+: /gm)).toHaveLength(12);
+    expect(card).toContain("…and 2 more open deliverables (D14, D15)");
+    expect(card).toContain("Refused completion: Parsing must be verified first.");
+    expect(card).toContain(`Checks: parser fail ${diagnostic}`);
+  }
+});
+
+test("the maker drops optional handoff sections before dropping untouched outlines", () => {
+  let ledger = observeFile(frozen(makeLedger()), { path: "src/parser.ts", text: "function parse() {}" });
+  ledger = { ...ledger, plan: "P".repeat(1_500), gaps: ["G".repeat(10_000)] };
+
+  const card = renderStateCard(frozen(ledger), { audience: "maker", budget: budget() });
+
+  expect(card).not.toContain("Coverage gap:");
+  expect(card).not.toContain("Plan (yours):");
+  expect(card).toContain("outline: function parse");
 });
 
 test("renderStateCard bounds unresolved requirements, blockers and the escaped report", () => {

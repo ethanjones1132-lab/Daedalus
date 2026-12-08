@@ -78,6 +78,16 @@ test("makerPrompt never calls a later round the first round", () => {
   expect(firstRoundPrompt).toContain("No sensor results yet: this is the first round, so make the brief true.");
 });
 
+test("makerPrompt places the state card between the guides and the round line", () => {
+  const policy = "Apply the narrowest fix.";
+  const card = "Objective: Ship the parser";
+  const prompt = makerPrompt(fixtureManifest(), 2, [], {}, policy, card);
+
+  expect(prompt).toContain("Fix the failing typecheck");
+  expect(prompt).toContain(`[Harness round policy]\n${policy}\n\n${card}\n\nHarness round 2 of 3.`);
+  expect(prompt.indexOf("Fix the failing typecheck")).toBeLessThan(prompt.indexOf(card));
+});
+
 interface HarnessFixtureOptions {
   manifest: HarnessManifest;
   /** Errors the scripted maker removes per round; 0 is a maker that changes nothing. */

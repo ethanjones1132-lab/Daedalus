@@ -540,6 +540,21 @@ test("a failed maker turn without a cause keeps the stop payload unchanged", asy
     .toEqual({ stop_reason: "maker_failed", rounds: 1 });
 });
 
+test("a state card render error is recorded before the maker starts", async () => {
+  let makerCalls = 0;
+  const { input, store } = setup({
+    stateCard: () => { throw new Error("could not render the work ledger"); },
+    runMaker: async () => { makerCalls += 1; },
+  });
+
+  const result = await runEngine(input);
+
+  expect(makerCalls).toBe(0);
+  expect(result.stop_reason).toBe("run_failed");
+  expect(store.getRun(result.run_id)?.events.find((event) => event.event_type === "stopped")?.payload)
+    .toEqual({ stop_reason: "run_failed", rounds: 1, error: "could not render the work ledger" });
+});
+
 test("a maker that throws records the thrown message on the maker_failed stop", async () => {
   const { input, store } = setup({
     runMaker: async () => { throw new Error("delegate lane crashed before its first turn"); },
