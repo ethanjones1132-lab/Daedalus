@@ -19,7 +19,7 @@ import type { HarnessMakerActivityEvent, HarnessMakerConversation, HarnessMakerR
 import type { HarnessRunResult } from "./controller";
 import {
   applyMakerReport, createLedger, observeFile, recordBlocker, recordCheck as recordLedgerCheck,
-  recordFailedAttempt, recordRead, recordWrite, recordWriteConflict, renderStateCard, setRequirements, type LedgerCheck, type StateCardBudget, type WorkLedger,
+  recordFailedAttempt, recordRead, recordRunCodeCall, recordWrite, recordWriteConflict, renderStateCard, setRequirements, type LedgerCheck, type StateCardBudget, type WorkLedger,
 } from "./work-ledger";
 
 export interface ChatSelectorInput {
@@ -348,6 +348,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           onActivity: async (event) => {
             await input.onActivity?.(event);
             recordMakerActivity(journal, event, attachment);
+            if (event.type === "tool_started" && event.tool === "run_code") ledger = recordRunCodeCall(ledger);
             if (event.type === "tool_result" && event.ok && event.tool === "read_file" && event.range && event.target) {
               recordFileRead(event.target, event.range);
             } else if (event.type === "tool_result" && event.ok && event.tool === "read_bundle" && event.ranges) {
@@ -553,6 +554,7 @@ async function finalizeSelectorLedger(
   const withUsage = activity ? {
     ...ledger,
     usage: {
+      ...ledger.usage,
       requests: Math.max(ledger.usage.requests, activity.requests),
       toolCalls: Math.max(ledger.usage.toolCalls, activity.toolCalls),
       promptTokens: activity.promptTokens ?? ledger.usage.promptTokens,
