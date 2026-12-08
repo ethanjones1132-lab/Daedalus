@@ -30,6 +30,7 @@ interface BraceContainer {
 const MAX_ENTRIES = 24;
 const MAX_LABEL_LENGTH = 120;
 const MAX_REGEX_LINE_LENGTH = 2_000;
+const MAX_LITERAL_LINES = 2_000;
 
 function lineStarts(text: string): number[] {
   const starts = [0];
@@ -57,38 +58,85 @@ function sourceLines(text: string): string[] {
   return lines;
 }
 
-type LiteralSyntax = "js" | "go" | "rs" | "java" | "kotlin" | "py";
+type LiteralSyntax = "js" | "go" | "rs" | "java" | "kotlin" | "py" | "swift" | "cs";
 
 interface Literal {
   opening: string;
   closing: string;
-  escapes: boolean;
-  template?: { expressions: number[]; blockComment: boolean };
+  escapes?: "backslash" | "doubled";
+  template?: boolean;
+}
+
+interface SourcePosition {
+  line: number;
+  column: number;
 }
 
 function multilineLiteral(line: string, index: number, syntax?: LiteralSyntax): Literal | undefined {
   const character = line[index];
   if ((syntax === "js" || syntax === "go") && character === "\x60") {
-    return {
-      opening: character,
-      closing: character,
-      escapes: false,
-      template: syntax === "js" ? { expressions: [0], blockComment: false } : undefined,
-    };
+    return { opening: character, closing: character, template: syntax === "js" };
   }
   if (syntax === "rs" && character === "r" && (line[index + 1] === '"' || line[index + 1] === "#")) {
     let quote = index + 1;
     while (line[quote] === "#") quote += 1;
     if (line[quote] === '"') {
-      return { opening: line.slice(index, quote + 1), closing: '"' + line.slice(index + 1, quote), escapes: false };
+      return { opening: line.slice(index, quote + 1), closing: '"' + line.slice(index + 1, quote) };
+    }
+  }
+  if (syntax === "cs") {
+    if (character === "@") {
+      const opening = line.startsWith('@"', index) ? '@"' : line.startsWith('@$"', index) ? '@$"' : undefined;
+      if (opening) return { opening, closing: '"', escapes: "doubled" };
+    }
+    if (character === '"' && line.startsWith('"""', index)) {
+      let end = index + 3;
+      while (line[end] === '"') end += 1;
+      const quotes = line.slice(index, end);
+      return { opening: quotes, closing: quotes };
     }
   }
   if (
     (character === '"' || (syntax === "py" && character === "'"))
-    && (syntax === "py" || syntax === "java" || syntax === "kotlin")
+    && (syntax === "py" || syntax === "java" || syntax === "kotlin" || syntax === "swift")
   ) {
     const triple = character.repeat(3);
-    if (line.startsWith(triple, index)) return { opening: triple, closing: triple, escapes: syntax !== "kotlin" };
+    if (line.startsWith(triple, index)) {
+      return { opening: triple, closing: triple, escapes: syntax === "kotlin" ? undefined : "backslash" };
+    }
+  }
+  return undefined;
+}
+
+function findLiteralEnd(lines: string[], startLine: number, startColumn: number, literal: Literal): SourcePosition | undefined {
+  const template = literal.template ? { expressions: [0], blockComment: false } : undefined;
+  const stop = Math.min(lines.length, startLine + MAX_LITERAL_LINES);
+  for (let line = startLine; line < stop; line += 1) {
+    const start = line === startLine ? startColumn : 0;
+    if (template) {
+      const column = templateEnd(lines[line], start, template);
+      if (template.expressions.length === 0) return { line, column };
+    } else {
+      const column = quotedLiteralEnd(lines[line], start, literal);
+      if (column !== undefined) return { line, column };
+    }
+  }
+  return undefined;
+}
+
+function quotedLiteralEnd(line: string, start: number, literal: Literal): number | undefined {
+  const { closing, escapes } = literal;
+  if (!escapes) {
+    const end = line.indexOf(closing, start);
+    return end === -1 ? undefined : end + closing.length;
+  }
+  for (let index = start; index < line.length; index += 1) {
+    if (escapes === "backslash" && line[index] === "\\") {
+      index += 1;
+    } else if (line.startsWith(closing, index)) {
+      if (escapes === "doubled" && line[index + 1] === '"') index += 1;
+      else return index + closing.length;
+    }
   }
   return undefined;
 }
@@ -108,9 +156,9 @@ interface ScannedLine {
 
 function scanCode(lines: string[], style: CommentStyle, syntax?: LiteralSyntax): ScannedLine[] {
   let inBlockComment = false;
-  let literal: Literal | undefined;
+  let literalEnd: (SourcePosition & { template?: boolean }) | undefined;
   let depth = 0;
-  return lines.map((line) => {
+  return lines.map((line, lineIndex) => {
     if (!line.trim()) return { code: "", indent: line.length, depth, delta: 0 };
     let code = "";
     let keepFrom = 0;
@@ -120,6 +168,16 @@ function scanCode(lines: string[], style: CommentStyle, syntax?: LiteralSyntax):
       keepFrom = to;
     };
     for (let index = 0; index < line.length;) {
+      if (literalEnd) {
+        if (lineIndex < literalEnd.line) {
+          mask(index, line.length);
+          break;
+        }
+        mask(index, literalEnd.column - (literalEnd.template ? 1 : 0));
+        index = literalEnd.column;
+        literalEnd = undefined;
+        continue;
+      }
       const character = line[index];
       const next = line[index + 1];
       if (inBlockComment) {
@@ -130,34 +188,21 @@ function scanCode(lines: string[], style: CommentStyle, syntax?: LiteralSyntax):
         index = resume;
         continue;
       }
-      const opening = literal ? undefined : multilineLiteral(line, index, syntax);
-      literal ??= opening;
-      if (literal) {
-        const from = index;
-        index += opening?.opening.length ?? 0;
-        if (literal.template) {
-          const template = literal.template;
-          index = templateEnd(line, index, template);
-          const closed = template.expressions.length === 0;
-          if (closed) literal = undefined;
-          // Keep single-line template arguments. For longer templates retain
-          // just the delimiters so test.each can find the argument after them.
-          if (!opening || !closed) {
-            mask(from + (opening ? 1 : 0), index - (closed ? 1 : 0));
-          }
+      const opening = multilineLiteral(line, index, syntax);
+      if (opening) {
+        const afterOpen = index + opening.opening.length;
+        const end = findLiteralEnd(lines, lineIndex, afterOpen, opening);
+        if (!end) {
+          // Without a nearby closer, the opener is ordinary source text.
+          index = afterOpen;
+        } else if (end.line === lineIndex) {
+          if (!opening.template) mask(index, end.column);
+          index = end.column;
         } else {
-          while (index < line.length) {
-            if (literal.escapes && line[index] === "\\") {
-              index = Math.min(line.length, index + 2);
-            } else if (line.startsWith(literal.closing, index)) {
-              index += literal.closing.length;
-              literal = undefined;
-              break;
-            } else {
-              index += 1;
-            }
-          }
-          mask(from, index);
+          // Keep template delimiters so test.each can read the following call.
+          mask(opening.template ? afterOpen : index, line.length);
+          literalEnd = { ...end, template: opening.template };
+          break;
         }
         continue;
       }
@@ -189,7 +234,7 @@ function scanCode(lines: string[], style: CommentStyle, syntax?: LiteralSyntax):
   });
 }
 
-function templateEnd(line: string, index: number, template: NonNullable<Literal["template"]>): number {
+function templateEnd(line: string, index: number, template: { expressions: number[]; blockComment: boolean }): number {
   const { expressions } = template;
   while (index < line.length) {
     const character = line[index++];
@@ -585,6 +630,7 @@ function csharpAnchors(lines: string[]): OutlineAnchor[] {
   };
   return bracedAnchors(lines, {
     commentStyle: "slash",
+    literals: "cs",
     topLevel(line, index) {
       const type = typeLabel(line);
       return type ? { label: `${type.keyword} ${type.name}`, from: index + 1 } : undefined;
@@ -607,6 +653,7 @@ function swiftAnchors(lines: string[]): OutlineAnchor[] {
   const typeName = (line: string) => line.match(typePattern)?.[2].split(".").at(-1);
   return bracedAnchors(lines, {
     commentStyle: "slash",
+    literals: "swift",
     topLevel(line, index) {
       const type = line.match(typePattern);
       if (type) return { label: `${type[1]} ${type[2]}`, from: index + 1 };
@@ -712,6 +759,9 @@ function cFunctionAnchor(code: ScannedLine[], index: number): OutlineAnchor | un
 function rubyAnchors(lines: string[]): OutlineAnchor[] {
   const code = scanCode(lines, "hash");
   const blockStart = /^\s*(?:class|module|def|if|unless|case|while|until|begin|for)\b|\bdo(?:\s*\|[^|]*\|)?\s*$/;
+  // Comparisons and shifts do not start an assignment expression.
+  const blockExpression = /(?:(?<![=!<>])=(?!=|>)|\()\s*(?:if|unless|case|while|until|begin)\b/;
+  const returnedBlock = /(?<![\w.:@$])return\s+(if|unless|while|until|case|begin)\b/;
   const anchors: OutlineAnchor[] = [];
   const containers: Array<{ name: string; index: number; end: number; memberIndent?: number }> = [];
 
@@ -729,9 +779,23 @@ function rubyAnchors(lines: string[]): OutlineAnchor[] {
         const bodyIndent = code[body].indent;
         if (depth === 1 && bodyIndent > indent) memberIndent = memberIndent === undefined ? bodyIndent : Math.min(memberIndent, bodyIndent);
         const line = code[body].code.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
-        const starts = blockStart.test(line) ? 1 : 0;
+        let starts = blockStart.test(line) || blockExpression.test(line);
+        if (!starts) {
+          const returned = line.match(returnedBlock);
+          if (returned) {
+            // A bare return can also have a trailing modifier. Check for a body.
+            const next = nextCodeIndex(code, body);
+            const following = next === undefined ? undefined : code[next];
+            starts = returned[1] === "case" || returned[1] === "begin" || (
+              following !== undefined && (
+                following.indent > bodyIndent
+                || (following.indent === bodyIndent && /^\s*(?:else|elsif|end)\b/.test(following.code))
+              )
+            );
+          }
+        }
         const ends = [...line.matchAll(/(?:^|;)\s*end\b/g)].length;
-        depth += starts - ends;
+        depth += (starts ? 1 : 0) - ends;
         if (depth <= 0) {
           end = body + 1;
           break;
@@ -787,19 +851,19 @@ function shellAnchors(lines: string[]): OutlineAnchor[] {
 }
 
 function markdownAnchors(lines: string[]): OutlineAnchor[] {
+  const code = lines.map((line) => line.startsWith("    ") || line.startsWith("\t") ? "" : regexLine(line));
+  const markers = markdownFenceMarkers(code);
   const anchors: OutlineAnchor[] = [];
   let fence: string | undefined;
-  for (let index = 0; index < lines.length; index += 1) {
-    const source = lines[index];
-    if (source.startsWith("    ") || source.startsWith("\t")) continue;
-    const line = regexLine(source);
-    const marker = line.match(/^ {0,3}(\x60{3,}|~{3,})(.*)$/);
+  for (let index = 0; index < code.length; index += 1) {
+    const line = code[index];
+    const marker = markers[index];
     if (fence) {
-      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = undefined;
+      if (marker?.closes && marker.token.startsWith(fence)) fence = undefined;
       continue;
     }
-    if (marker && (marker[1][0] === "~" || !marker[2].includes("\x60"))) {
-      fence = marker[1];
+    if (marker?.opens) {
+      fence = marker.token;
       continue;
     }
     const heading = line.match(/^ {0,3}(#{1,3})[ \t]+(.*)$/);
@@ -809,6 +873,23 @@ function markdownAnchors(lines: string[]): OutlineAnchor[] {
     }
   }
   return anchors;
+}
+
+function markdownFenceMarkers(code: string[]) {
+  const markers: Array<{ token: string; opens: boolean; closes: boolean } | undefined> = [];
+  const longestCloser = { "\x60": 0, "~": 0 };
+  // A fence can only open if a matching closer occurs later in the file.
+  for (let index = code.length - 1; index >= 0; index -= 1) {
+    const match = code[index].match(/^ {0,3}(\x60{3,}|~{3,})(.*)$/);
+    if (!match) continue;
+    const [, token, rest] = match;
+    const delimiter = token[0] === "~" ? "~" : "\x60";
+    const closes = !rest.trim();
+    const opens = token.length <= longestCloser[delimiter] && (delimiter === "~" || !rest.includes("\x60"));
+    markers[index] = { token, opens, closes };
+    if (closes) longestCloser[delimiter] = Math.max(longestCloser[delimiter], token.length);
+  }
+  return markers;
 }
 
 function jsonPropertyOffsets(text: string): Array<{ key: string; offset: number }> {
@@ -842,12 +923,6 @@ function jsonPropertyOffsets(text: string): Array<{ key: string; offset: number 
 }
 
 function dataAnchors(text: string, lines: string[], starts: number[], extension: string): OutlineAnchor[] {
-  if (text.charCodeAt(0) === 0xfeff) {
-    text = text.slice(1);
-    lines[0] = lines[0].slice(1);
-    // Property offsets below are relative to the text without its BOM.
-    starts = lineStarts(text);
-  }
   if (extension === ".json") {
     let parsed: unknown;
     try {
@@ -1062,11 +1137,12 @@ export const OUTLINE_LANGUAGES: ReadonlyArray<{ id: string; extensions: readonly
 );
 
 export function outlineFile(path: string, text: string): OutlineEntry[] {
-  const lines = sourceLines(text);
-  if (lines.length === 0) return [];
+  if (!text) return [];
+  const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const lines = source ? sourceLines(source) : [""];
 
   const extension = extname(path).toLowerCase();
   const rule = languageRules.find(({ extensions }) => extensions.includes(extension));
-  const anchors = rule?.anchors(text, lines, lineStarts(text), extension) ?? [];
+  const anchors = rule?.anchors(source, lines, lineStarts(source), extension) ?? [];
   return finish(anchors.length > 0 ? anchors : fallbackWindows(lines), lines.length);
 }

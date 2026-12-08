@@ -622,3 +622,106 @@ test("M7 HTML scripts share JS string handling and retain IIFE anchors", () => {
     { label: "<script>", from: 2, to: 6 }, { label: "function real", from: 7, to: 10 },
   ]);
 });
+
+test.each([
+  ["value = if ready", "end"],
+  ["kind = case value", "end"],
+  ["result = begin", "end"],
+  ["memo ||= unless ready", "end"],
+  ["publish(if ready", "end)"],
+  ["return begin", "end"],
+  ["return if ready", "end"],
+  ["value = while ready", "end"],
+  ["value = until ready", "end"],
+])("round 2 Ruby keeps the following method after %s", (opener, closer) => {
+  const branch = opener.includes("case") ? ["    when :ready", "      :result"] : ["      :result"];
+  const source = [
+    "class A", "  def foo", "    " + opener, ...branch, "    " + closer, "  end", "  def baz", "  end", "end",
+    "class B", "  def bar", "  end", "end",
+  ].join("\n");
+  expect(outlineFile("classes.rb", source).map(({ label }) => label)).toEqual(["class A", "A.foo", "A.baz", "class B", "B.bar"]);
+});
+
+test("round 2 Ruby keeps return guards and shift assignments as modifiers", () => {
+  const source = [
+    "class A", "  def foo", "    return if ready", "    return :value unless usable", "    flags <<= 1 if selected",
+    "  end", "end", "class B", "  def bar", "  end", "end",
+  ].join("\n");
+  expect(outlineFile("guard.rb", source).map(({ label }) => label)).toEqual(["class A", "A.foo", "class B", "B.bar"]);
+});
+
+test("round 2 JS recovers from a backtick in a regular expression", () => {
+  const source = ["const re = /\x60/;", "function first() {}", "export function second() {}"].join("\n");
+  expect(outlineFile("regex.ts", source)).toEqual([
+    { label: "function first", from: 2, to: 2 },
+    { label: "function second", from: 3, to: 3 },
+  ]);
+});
+
+test.each([
+  ["raw.rs", 'const TEXT: &str = r#"broken', "fn real() {}", "fn real"],
+  ["raw.go", "var text = \x60broken", "func real() {}", "func real"],
+  ["Raw.java", 'String text = """', "class Real {}", "class Real"],
+  ["raw.kt", 'val text = """broken', "fun real() {}", "fun real"],
+  ["raw.py", 'text = """broken', "def real():\n    pass", "def real"],
+  ["raw.swift", 'let text = """', "func real() {}", "func real"],
+  ["Raw.cs", 'var text = @"broken', "class Real {}", "class Real"],
+  ["Raw.cs", 'var text = """', "class Real {}", "class Real"],
+])("round 2 %s keeps declarations after an unmatched multiline opener %s", (path, opener, declaration, label) => {
+  const source = [opener, declaration].join("\n");
+  expect(outlineFile(path, source)).toEqual([{ label, from: 2, to: source.split("\n").length }]);
+});
+
+test("round 2 JS still treats an opener as ordinary text once its string crosses 2,000 lines", () => {
+  const source = (padding: number) => [
+    "const text = \x60", "function hidden() {}", ...Array.from({ length: padding }, () => ""),
+    "\x60;", "function after() {}",
+  ].join("\n");
+  expect(outlineFile("limit.js", source(1_997))).toEqual([{ label: "function after", from: 2_001, to: 2_001 }]);
+  expect(outlineFile("limit.js", source(1_998))).toEqual([
+    { label: "function hidden", from: 2, to: 2_001 },
+    { label: "function after", from: 2_002, to: 2_002 },
+  ]);
+});
+
+test("round 2 Markdown scans headings after an unclosed fence", () => {
+  const source = ["# A", "\x60\x60\x60", "## B", "# C"].join("\n");
+  expect(outlineFile("unclosed.md", source)).toEqual([
+    { label: "# A", from: 1, to: 2 },
+    { label: "## B", from: 3, to: 3 },
+    { label: "# C", from: 4, to: 4 },
+  ]);
+});
+
+test("round 2 Markdown still recognizes a closed fence after an unclosed opener", () => {
+  const source = ["# A", "~~~~", "## B", "~~~text", "# Hidden", "~~~", "# C"].join("\n");
+  expect(outlineFile("unclosed.md", source)).toEqual([
+    { label: "# A", from: 1, to: 2 },
+    { label: "## B", from: 3, to: 6 },
+    { label: "# C", from: 7, to: 7 },
+  ]);
+});
+
+test("round 2 Swift ignores functions inside multiline strings", () => {
+  const source = ['let text = """', "func fake() {}", "Use { here", '"""', "func real() {}"].join("\n");
+  expect(outlineFile("note.swift", source)).toEqual([{ label: "func real", from: 5, to: 5 }]);
+});
+
+test.each([
+  ['var text = @"', 'A doubled quote "" leaves this string open {', '";'],
+  ['var text = """', 'Quotes "" leave this raw string open {', '""";'],
+])("round 2 C# ignores classes inside multiline strings starting with %s", (opener, body, closer) => {
+  const source = [opener, body, "class Fake {}", closer, "class Real {}"].join("\n");
+  expect(outlineFile("Note.cs", source)).toEqual([{ label: "class Real", from: 5, to: 5 }]);
+});
+
+test("round 2 strips a source BOM before scanning without shifting ranges", () => {
+  expect(outlineFile("queue.py", "\uFEFFclass A:\n    def foo(self):\n        pass")).toEqual([
+    { label: "class A", from: 1, to: 1 },
+    { label: "A.foo", from: 2, to: 3 },
+  ]);
+  expect(outlineFile("sample.c", "\uFEFFint first() { return 1; }")).toEqual([
+    { label: "function first", from: 1, to: 1 },
+  ]);
+  expect(outlineFile("empty.txt", "\uFEFF")).toEqual([{ label: "Lines 1-1", from: 1, to: 1 }]);
+});
