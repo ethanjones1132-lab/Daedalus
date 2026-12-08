@@ -1,5 +1,27 @@
 import type { TurnRequirement } from "./turn-requirements";
 
+export type StopCause = "stalled_model" | "segment_budget" | "user_cancelled";
+
+export class StopCauseError extends Error {
+  constructor(readonly stopCause: StopCause, message = stopCause.replaceAll("_", " ")) {
+    super(message);
+    this.name = "StopCauseError";
+  }
+}
+
+export function stopCauseFrom(error: unknown): StopCause | undefined {
+  const seen = new Set<object>();
+  let current = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const candidate = current as { stopCause?: unknown; code?: unknown; cause?: unknown };
+    const value = candidate.stopCause ?? candidate.code;
+    if (value === "stalled_model" || value === "segment_budget" || value === "user_cancelled") return value;
+    current = candidate.cause;
+  }
+  return undefined;
+}
+
 export interface TurnBudget {
   requirement: TurnRequirement;
   complexity: "low" | "medium" | "high";
@@ -198,7 +220,7 @@ export interface LocalGenerationClock {
 
 export type LocalGenerationStatus =
   | { state: "connecting" | "prefill" | "generating" }
-  | { state: "stopped"; cause: "stalled" | "turn_budget" | "cancelled" | "reasoning_limit" };
+  | { state: "stopped"; cause: StopCause | "reasoning_limit" };
 
 /**
  * Separate connection, prefill, semantic progress, and the absolute turn
@@ -206,7 +228,7 @@ export type LocalGenerationStatus =
  * the turn budget stops the body so the outcome can be recorded.
  */
 export function localGenerationStatus(input: LocalGenerationClock): LocalGenerationStatus {
-  if (input.cancelled) return { state: "stopped", cause: "cancelled" };
+  if (input.cancelled) return { state: "stopped", cause: "user_cancelled" };
   if (input.reasoningLimited) return { state: "stopped", cause: "reasoning_limit" };
   if (input.paused) {
     if (input.lastSemanticAt !== undefined) return { state: "generating" };
@@ -214,19 +236,19 @@ export function localGenerationStatus(input: LocalGenerationClock): LocalGenerat
     return { state: "connecting" };
   }
   const workDeadline = input.turnDeadlineAt - Math.max(0, input.reserveMs);
-  if (input.now >= workDeadline) return { state: "stopped", cause: "turn_budget" };
+  if (input.now >= workDeadline) return { state: "stopped", cause: "segment_budget" };
   const prefillDeadline = input.startedAt + input.prefillBudgetMs;
   if (input.headersAt === undefined) {
     return input.now >= prefillDeadline
-      ? { state: "stopped", cause: "stalled" }
+      ? { state: "stopped", cause: "stalled_model" }
       : { state: "connecting" };
   }
   if (input.lastSemanticAt === undefined) {
     return input.now >= prefillDeadline
-      ? { state: "stopped", cause: "stalled" }
+      ? { state: "stopped", cause: "stalled_model" }
       : { state: "prefill" };
   }
-  if (input.now - input.lastSemanticAt >= input.idleMs) return { state: "stopped", cause: "stalled" };
+  if (input.now - input.lastSemanticAt >= input.idleMs) return { state: "stopped", cause: "stalled_model" };
   return { state: "generating" };
 }
 

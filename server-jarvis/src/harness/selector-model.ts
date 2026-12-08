@@ -1,5 +1,11 @@
 import { extractCachedTokensFromUsage } from "../orchestration/prompt-cache-stable";
 import { startInferenceAttempt } from "../inference-metrics";
+import { ResettableWatchdog, defaultTimeoutScheduler, type TimeoutScheduler } from "../stream-liveness";
+import { StopCauseError, stopCauseFrom, type StopCause } from "../orchestration/turn-budget";
+
+const CHOICE_CONNECT_WINDOW_MS = 30_000;
+const CHOICE_PREFILL_WINDOW_MS = 120_000;
+const SEGMENT_OUTCOME_RESERVE_MS = 1_000;
 
 /** The shared prefix enables partial prompt reuse between roles on one slot. */
 export const LOCAL_HARNESS_PREFIX = [
@@ -22,6 +28,51 @@ export interface ChoiceRequest {
   /** When set, the schema also accepts one optional read in the same object. */
   fusedFirstAction?: boolean;
   onUsage?: (usage: { prompt: number | null; completion: number | null }) => Promise<void> | void;
+  deadlineAt?: number;
+  now?: () => number;
+  /** Injectable timer scheduler for deterministic stop-cause tests. */
+  scheduler?: TimeoutScheduler;
+}
+
+function createChoiceRequestSignal(input: ChoiceRequest, parent: AbortSignal) {
+  const controller = new AbortController();
+  const now = input.now ?? Date.now;
+  const scheduler = input.scheduler ?? defaultTimeoutScheduler;
+  const abortFor = (cause: StopCause) => {
+    if (controller.signal.aborted) return;
+    controller.abort(new StopCauseError(cause));
+  };
+  const onParentAbort = () => abortFor(stopCauseFrom(parent.reason) ?? "user_cancelled");
+  const connection = new ResettableWatchdog(CHOICE_CONNECT_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
+  const prefill = new ResettableWatchdog(CHOICE_PREFILL_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
+  const remainingSegmentMs = input.deadlineAt === undefined
+    ? undefined
+    : Math.max(0, input.deadlineAt - SEGMENT_OUTCOME_RESERVE_MS - now());
+  const segment = remainingSegmentMs === undefined
+    ? undefined
+    : new ResettableWatchdog(remainingSegmentMs, () => abortFor("segment_budget"), scheduler);
+  if (parent.aborted) onParentAbort();
+  else parent.addEventListener("abort", onParentAbort, { once: true });
+  if (!controller.signal.aborted && remainingSegmentMs === 0) abortFor("segment_budget");
+  if (!controller.signal.aborted) {
+    connection.start();
+    segment?.start();
+  }
+  return {
+    signal: controller.signal,
+    cause: () => stopCauseFrom(controller.signal.reason) ?? (parent.aborted ? stopCauseFrom(parent.reason) ?? "user_cancelled" : undefined),
+    headersReceived() {
+      connection.stop();
+      if (!controller.signal.aborted) prefill.start();
+    },
+    semanticProgress() { prefill.stop(); },
+    dispose() {
+      connection.stop();
+      prefill.stop();
+      segment?.stop();
+      parent.removeEventListener("abort", onParentAbort);
+    },
+  };
 }
 
 /**
@@ -31,6 +82,7 @@ export interface ChoiceRequest {
  */
 export async function requestHarnessChoice(input: ChoiceRequest): Promise<string> {
   const fetchImpl = input.fetch ?? fetch;
+  const deadlines = createChoiceRequestSignal(input, input.signal);
   const dispatchedAt = Date.now();
   console.log(`[selector] choice dispatch t=${dispatchedAt}`);
   const finishAttempt = startInferenceAttempt({
@@ -63,10 +115,12 @@ export async function requestHarnessChoice(input: ChoiceRequest): Promise<string
     { role: "user", content: input.snapshot },
   ];
   try {
+    const initialCause = deadlines.cause();
+    if (initialCause) throw new StopCauseError(initialCause);
     const response = await fetchImpl(input.url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: input.signal,
+      signal: deadlines.signal,
       redirect: "error",
       body: JSON.stringify({
         model: input.model,
@@ -91,9 +145,12 @@ export async function requestHarnessChoice(input: ChoiceRequest): Promise<string
         temperature: 0,
       }),
     });
+    deadlines.headersReceived();
     if (!response.ok) {
       finishAttempt("http_error");
       const errText = await response.text().catch(() => "");
+      const cause = deadlines.cause();
+      if (cause) throw new StopCauseError(cause, errText);
       const detail = errText.replace(/\s+/g, " ").trim().slice(0, 300);
       throw new Error(detail
         ? `llama.cpp returned HTTP ${response.status}: ${detail}`
@@ -107,9 +164,13 @@ export async function requestHarnessChoice(input: ChoiceRequest): Promise<string
     try {
       body = await response.json() as typeof body;
     } catch (error) {
-      finishAttempt(input.signal.aborted ? "cancelled" : "degenerate_stream");
+      const cause = deadlines.cause() ?? (error instanceof Error && error.name === "TimeoutError" ? "stalled_model" : undefined);
+      if (cause) throw new StopCauseError(cause, error instanceof Error ? error.message : String(error));
       throw error;
     }
+    deadlines.semanticProgress();
+    const cause = deadlines.cause();
+    if (cause) throw new StopCauseError(cause);
     const timings = body?.timings;
     const cached = timings?.cache_n ?? extractCachedTokensFromUsage(body?.usage);
     console.log(`[selector] choice complete ms=${Date.now() - dispatchedAt} prefill_tokens=${timings?.prompt_n ?? "unknown"} cached_tokens=${cached ?? "unknown"} prefill_ms=${timings?.prompt_ms ?? "unknown"}`);
@@ -127,8 +188,15 @@ export async function requestHarnessChoice(input: ChoiceRequest): Promise<string
     if (choice?.finish_reason === "length") return "";
     return typeof content === "string" ? content : "";
   } catch (error) {
+    const cause = deadlines.cause() ?? stopCauseFrom(error) ?? (error instanceof Error && error.name === "TimeoutError" ? "stalled_model" : undefined);
+    if (cause) {
+      finishAttempt(cause === "user_cancelled" ? "cancelled" : "request_timeout");
+      throw new StopCauseError(cause, error instanceof Error ? error.message : String(error));
+    }
     finishAttempt(input.signal.aborted ? "cancelled" : "network_error");
     throw error;
+  } finally {
+    deadlines.dispose();
   }
 }
 

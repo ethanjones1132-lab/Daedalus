@@ -11,6 +11,7 @@ import {
   FORCED_DEEP_READ_EXECUTOR_MS,
   FORCED_DEEP_READ_TURN_MS,
   requestTimeoutMessage,
+  localGenerationStatus,
   scaleLastQueuedStageBudget,
   scaleStageBudgetProportional,
   STAGE_PROPORTIONAL_K,
@@ -19,6 +20,27 @@ import { AgentPool, firstTokenTimeoutFor } from "./agent-pool";
 import { resolveTurnRequirement } from "./turn-requirements";
 
 describe("turn budgets", () => {
+  test("local generation tolerates slow prefill and classifies semantic-idle, segment, and user stops", () => {
+    const clock = {
+      startedAt: 0,
+      now: 89_000,
+      prefillBudgetMs: 120_000,
+      turnDeadlineAt: 240_000,
+      reserveMs: 1_000,
+      idleMs: 45_000,
+      headersAt: 0,
+    };
+    expect(localGenerationStatus(clock)).toEqual({ state: "prefill" });
+    expect(localGenerationStatus({ ...clock, now: 200_000, lastSemanticAt: 190_000 })).toEqual({ state: "generating" });
+    expect(localGenerationStatus({ ...clock, now: 236_000, lastSemanticAt: 190_000 })).toEqual({
+      state: "stopped", cause: "stalled_model",
+    });
+    expect(localGenerationStatus({ ...clock, now: 239_000, lastSemanticAt: 238_000 })).toEqual({
+      state: "stopped", cause: "segment_budget",
+    });
+    expect(localGenerationStatus({ ...clock, cancelled: true })).toEqual({ state: "stopped", cause: "user_cancelled" });
+  });
+
   test("approval waits pause turn and inflight stage clocks, including overlapping approvals", () => {
     const budget = createTurnBudget("full_execution", "high", 0);
     const originalDeadline = budget.deadlineAt;

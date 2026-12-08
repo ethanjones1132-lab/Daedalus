@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../config";
+import { StopCauseError } from "../orchestration/turn-budget";
 import type { HarnessSensorBatch } from "./controller";
 import { runEngine, type EngineInput } from "./engine";
 import { parsePythonUnittest, getHarnessCommand } from "./commands";
@@ -216,8 +217,20 @@ test("a saved finding survives the cap and the deadline", async () => {
     choose: async () => JSON.stringify({ choice: "worker" }),
     runAttachment: async () => { clock = 120_000; return evidence(); },
   });
-  expect(expired.code).toBe("turn_deadline");
+  expect(expired.code).toBe("segment_budget");
   expect(expired.text).toContain("receive overwrites the quantity");
+});
+
+test("the selector preserves each chooser stop cause in its result code", async () => {
+  for (const cause of ["stalled_model", "segment_budget", "user_cancelled"] as const) {
+    const result = await runSelectorLoop({
+      request: "fix stock.py", readOnly: false, planning: false, gaps: [], requiredIds: [],
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      choose: async () => { throw new StopCauseError(cause); },
+      runAttachment: async () => { throw new Error("a stopped chooser must not start an attachment"); },
+    });
+    expect(result.code).toBe(cause);
+  }
 });
 
 test("an implementation retry that still makes no write stops with its blocker", async () => {

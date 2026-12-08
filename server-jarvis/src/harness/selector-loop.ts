@@ -1,4 +1,5 @@
 import type { HarnessRunResult } from "./controller";
+import { stopCauseFrom, type StopCause } from "../orchestration/turn-budget";
 import { catalogue } from "./module";
 import {
   applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, isPlanningOnlyRequest, parseChoice, parseFusedChoice, requestedScope, selectableHarnesses,
@@ -41,7 +42,7 @@ export interface SelectorLoopInput {
   liveDeadlineAt?: () => number;
   now?: () => number;
   signal: AbortSignal;
-  choose(snapshot: string, allowed: readonly string[]): Promise<string>;
+  choose(snapshot: string, allowed: readonly string[], timing: { deadlineAt: number; now: number }): Promise<string>;
   runAttachment(harnessId: string, brief: string): Promise<AttachmentEvidence>;
   onCheck?(line: string): Promise<void> | void;
   onProgress?(line: string): Promise<void> | void;
@@ -103,8 +104,8 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
 
   try {
     for (;;) {
-      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
-      if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "turn_deadline", lastReport), "turn_deadline");
+      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "user_cancelled", lastReport), "user_cancelled");
+      if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "segment_budget", lastReport), "segment_budget");
       if (input.finalizationReserveMs !== undefined && deadline() - now() <= input.finalizationReserveMs) {
         const decision = attachments > 0
           ? await completion()
@@ -126,7 +127,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         `Eligible choices: ${allowed.join(", ")}.`,
         choiceCorrected ? `The previous reply was not one of: ${allowed.join(", ")}.` : "",
       ].filter(Boolean).join("\n\n");
-      const raw = automaticRecovery ? "" : await input.choose(snapshot, allowed);
+      const raw = automaticRecovery ? "" : await input.choose(snapshot, allowed, { deadlineAt: deadline(), now: now() });
       if (input.signal.aborted || now() >= deadline()) continue;
       const fused = !automaticRecovery && input.fusedFirstAction ? parseFusedChoice(raw, allowed) : undefined;
       let choice = automaticRecovery && allowed.includes("worker")
@@ -199,7 +200,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         return finish("partial", finalText(input, deliverables, paths, sensors, "The attachment cap was reached.", "attachment_cap", lastReport), "attachment_cap");
       }
       if (deadline() - now() < MIN_ATTACHMENT_MS) {
-        return finish("partial", finalText(input, deliverables, paths, sensors, "Less than a minute remains, so another harness was not started.", "turn_deadline", lastReport), "turn_deadline");
+        return finish("partial", finalText(input, deliverables, paths, sensors, "Less than a minute remains, so another harness was not started.", "segment_budget", lastReport), "segment_budget");
       }
       const guide = input.audit
         ? "Return grounded findings now. For each defect, give its location and failure in one sentence, then give the later change in one sentence. Quote the exact replacement expression for a localized fix. Use supplied check evidence. Do not edit."
@@ -249,8 +250,8 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       if (evidence.write_block) {
         return finish("partial", finalText(input, deliverables, paths, sensors, evidence.write_block.reason, evidence.stop_reason, lastReport, evidence.write_block.path), "write_denied");
       }
-      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
-      if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "turn_deadline", lastReport), "turn_deadline");
+      if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "user_cancelled", lastReport), "user_cancelled");
+      if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "segment_budget", lastReport), "segment_budget");
       if (evidence.abandoned) return finish("partial", finalText(input, deliverables, paths, sensors, "An attachment did not stop cleanly.", evidence.stop_reason, lastReport), "attachment_abandoned");
       const decision = await completion();
       if (input.signal.aborted || now() >= deadline()) continue;
@@ -271,8 +272,10 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       }
     }
   } catch (error) {
-    if (input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "cancelled", lastReport), "cancelled");
-    if (now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "turn_deadline", lastReport), "turn_deadline");
+    const cause: StopCause | undefined = stopCauseFrom(error);
+    if (cause === "user_cancelled" || input.signal.aborted) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn was cancelled.", "user_cancelled", lastReport), "user_cancelled");
+    if (cause === "segment_budget" || now() >= deadline()) return finish("partial", finalText(input, deliverables, paths, sensors, "The turn deadline was reached.", "segment_budget", lastReport), "segment_budget");
+    if (cause === "stalled_model") return finish("partial", finalText(input, deliverables, paths, sensors, "The local model stopped producing semantic output.", "stalled_model", lastReport), "stalled_model");
     const message = error instanceof Error ? error.message : String(error);
     return finish("partial", finalText(input, deliverables, paths, sensors, message, "selector_failed", lastReport), "selector_failed");
   }

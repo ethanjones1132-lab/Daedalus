@@ -11,10 +11,16 @@ import type { HarnessStore } from "./store";
 import { LOCAL_HARNESS_PREFIX } from "./selector-model";
 import type { MakerInferenceProfile } from "./maker-profile";
 import { startInferenceAttempt } from "../inference-metrics";
+import { ResettableWatchdog, defaultTimeoutScheduler, type TimeoutScheduler } from "../stream-liveness";
+import { StopCauseError, stopCauseFrom, type StopCause } from "../orchestration/turn-budget";
 
 export const INKLING_MAKER_ID = "maker";
 export const MAKER_TOOL_OUTPUT_MAX_CHARS = 6_000;
 const MAX_REQUESTS_PER_ROUND = 12;
+const MODEL_CONNECT_WINDOW_MS = 30_000;
+const MODEL_PREFILL_WINDOW_MS = 120_000;
+const MODEL_SEMANTIC_STALL_WINDOW_MS = 45_000;
+const SEGMENT_OUTCOME_RESERVE_MS = 1_000;
 const PHASES = {
   planning: { effort: "medium", output: 3072, reasoning: 2560 },
   selectorPlanning: { effort: "medium", output: 3072, reasoning: 1024 },
@@ -98,6 +104,7 @@ interface MakerRoundEvidence {
   refused_calls: number;
   invalid_replies: number;
   outcome: "finished" | "unavailable" | "error" | "cancelled" | "request_limit";
+  stop_cause?: StopCause;
   profile_id?: string;
   effort?: string;
   profile_transition?: string;
@@ -143,6 +150,8 @@ interface InklingMakerInput {
   /** After a write lands, skip the next model reply once this time is reached. */
   workDeadlineAt?: number | (() => number);
   now?: () => number;
+  /** Injectable timer scheduler for deterministic stream-liveness tests. */
+  scheduler?: TimeoutScheduler;
 }
 
 /**
@@ -304,17 +313,28 @@ function modelEndpoint(baseUrl: string): URL {
 interface Completion {
   choices?: Array<{
     finish_reason?: string;
-    message?: { content?: string; reasoning_content?: string; reasoning?: string };
-    delta?: { content?: string; reasoning?: string; reasoning_content?: string; thinking?: string };
+    message?: { content?: string; reasoning_content?: string; reasoning?: string; tool_calls?: CompletionToolCall[] };
+    delta?: { content?: string; reasoning?: string; reasoning_content?: string; thinking?: string; tool_calls?: CompletionToolCallDelta[] };
   }>;
   usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
   timings?: { prompt_n?: number; cache_n?: number; predicted_ms?: number; predicted_n?: number };
+}
+
+interface CompletionToolCall {
+  id?: string;
+  type?: string;
+  function?: { name?: string; arguments?: string };
+}
+
+interface CompletionToolCallDelta extends CompletionToolCall {
+  index?: number;
 }
 
 interface LocalDelta {
   reasoning: boolean;
   content: boolean;
   outputChars: number;
+  toolArgumentChars?: number;
   generatedTokens?: number;
   reasoningText?: string;
   responseText?: string;
@@ -322,6 +342,16 @@ interface LocalDelta {
 
 function isEventStream(response: Response): boolean {
   return response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") === true;
+}
+
+function actionFromToolCall(toolCalls: readonly CompletionToolCall[]): string | undefined {
+  const call = toolCalls[0];
+  if (!call?.function?.name || typeof call.function.arguments !== "string") return;
+  try {
+    const args: unknown = JSON.parse(call.function.arguments);
+    if (!isObject(args)) return;
+    return JSON.stringify({ action: "tool_call", tool: call.function.name, arguments: args });
+  } catch { return; }
 }
 
 /**
@@ -336,6 +366,7 @@ async function readStreamingCompletion(
   const aggregate: Completion = { choices: [{ message: { content: "" } }] };
   let content = "";
   let sawChoice = false;
+  const toolCalls = new Map<number, CompletionToolCall>();
   const applyFrame = async (frame: string) => {
     const data = frame.split(/\r?\n/)
       .filter((line) => line.startsWith("data:"))
@@ -353,11 +384,31 @@ async function readStreamingCompletion(
         else if (!content.endsWith(choice.message.content)) content += choice.message.content;
       }
       if (choice.finish_reason !== undefined) aggregate.choices![0]!.finish_reason = choice.finish_reason;
+      for (const delta of choice.delta?.tool_calls ?? []) {
+        const index = delta.index ?? 0;
+        const existing = toolCalls.get(index) ?? {};
+        const currentFunction = existing.function ?? {};
+        const nextFunction = delta.function ?? {};
+        toolCalls.set(index, {
+          ...existing,
+          ...(delta.id ? { id: delta.id } : {}),
+          ...(delta.type ? { type: delta.type } : {}),
+          function: {
+            ...currentFunction,
+            ...(nextFunction.name ? { name: (currentFunction.name ?? "") + nextFunction.name } : {}),
+            ...(typeof nextFunction.arguments === "string"
+              ? { arguments: (currentFunction.arguments ?? "") + nextFunction.arguments }
+              : {}),
+          },
+        });
+      }
       const reasoningText = [choice.delta?.reasoning_content, choice.delta?.reasoning, choice.delta?.thinking]
         .find((value) => typeof value === "string" && value.length > 0);
       const reasoning = Boolean(reasoningText);
+      const toolArgumentChars = [...toolCalls.values()].reduce((total, call) => total + (call.function?.arguments?.length ?? 0), 0);
       await onDelta({ reasoning, reasoningText, responseText: deltaContent, content: typeof deltaContent === "string" && deltaContent.length > 0,
-        outputChars: content.length, ...(chunk.timings?.predicted_n !== undefined ? { generatedTokens: chunk.timings.predicted_n } : {}) });
+        outputChars: content.length, toolArgumentChars,
+        ...(chunk.timings?.predicted_n !== undefined ? { generatedTokens: chunk.timings.predicted_n } : {}) });
     }
     if (chunk.usage) aggregate.usage = chunk.usage;
     if (chunk.timings) aggregate.timings = { ...aggregate.timings, ...chunk.timings };
@@ -367,6 +418,8 @@ async function readStreamingCompletion(
   if (!reader) throw new Error("llama.cpp returned an empty streaming response");
   const decoder = new TextDecoder();
   let pending = "";
+  const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  signal.addEventListener("abort", onAbort, { once: true });
   try {
     while (true) {
       signal.throwIfAborted();
@@ -382,10 +435,13 @@ async function readStreamingCompletion(
     }
     if (pending.trim()) await applyFrame(pending);
   } finally {
+    signal.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
   signal.throwIfAborted();
-  if (sawChoice) aggregate.choices![0]!.message = { content };
+  if (sawChoice) aggregate.choices![0]!.message = {
+    content: content || actionFromToolCall([...toolCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call)) || "",
+  };
   else aggregate.choices = [];
   return aggregate;
 }
@@ -401,8 +457,11 @@ async function readCompletion(
   if (!body.trimStart().startsWith("data:")) {
     const completion = JSON.parse(body) as Completion;
     const msg = completion.choices?.[0]?.message;
+    if (msg && !msg.content && msg.tool_calls) msg.content = actionFromToolCall(msg.tool_calls) ?? "";
     if (msg) await onDelta({ reasoning: Boolean(msg.reasoning_content ?? msg.reasoning), content: Boolean(msg.content),
-      reasoningText: msg.reasoning_content ?? msg.reasoning, responseText: msg.content, outputChars: msg.content?.length ?? 0 });
+      reasoningText: msg.reasoning_content ?? msg.reasoning, responseText: msg.content,
+      outputChars: msg.content?.length ?? 0,
+      toolArgumentChars: msg.tool_calls?.reduce((total, call) => total + (call.function?.arguments?.length ?? 0), 0) ?? 0 });
     return completion;
   }
   return readStreamingCompletion(new Response(body, { headers: { "content-type": "text/event-stream" } }), signal, onDelta);
@@ -493,40 +552,79 @@ function createModelRequestSignal(
   parent: AbortSignal,
   workDeadlineAt: () => number | undefined,
   now: () => number,
-): { signal: AbortSignal; workDeadlineExpired(): boolean; dispose(): void } {
+  scheduler: TimeoutScheduler = defaultTimeoutScheduler,
+): {
+  signal: AbortSignal;
+  workDeadlineExpired(): boolean;
+  stopCause(): StopCause | undefined;
+  headersReceived(): void;
+  semanticProgress(): void;
+  dispose(): void;
+} {
   const controller = new AbortController();
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const onParentAbort = () => controller.abort(parent.reason);
-  if (parent.aborted) onParentAbort();
-  else parent.addEventListener("abort", onParentAbort, { once: true });
-  const expire = () => {
-    timer = undefined;
-    if (parent.aborted) return;
+  let cause: StopCause | undefined;
+  let segmentTimer: unknown;
+  let semanticStarted = false;
+  const startedAt = now();
+  const abortFor = (stopCause: StopCause) => {
+    if (controller.signal.aborted) return;
+    cause = stopCause;
+    const message = stopCause === "stalled_model" ? "The model stopped producing semantic output" :
+      stopCause === "segment_budget" ? "The segment budget expired" : "The user stopped the turn";
+    controller.abort(new StopCauseError(stopCause, message));
+  };
+  const onParentAbort = () => abortFor(stopCauseFrom(parent.reason) ?? "user_cancelled");
+  const connection = new ResettableWatchdog(MODEL_CONNECT_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
+  const prefill = new ResettableWatchdog(MODEL_PREFILL_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
+  const semantic = new ResettableWatchdog(MODEL_SEMANTIC_STALL_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
+  const segmentExpired = (): boolean => {
+    const deadlineAt = workDeadlineAt();
+    if (deadlineAt === undefined) return false;
+    const reserve = Math.min(SEGMENT_OUTCOME_RESERVE_MS, Math.max(0, deadlineAt - startedAt - 1));
+    return now() >= deadlineAt - reserve;
+  };
+  const scheduleSegmentDeadline = () => {
+    segmentTimer = undefined;
+    if (parent.aborted || controller.signal.aborted) return;
     const deadlineAt = workDeadlineAt();
     if (deadlineAt === undefined) return;
-    const remaining = deadlineAt - now();
+    const reserve = Math.min(SEGMENT_OUTCOME_RESERVE_MS, Math.max(0, deadlineAt - startedAt - 1));
+    const remaining = deadlineAt - reserve - now();
     if (remaining > 0) {
-      timer = setTimeout(expire, remaining);
+      segmentTimer = scheduler.setTimeout(scheduleSegmentDeadline, remaining);
       return;
     }
-    timedOut = true;
-    controller.abort(new DOMException("Maker work deadline reached", "TimeoutError"));
+    abortFor("segment_budget");
   };
-  const initialDeadline = workDeadlineAt();
-  if (initialDeadline !== undefined) {
-    const remaining = initialDeadline - now();
-    if (remaining <= 0) expire();
-    else timer = setTimeout(expire, remaining);
+  if (parent.aborted) onParentAbort();
+  else parent.addEventListener("abort", onParentAbort, { once: true });
+  if (!controller.signal.aborted) {
+    connection.start();
+    scheduleSegmentDeadline();
   }
   return {
     signal: controller.signal,
-    workDeadlineExpired: () => {
-      const deadlineAt = workDeadlineAt();
-      return timedOut || (deadlineAt !== undefined && now() >= deadlineAt);
+    workDeadlineExpired: () => cause === "segment_budget" || segmentExpired(),
+    stopCause: () => cause ?? stopCauseFrom(controller.signal.reason) ?? (parent.aborted ? stopCauseFrom(parent.reason) ?? "user_cancelled" : undefined),
+    headersReceived: () => {
+      if (controller.signal.aborted) return;
+      connection.stop();
+      prefill.start();
+    },
+    semanticProgress: () => {
+      if (controller.signal.aborted) return;
+      prefill.stop();
+      if (!semanticStarted) {
+        semanticStarted = true;
+        semantic.start();
+      } else semantic.touch();
     },
     dispose: () => {
-      if (timer !== undefined) clearTimeout(timer);
+      connection.stop();
+      prefill.stop();
+      semantic.stop();
+      if (segmentTimer !== undefined) scheduler.clearTimeout(segmentTimer);
+      segmentTimer = undefined;
       parent.removeEventListener("abort", onParentAbort);
     },
   };
@@ -626,6 +724,15 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
     evidence.report = narrative;
     return { ok: true, narrative };
   };
+  const stopResult = (cause: StopCause): InklingMakerResult => {
+    evidence.stop_cause = cause;
+    evidence.outcome = cause === "user_cancelled" ? "cancelled" : "error";
+    const detail = cause === "stalled_model" ? "The local model stopped producing semantic output." :
+      cause === "segment_budget" ? "The segment budget expired before the model reply completed." :
+      "The user stopped the local model request.";
+    return { ok: false, errorCode: cause, failureDetail: detail };
+  };
+  const inferenceOutcomeForStop = (cause: StopCause) => cause === "user_cancelled" ? "cancelled" as const : "request_timeout" as const;
 
   try {
     const endpoint = modelEndpoint(backend.base_url);
@@ -636,29 +743,33 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         model: backend.model,
         fallback_attempt: fallbackAttempt,
       });
-      const requestDeadline = createModelRequestSignal(signal, workDeadline, clock);
-      if (requestDeadline.workDeadlineExpired()) {
-        finishAttempt(signal.aborted ? "cancelled" : "request_timeout");
+      const requestDeadline = createModelRequestSignal(signal, workDeadline, clock, input.scheduler);
+      const initialStopCause = requestDeadline.stopCause() ?? (requestDeadline.workDeadlineExpired() ? "segment_budget" : undefined);
+      if (initialStopCause) {
+        const cause = initialStopCause;
+        finishAttempt(inferenceOutcomeForStop(cause));
         requestDeadline.dispose();
-        throw requestDeadline.signal.reason ?? new DOMException("Maker work deadline reached", "TimeoutError");
+        throw new StopCauseError(cause);
       }
       try {
         const response = await request(endpoint, { ...init, signal: requestDeadline.signal });
+        requestDeadline.headersReceived();
         if (!response.ok) finishAttempt("http_error");
         return {
           response,
           finishAttempt,
           signal: requestDeadline.signal,
           workDeadlineExpired: requestDeadline.workDeadlineExpired,
+          stopCause: requestDeadline.stopCause,
+          semanticProgress: requestDeadline.semanticProgress,
           dispose: requestDeadline.dispose,
         };
       } catch (error) {
-        finishAttempt(signal.aborted
-          ? "cancelled"
-          : requestDeadline.workDeadlineExpired() || requestTimedOut(error)
-            ? "request_timeout"
-            : "network_error");
+        const cause = requestDeadline.stopCause() ?? (requestDeadline.workDeadlineExpired() ? "segment_budget" : undefined);
+        finishAttempt(cause ? inferenceOutcomeForStop(cause) : signal.aborted ? "cancelled" : requestTimedOut(error) ? "request_timeout" : "network_error");
         requestDeadline.dispose();
+        if (cause) throw new StopCauseError(cause, error instanceof Error ? error.message : String(error));
+        if (signal.aborted) throw new StopCauseError("user_cancelled", error instanceof Error ? error.message : String(error));
         throw error;
       }
     };
@@ -734,6 +845,8 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       let finishAttempt: ReturnType<typeof startInferenceAttempt> | undefined;
       let requestSignal = signal;
       let requestDeadlineExpired: (() => boolean) | undefined;
+      let requestStopCause: (() => StopCause | undefined) | undefined;
+      let requestSemanticProgress: (() => void) | undefined;
       let disposeRequest = () => {};
       let fallbackAttempt = 0;
       try {
@@ -750,10 +863,14 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         finishAttempt = tracked.finishAttempt;
         requestSignal = tracked.signal;
         requestDeadlineExpired = tracked.workDeadlineExpired;
+        requestStopCause = tracked.stopCause;
+        requestSemanticProgress = tracked.semanticProgress;
         disposeRequest = tracked.dispose;
       } catch (error) {
-        signal.throwIfAborted();
-        if (workWindowClosed()) return finalizeForChecks();
+        const cause = stopCauseFrom(error) ?? (signal.aborted
+          ? stopCauseFrom(signal.reason) ?? "user_cancelled"
+          : workWindowClosed() ? "segment_budget" : undefined);
+        if (cause) return stopResult(cause);
         // An unreachable backend is an outage on every round and step. Gating
         // this on round 1 made a later round fail outright instead of reaching
         // the caller's fallback, so the outage is reported wherever it happens.
@@ -764,12 +881,16 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             ok: false, errorCode: "timeout",
             failureDetail: `llama.cpp request timed out: ${boundedDetail(error)}`,
           };
-        } else throw error;
+        } else {
+          evidence.outcome = "error";
+          return { ok: false, errorCode: "network_error", failureDetail: boundedDetail(error) };
+        }
       }
-      if (workWindowClosed() || requestDeadlineExpired?.()) {
+      const headerStopCause = requestStopCause?.() ?? (workWindowClosed() ? "segment_budget" : undefined);
+      if (headerStopCause || requestDeadlineExpired?.()) {
         await response?.body?.cancel();
         disposeRequest();
-        return finalizeForChecks();
+        return stopResult(headerStopCause ?? "segment_budget");
       }
       // llama.cpp answers 502/503/504 while a proxy or the model loader is not
       // ready; that is the same outage regardless of which round or step saw it.
@@ -783,8 +904,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       // it, so this retry only fires when that effort was what the server saw.
       if (response.status === 500 && effort === "medium") {
         const errText = await response.text().catch(() => "");
+        const responseTextStop = requestStopCause?.() ?? (workWindowClosed() ? "segment_budget" : undefined);
         disposeRequest();
-        if (workWindowClosed()) return finalizeForChecks();
+        if (responseTextStop) return stopResult(responseTextStop);
         if (!/reasoning|effort|medium/i.test(errText)) {
           evidence.outcome = "error";
           return {
@@ -809,12 +931,15 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         finishAttempt = tracked.finishAttempt;
         requestSignal = tracked.signal;
         requestDeadlineExpired = tracked.workDeadlineExpired;
+        requestStopCause = tracked.stopCause;
+        requestSemanticProgress = tracked.semanticProgress;
         disposeRequest = tracked.dispose;
       }
       if (response.status === 500 && input.profile && !profileRetried && evidence.tool_calls === 0) {
         const errText = await response.text().catch(() => "");
+        const responseTextStop = requestStopCause?.() ?? (workWindowClosed() ? "segment_budget" : undefined);
         disposeRequest();
-        if (workWindowClosed()) return finalizeForChecks();
+        if (responseTextStop) return stopResult(responseTextStop);
         if (/template|reasoning|effort|thinking/i.test(errText)) {
           profileRetried = true;
           evidence.profile_transition = `${input.profile.id}->legacy`;
@@ -836,6 +961,8 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           finishAttempt = tracked.finishAttempt;
           requestSignal = tracked.signal;
           requestDeadlineExpired = tracked.workDeadlineExpired;
+          requestStopCause = tracked.stopCause;
+          requestSemanticProgress = tracked.semanticProgress;
           disposeRequest = tracked.dispose;
         } else {
           evidence.outcome = "error";
@@ -856,15 +983,28 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
 
       let completion: Awaited<ReturnType<typeof readCompletion>>;
       try {
-        completion = await readCompletion(response, requestSignal, activityRequest.onDelta);
+        let lastSemanticSize = 0;
+        completion = await readCompletion(response, requestSignal, async (delta) => {
+          const semanticSize = delta.outputChars + (delta.toolArgumentChars ?? 0);
+          if (semanticSize > lastSemanticSize) {
+            lastSemanticSize = semanticSize;
+            requestSemanticProgress?.();
+          }
+          await activityRequest.onDelta(delta);
+        });
       } catch (error) {
-        signal.throwIfAborted();
-        if (workWindowClosed() || requestDeadlineExpired?.()) {
-          finishAttempt?.("request_timeout");
-          return finalizeForChecks();
+        const cause = requestStopCause?.() ?? stopCauseFrom(error) ?? (signal.aborted
+          ? stopCauseFrom(signal.reason) ?? "user_cancelled"
+          : workWindowClosed() || requestDeadlineExpired?.() ? "segment_budget" : undefined);
+        if (cause) {
+          finishAttempt?.(inferenceOutcomeForStop(cause));
+          return stopResult(cause);
         }
-        finishAttempt?.(requestTimedOut(error) ? "request_timeout" : "degenerate_stream");
-        throw error;
+        finishAttempt?.(requestTimedOut(error) ? "request_timeout" : "network_error");
+        evidence.outcome = "error";
+        return requestTimedOut(error)
+          ? { ok: false, errorCode: "timeout", failureDetail: `llama.cpp request timed out: ${boundedDetail(error)}` }
+          : { ok: false, errorCode: "network_error", failureDetail: boundedDetail(error) };
       } finally {
         await activityRequest.flush();
         disposeRequest();
@@ -877,7 +1017,8 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           ? "success"
           : "empty_completion");
       signal.throwIfAborted();
-      if (workWindowClosed() || requestDeadlineExpired?.()) return finalizeForChecks();
+      const completionStopCause = requestStopCause?.() ?? (workWindowClosed() ? "segment_budget" : undefined);
+      if (completionStopCause || requestDeadlineExpired?.()) return stopResult(completionStopCause ?? "segment_budget");
       const cached = completion.timings?.cache_n ?? completion.usage?.prompt_tokens_details?.cached_tokens;
       const promptTokens = completion.usage?.prompt_tokens;
       const requestPrefillTokens = completion.timings?.prompt_n ??
@@ -1051,7 +1192,10 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       failureDetail: `the maker used all ${MAX_REQUESTS_PER_ROUND} requests in round ${round} without finishing`,
     };
   } catch (error) {
-    if (!signal.aborted && workWindowClosed()) return finalizeForChecks();
+    const cause = stopCauseFrom(error) ?? (signal.aborted
+      ? stopCauseFrom(signal.reason) ?? "user_cancelled"
+      : workWindowClosed() ? "segment_budget" : undefined);
+    if (cause) return stopResult(cause);
     throw error;
   } finally {
     if (signal.aborted) evidence.outcome = "cancelled";

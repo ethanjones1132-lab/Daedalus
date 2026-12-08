@@ -1,6 +1,30 @@
 import { describe, expect, it } from "bun:test";
 import { inferenceMetricsSnapshot } from "../inference-metrics";
+import { StopCauseError } from "../orchestration/turn-budget";
 import { requestHarnessChoice } from "./selector-model";
+
+class VirtualClock {
+  now = 0;
+  private nextId = 1;
+  private readonly tasks = new Map<number, { at: number; callback: () => void }>();
+  setTimeout(callback: () => void, delayMs: number): number {
+    const id = this.nextId++;
+    this.tasks.set(id, { at: this.now + Math.max(0, delayMs), callback });
+    return id;
+  }
+  clearTimeout(handle: unknown): void { this.tasks.delete(Number(handle)); }
+  advanceBy(ms: number): void {
+    const target = this.now + ms;
+    for (;;) {
+      const next = [...this.tasks.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > target) break;
+      this.now = next[1].at;
+      this.tasks.delete(next[0]);
+      next[1].callback();
+    }
+    this.now = target;
+  }
+}
 
 async function choose(model: string, fetch: typeof globalThis.fetch, signal = new AbortController().signal): Promise<string> {
   return requestHarnessChoice({
@@ -60,5 +84,61 @@ describe("selector request inference metrics", () => {
       choices: [{ finish_reason: "length", message: { content: "partial" } }],
     }))).resolves.toBe("");
     expect(latestAttempt(model)).toMatchObject({ outcome: "truncated", provider: "llama_cpp" });
+  });
+
+  it("classifies a silent chooser response as stalled_model", async () => {
+    const clock = new VirtualClock();
+    let requestSignal: AbortSignal | undefined;
+    const model = "selector-stalled-model";
+    const response = new Response(null, { status: 200 });
+    response.json = async () => new Promise((_resolve, reject) => {
+      requestSignal?.addEventListener("abort", () => reject(new Error("generic chooser body abort")), { once: true });
+      clock.advanceBy(120_000);
+    });
+    await expect(requestHarnessChoice({
+      url: "http://127.0.0.1:8080/v1/chat/completions", model,
+      system: "pick", snapshot: "state", allowed: ["worker"], signal: new AbortController().signal,
+      now: () => clock.now, scheduler: clock,
+      fetch: async (_url, init) => { requestSignal = init.signal as AbortSignal; return response; },
+    })).rejects.toMatchObject({ stopCause: "stalled_model" });
+    expect(latestAttempt(model)).toMatchObject({ outcome: "request_timeout" });
+  });
+
+  it("classifies chooser expiry as segment_budget", async () => {
+    const clock = new VirtualClock();
+    const model = "selector-segment-budget";
+    let pendingSignal: AbortSignal | undefined;
+    const response = new Response(null, { status: 200 });
+    response.json = async () => new Promise((_resolve, reject) => {
+      const requestSignal = pendingSignal;
+      requestSignal?.addEventListener("abort", () => reject(new Error("generic chooser body abort")), { once: true });
+      clock.advanceBy(60_000);
+    });
+    await expect(requestHarnessChoice({
+      url: "http://127.0.0.1:8080/v1/chat/completions", model,
+      system: "pick", snapshot: "state", allowed: ["worker"], signal: new AbortController().signal,
+      deadlineAt: 60_000, now: () => clock.now, scheduler: clock,
+      fetch: async (_url, init) => { pendingSignal = init.signal as AbortSignal; return response; },
+    })).rejects.toMatchObject({ stopCause: "segment_budget" });
+    expect(latestAttempt(model)).toMatchObject({ outcome: "request_timeout" });
+  });
+
+  it("classifies the turn abort as user_cancelled", async () => {
+    const model = "selector-user-cancelled";
+    const aborter = new AbortController();
+    let started!: () => void;
+    const requestStarted = new Promise<void>((resolve) => { started = resolve; });
+    const result = requestHarnessChoice({
+      url: "http://127.0.0.1:8080/v1/chat/completions", model,
+      system: "pick", snapshot: "state", allowed: ["worker"], signal: aborter.signal,
+      fetch: async (_url, init) => new Promise<Response>((_resolve, reject) => {
+        (init.signal as AbortSignal).addEventListener("abort", () => reject(new Error("generic fetch abort")), { once: true });
+        started();
+      }),
+    });
+    await requestStarted;
+    aborter.abort(new Error("user pressed Stop"));
+    await expect(result).rejects.toMatchObject({ stopCause: "user_cancelled" });
+    expect(latestAttempt(model)).toMatchObject({ outcome: "cancelled" });
   });
 });

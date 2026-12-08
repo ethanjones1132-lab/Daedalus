@@ -44,6 +44,36 @@ function fakeMaker(replies: unknown[], fails: string[] = [], intercept?: (call: 
   return { run, calls, events, requests, refusals };
 }
 
+class VirtualClock {
+  now = 0;
+  private nextId = 1;
+  private readonly tasks = new Map<number, { at: number; callback: () => void }>();
+
+  setTimeout(callback: () => void, delayMs: number): number {
+    const id = this.nextId++;
+    this.tasks.set(id, { at: this.now + Math.max(0, delayMs), callback });
+    return id;
+  }
+
+  clearTimeout(handle: unknown): void {
+    this.tasks.delete(Number(handle));
+  }
+
+  advanceBy(ms: number): void {
+    const target = this.now + ms;
+    for (;;) {
+      const next = [...this.tasks.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > target) break;
+      this.now = next[1].at;
+      this.tasks.delete(next[0]);
+      next[1].callback();
+    }
+    this.now = target;
+  }
+}
+
+const sse = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
+
 describe("Inkling maker tool loop", () => {
   test("refuses the previous call with identical arguments and reports it to the model", async () => {
     const maker = fakeMaker([read("a.ts"), read("a.ts"), finish]);
@@ -482,65 +512,59 @@ describe("Inkling maker tool loop", () => {
     expect(JSON.stringify(attempts)).not.toContain('"summary":"Done"');
   });
 
-  test("bounds an in-flight model read by the work deadline and returns for final checks", async () => {
+  test("bounds an in-flight model request by the segment budget and reserves outcome time", async () => {
+    const clock = new VirtualClock();
     let deadlineAbortObserved = false;
-    const startedAt = Date.now();
     const result = await runInklingMaker({
       prompt: "Inspect the browser game",
       backend: { base_url: "http://127.0.0.1:9/v1", model: "work-deadline-test" },
       round: 1,
       signal: new AbortController().signal,
-      workDeadlineAt: startedAt + 40,
+      now: () => clock.now, scheduler: clock, workDeadlineAt: 20_000,
       tools: [],
       recordEvent: () => {},
       request: async (_url, init) => new Promise<Response>((_resolve, reject) => {
         const requestSignal = init.signal as AbortSignal;
-        const guard = setTimeout(() => reject(new Error("work deadline did not abort the request")), 400);
         requestSignal.addEventListener("abort", () => {
           deadlineAbortObserved = true;
-          clearTimeout(guard);
           reject(requestSignal.reason);
         }, { once: true });
+        clock.advanceBy(20_000);
       }),
     });
 
     expect(deadlineAbortObserved).toBe(true);
-    expect(Date.now() - startedAt).toBeLessThan(300);
-    expect(result).toMatchObject({
-      ok: true,
-      narrative: "Work time ended; the app is checking the current workspace now.",
-    });
+    expect(clock.now).toBe(20_000);
+    expect(result).toMatchObject({ ok: false, errorCode: "segment_budget" });
   });
 
   test("rechecks an extended live work deadline before aborting an in-flight request", async () => {
+    const clock = new VirtualClock();
     let deadlineAbortAt: number | undefined;
-    const startedAt = Date.now();
-    let deadlineAt = startedAt + 60;
-    setTimeout(() => { deadlineAt = startedAt + 240; }, 20);
+    let deadlineAt = 10_000;
     const result = await runInklingMaker({
       prompt: "Inspect the browser game",
       backend: { base_url: "http://127.0.0.1:9/v1", model: "work-deadline-extension-test" },
       round: 1,
       signal: new AbortController().signal,
+      now: () => clock.now, scheduler: clock,
       workDeadlineAt: () => deadlineAt,
       tools: [],
       recordEvent: () => {},
       request: async (_url, init) => new Promise<Response>((_resolve, reject) => {
         const requestSignal = init.signal as AbortSignal;
-        const guard = setTimeout(() => reject(new Error("extended work deadline did not abort the request")), 800);
         requestSignal.addEventListener("abort", () => {
-          deadlineAbortAt = Date.now();
-          clearTimeout(guard);
+          deadlineAbortAt = clock.now;
           reject(requestSignal.reason);
         }, { once: true });
+        clock.advanceBy(8_000);
+        deadlineAt = 20_000;
+        clock.advanceBy(12_000);
       }),
     });
 
-    expect(deadlineAbortAt).toBeGreaterThanOrEqual(startedAt + 190);
-    expect(result).toMatchObject({
-      ok: true,
-      narrative: "Work time ended; the app is checking the current workspace now.",
-    });
+    expect(deadlineAbortAt).toBe(19_000);
+    expect(result).toMatchObject({ ok: false, errorCode: "segment_budget" });
   });
 
   test("reports a request timeout with its own code, never an outage", async () => {
@@ -757,7 +781,7 @@ describe("Inkling maker tool loop", () => {
     let writes = 0;
     const stopped = await runInklingMaker({
       prompt: "Fix", backend: { base_url: "http://127.0.0.1:9/v1", model: "gemma-test" },
-      signal, round: 1, workDeadlineAt: () => writes > 0 ? 0 : 10, now: () => 1,
+      signal, round: 1, workDeadlineAt: () => writes > 0 ? 0 : undefined, now: () => 1,
       tools: [{ ...tool, execute: async () => { writes += 1; return { ok: true, output: "wrote" }; } }],
       recordEvent: () => {},
       request: async () => {
@@ -771,5 +795,155 @@ describe("Inkling maker tool loop", () => {
     expect(writes).toBe(1);
     expect(stopped).toMatchObject({ ok: true });
     expect(stopped.ok && stopped.narrative).toContain("Work time ended");
+  });
+
+  test("a slow prefill followed by a long streamed tool call executes once", async () => {
+    const clock = new VirtualClock();
+    const signal = new AbortController().signal;
+    const calls: string[] = [];
+    const argumentText = JSON.stringify({ path: "src/slow.ts" });
+    const frames = Array.from(argumentText, (character, index) => ({
+      advance: index === 0 ? 89_000 : 120_000 / Math.max(1, argumentText.length - 1),
+      value: { choices: [{ delta: { tool_calls: [{
+        index: 0,
+        ...(index === 0 ? { id: "call-1", type: "function", function: { name: "read_file", arguments: character } } :
+          { function: { arguments: character } }),
+      }] } }] },
+    }));
+    frames.push({ advance: 0, value: { choices: [{ delta: {}, finish_reason: "stop" }] } });
+    let requestCount = 0;
+    const result = await runInklingMaker({
+      prompt: "Read the requested file", backend: { base_url: "http://127.0.0.1:8080/v1", model: "qwen" },
+      signal, round: 1, now: () => clock.now, scheduler: clock, workDeadlineAt: 240_000,
+      tools: [{
+        definition: {
+          name: "read_file", description: "read",
+          parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+        },
+        execute: async (args) => { calls.push(String(args.path)); return { ok: true, output: "file contents" }; },
+      }],
+      recordEvent: () => {},
+      request: async () => {
+        requestCount++;
+        if (requestCount > 1) return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(finish) } }] });
+        const encoder = new TextEncoder();
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const frame = frames.shift();
+            if (!frame) { controller.close(); return; }
+            clock.advanceBy(frame.advance);
+            controller.enqueue(encoder.encode(sse(frame.value)));
+          },
+        }, { highWaterMark: 0 });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+
+    expect(calls).toEqual(["src/slow.ts"]);
+    expect(requestCount).toBe(2);
+    expect(result).toMatchObject({ ok: true, narrative: "Done" });
+    expect(result.ok && result.errorCode).not.toBe("stalled_model");
+  });
+
+  test("silent output and heartbeat-only output both stop as stalled_model", async () => {
+    for (const heartbeatOnly of [false, true]) {
+      const clock = new VirtualClock();
+      let requestCount = 0;
+      const events: HarnessMakerEvent[] = [];
+      const resultPromise = runInklingMaker({
+        prompt: "Wait for a response", backend: { base_url: "http://127.0.0.1:8080/v1", model: "qwen" },
+        signal: new AbortController().signal, round: 1, now: () => clock.now, scheduler: clock,
+        workDeadlineAt: 1_000_000, tools: [], recordEvent: (event) => { events.push(event); },
+        request: async (_url, init) => {
+          requestCount++;
+          const requestSignal = init.signal as AbortSignal;
+          const encoder = new TextEncoder();
+          const advances = heartbeatOnly ? [30_000, 30_000, 30_000, 30_000, 30_000] : [130_000];
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              const advance = advances.shift();
+              if (advance === undefined) { controller.close(); return; }
+              clock.advanceBy(advance);
+              if (requestSignal.aborted) return;
+              if (heartbeatOnly) controller.enqueue(encoder.encode(sse({ choices: [{ delta: { content: "" } }] })));
+              else controller.close();
+            },
+          }, { highWaterMark: 0 });
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        },
+      });
+      await expect(resultPromise).resolves.toMatchObject({ ok: false, errorCode: "stalled_model" });
+      expect(requestCount).toBe(1);
+      expect(events).toContainEqual(expect.objectContaining({
+        event_type: "maker_round", payload: expect.objectContaining({ stop_cause: "stalled_model" }),
+      }));
+    }
+  });
+
+  test("a generic streamed-body abort at the segment deadline is classified as segment_budget", async () => {
+    const clock = new VirtualClock();
+    const deadlineAt = 60_000;
+    let requestSignal: AbortSignal | undefined;
+    let bodyAbortObserved = false;
+    const events: HarnessMakerEvent[] = [];
+    const result = await runInklingMaker({
+      prompt: "Read the requested file", backend: { base_url: "http://127.0.0.1:8080/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, now: () => clock.now, scheduler: clock,
+      workDeadlineAt: deadlineAt, tools: [], recordEvent: (event) => { events.push(event); },
+      request: async (_url, init) => {
+        requestSignal = init.signal as AbortSignal;
+        let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
+        requestSignal.addEventListener("abort", () => {
+          bodyAbortObserved = true;
+          try { bodyController?.error(new Error("generic body abort from runtime")); } catch { /* already cancelled */ }
+        }, { once: true });
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) { bodyController = controller; },
+          pull(controller) {
+            clock.advanceBy(deadlineAt);
+            if (!requestSignal?.aborted) controller.error(new Error("generic body abort from runtime"));
+          },
+        }, { highWaterMark: 0 });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+
+    expect(bodyAbortObserved).toBe(true);
+    expect(result).toMatchObject({ ok: false, errorCode: "segment_budget" });
+    expect(events).toContainEqual(expect.objectContaining({
+      event_type: "maker_round", payload: expect.objectContaining({ stop_cause: "segment_budget" }),
+    }));
+  });
+
+  test("a user Stop that aborts a streamed body is classified as user_cancelled", async () => {
+    const clock = new VirtualClock();
+    const aborter = new AbortController();
+    const events: HarnessMakerEvent[] = [];
+    let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let markReadStarted!: () => void;
+    const readStarted = new Promise<void>((resolve) => { markReadStarted = resolve; });
+    const resultPromise = runInklingMaker({
+      prompt: "Read the requested file", backend: { base_url: "http://127.0.0.1:8080/v1", model: "qwen" },
+      signal: aborter.signal, round: 1, now: () => clock.now, scheduler: clock,
+      tools: [], recordEvent: (event) => { events.push(event); },
+      request: async (_url, init) => {
+        const requestSignal = init.signal as AbortSignal;
+        requestSignal.addEventListener("abort", () => {
+          try { bodyController?.error(new Error("generic body abort from runtime")); } catch { /* stream already cancelled */ }
+        });
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) { bodyController = controller; },
+          pull() { markReadStarted(); return new Promise<void>(() => {}); },
+        }, { highWaterMark: 0 });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    await readStarted;
+    aborter.abort(new Error("user pressed Stop"));
+
+    await expect(resultPromise).resolves.toMatchObject({ ok: false, errorCode: "user_cancelled" });
+    expect(events).toContainEqual(expect.objectContaining({
+      event_type: "maker_round", payload: expect.objectContaining({ stop_cause: "user_cancelled" }),
+    }));
   });
 });

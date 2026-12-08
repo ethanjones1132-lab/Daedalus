@@ -8,7 +8,7 @@ export interface IntervalScheduler {
   clearInterval(handle: unknown): void;
 }
 
-const defaultTimeoutScheduler: TimeoutScheduler = {
+export const defaultTimeoutScheduler: TimeoutScheduler = {
   setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };

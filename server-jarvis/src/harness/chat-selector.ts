@@ -127,7 +127,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       await input.onCheck?.(summary);
     },
     ...(input.onProgress ? { onProgress: input.onProgress } : {}),
-    choose: async (snapshot, allowed) => {
+    choose: async (snapshot, allowed, timing) => {
       if (startWithWorker && allowed.includes("worker")) {
         startWithWorker = false;
         await input.onProgress?.("New workspace build · starting worker");
@@ -149,6 +149,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       snapshot,
       allowed,
       signal: input.signal,
+      deadlineAt: timing.deadlineAt,
+      ...(input.now ? { now: input.now } : {}),
       ...(flags.fusedFirstAction ? { fusedFirstAction: true } : {}),
       ...(input.fetch ? { fetch: input.fetch } : {}),
       });
