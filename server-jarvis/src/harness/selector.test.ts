@@ -366,6 +366,60 @@ test("chat stops at the first complete worker batch without another model choice
   expect(result.text).toContain("low includes the threshold");
 });
 
+test("the second attachment sees what the first one read", async () => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-selector-state-card-read-"));
+  const source = "export function existing() { return 1; }\n";
+  let attachment = 0;
+  let secondAttachmentCard = "";
+  try {
+    await writeFile(path.join(workspace, "sample.ts"), source);
+    const sha256 = fingerprintBytes(Buffer.from(source), "sample.ts").sha256;
+    const result = await runChatHarnessSelector({
+      workspace, message: "Fix sample.ts", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      files: files({ "sample.ts": source }), flags: { checkpoints: false },
+      fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] })) as typeof fetch,
+      runMaker: async (maker) => {
+        if (maker.round === 1) attachment += 1;
+        if (attachment === 1 && maker.round === 1) {
+          await maker.onActivity?.({
+            type: "tool_result", round: maker.round, request: 1, call_id: "read-sample", tool: "read_file", ok: true,
+            target: "sample.ts", summary: "Read sample.ts.", range: { from: 1, to: 1, sha256 },
+          });
+          return { narrative: "Read sample.ts; the requested edit is still open." };
+        }
+        if (attachment === 2 && maker.round === 1) {
+          secondAttachmentCard = maker.stateCard ?? "";
+          return { narrative: "Done D1: updated the sample implementation", written_paths: ["sample.ts"] };
+        }
+        return { narrative: "The edit remains open." };
+      },
+      sensors: async () => ({ sensors: [], counter_vector: {} }),
+    });
+
+    expect(attachment).toBeGreaterThanOrEqual(2);
+    expect(secondAttachmentCard).toContain("You last saw lines 1-1");
+    expect(result.ledger?.files[0]?.path).toBe("sample.ts");
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("selector snapshots use the state card and eligible choices", async () => {
+  let snapshot = "";
+  await runSelectorLoop({
+    request: "Fix the handler", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    stateCard: (audience, budget) => `State card for ${audience}. ${budget.attachmentsLeft} attachments left.`,
+    choose: async (value) => { snapshot = value; return JSON.stringify({ choice: "answer" }); },
+    runAttachment: async () => { throw new Error("answer must not start an attachment"); },
+  });
+  expect(snapshot).toContain("Request: Fix the handler");
+  expect(snapshot).toContain("State card for selector. 4 attachments left.");
+  expect(snapshot).toContain("Eligible choices:");
+  expect(snapshot).not.toContain("Last harness:");
+});
+
 test("a seven-read zero-write partial result persists real activity and an honest next action", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "jarvis-selector-handoff-"));
   const dbPath = path.join(dir, "state.db");

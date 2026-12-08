@@ -70,6 +70,8 @@ export interface HarnessMakerInput {
   manifest: HarnessManifest;
   round: number;
   signal: AbortSignal;
+  /** Current work-ledger state rendered for this maker round. */
+  stateCard?: string;
   /**
    * Values this run's brief is filled from, owned by the run rather than the
    * execution boundary, so concurrent runs never share a brief.

@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as selectorHandoff from "./selector-handoff";
 import {
   projectWorkHandoff,
   readWorkHandoff,
@@ -12,6 +13,10 @@ import {
 } from "./selector-checkpoints";
 
 const OBJECTIVE = "Hey bud, I want you to try and build me a remake of tetris that is fully comprehensive and plays in the browser. Be sure to include everything needed for the game to run completely, style it out with colors, contrast, and animated effects from CSS, then deliver it please";
+
+test("selector-handoff exports only renderSensorEvidence", () => {
+  expect(Object.keys(selectorHandoff)).toEqual(["renderSensorEvidence"]);
+});
 
 function dbPath(): string {
   return join(mkdtempSync(join(tmpdir(), "jarvis-handoff-")), "state.db");

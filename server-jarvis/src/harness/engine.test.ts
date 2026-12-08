@@ -4,6 +4,7 @@ import { runEngine, type EngineControl, type EngineInput } from "./engine";
 import { installConsultantTools } from "./escalation";
 import { registerHarness, type HarnessModule } from "./module";
 import { HarnessStore } from "./store";
+import { applyMakerReport, createLedger, recordFailedAttempt, recordWrite, renderStateCard } from "./work-ledger";
 
 const zero: HarnessSensorBatch = {
   counter_vector: { tests: 0 },
@@ -80,6 +81,39 @@ test("worker reproduces today's loop", async () => {
   const capped = setup({ sensors: async () => failing });
   capped.input.manifest.loop.max_rounds = 2;
   expect(await runEngine(capped.input)).toMatchObject({ stop_reason: "max_rounds", rounds: 2 });
+});
+
+test("round 2 sees round 1's report, writes and failed edit", async () => {
+  let ledger = createLedger({ workId: "loop", sessionId: "loop", objective: "Update the handler", workspace: "/workspace/project" });
+  const prompts: string[] = [];
+  let sensorCalls = 0;
+  const { input } = setup({
+    sensors: async () => ++sensorCalls === 1 ? failing : zero,
+    stateCard: () => renderStateCard(ledger, {
+      audience: "maker",
+      budget: { segmentsLeft: 1, segmentMsLeft: 60_000, sessionMsLeft: 60_000 },
+    }),
+    runMaker: async ({ round, stateCard }) => {
+      prompts.push(stateCard ?? "");
+      if (round === 1) {
+        ledger = applyMakerReport(ledger, "Done D1: updated the handler after tracing the request");
+        ledger = recordWrite(ledger, {
+          path: "src/handler.ts",
+          text: "export function handleTask() {\n  return true;\n}\n",
+        });
+        ledger = recordFailedAttempt(ledger, { tool: "edit_file", path: "src/handler.ts", reason: "no exact match" });
+      }
+      return { narrative: `Round ${round} completed.` };
+    },
+  });
+
+  const result = await runEngine(input);
+
+  expect(result.rounds).toBe(2);
+  expect(prompts[1]).toContain("Last report (yours");
+  expect(prompts[1]).toContain("src/handler.ts");
+  expect(prompts[1]).toContain("outline: function handleTask");
+  expect(prompts[1]).toContain("edit_file src/handler.ts (no exact match");
 });
 
 test("run budget caps total rounds across switches including the switch at round 14", async () => {

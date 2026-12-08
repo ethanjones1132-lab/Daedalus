@@ -5,9 +5,9 @@ import {
   applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, isPlanningOnlyRequest, parseChoice, parseFusedChoice, requestedScope, selectableHarnesses,
   type Deliverable,
 } from "./selector-gate";
-import { renderMakerHandoff, renderSelectorSnapshot, renderSensorEvidence, type HandoffInput } from "./selector-handoff";
+import { renderSensorEvidence } from "./selector-handoff";
 import { browserDependencyReceipt, evaluateContract, receiptsFromSensors, type CheckReceipt, type TaskContract } from "./selector-contract";
-import type { WorkLedger } from "./work-ledger";
+import { applyMakerReport, createLedger, renderStateCard, type StateCardBudget, type WorkLedger } from "./work-ledger";
 import {
   fingerprintTextFiles,
   runBrowserInteractionVerifier,
@@ -42,6 +42,8 @@ export interface SelectorLoopInput {
   /** Moves forward while an approval is paused. Falls back to `deadlineAt`. */
   liveDeadlineAt?: () => number;
   now?: () => number;
+  /** Render the current ledger for selector and maker audiences. */
+  stateCard?: (audience: "maker" | "selector", budget: StateCardBudget) => string;
   signal: AbortSignal;
   choose(snapshot: string, allowed: readonly string[], timing: { deadlineAt: number; now: number }): Promise<string>;
   runAttachment(harnessId: string, brief: string): Promise<AttachmentEvidence>;
@@ -71,18 +73,14 @@ export interface SelectorLoopResult {
 export async function runSelectorLoop(input: SelectorLoopInput): Promise<SelectorLoopResult> {
   const now = input.now ?? Date.now;
   let deliverables: Deliverable[] = [];
-  let plan: string | undefined;
   let paths: string[] = [];
   let generation = 0;
   let certifiedGeneration = -1;
   let fullPass = false;
   let failedSensor: string | undefined;
   let sensors: AttachmentEvidence["sensors"];
-  let harnessId: string | undefined;
-  let suggestion: AttachmentEvidence["suggestion"];
   let attachments = 0;
   let attachedSinceRefusal = true;
-  let refusal: string | undefined;
   let choiceCorrected = false;
   let attachmentFinished = false;
   let lastReport = "";
@@ -123,9 +121,28 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         ...(attachments === 0 ? ["answer"] : ["request_complete"]),
       ];
       const automaticRecovery = recoveryDirective;
+      const millisecondsLeft = Math.max(0, deadline() - now());
+      const cardBudget: StateCardBudget = {
+        segmentsLeft: 1,
+        segmentMsLeft: millisecondsLeft,
+        sessionMsLeft: millisecondsLeft,
+        attachmentsLeft: MAX_ATTACHMENTS - attachments,
+      };
+      let stateCard: string;
+      if (input.stateCard) {
+        stateCard = input.stateCard("selector", cardBudget);
+      } else {
+        let fallbackLedger = createLedger({ workId: "loop", sessionId: "loop", objective: input.request, workspace: "" });
+        if (deliverables.length > 0) {
+          fallbackLedger = applyMakerReport(fallbackLedger, deliverables.map((item) =>
+            `${item.status === "done" ? "Done" : "Open"}${/^D\d+$/.test(item.id) ? ` ${item.id}` : ""}: ${item.text}`,
+          ).join("\n"));
+        }
+        stateCard = renderStateCard(fallbackLedger, { audience: "selector", budget: cardBudget });
+      }
       const snapshot = [
         `Request: ${input.request}`,
-        renderSelectorSnapshot(handoff()),
+        stateCard,
         `Eligible choices: ${allowed.join(", ")}.`,
         choiceCorrected ? `The previous reply was not one of: ${allowed.join(", ")}.` : "",
       ].filter(Boolean).join("\n\n");
@@ -194,7 +211,6 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
           return finish("partial", finalText(input, deliverables, paths, sensors, decision.refusal, "completion_refused", lastReport), "completion_refused");
         }
         attachedSinceRefusal = false;
-        refusal = decision.refusal;
         await input.onProgress?.(decision.refusal);
         continue;
       }
@@ -211,14 +227,11 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       const artifactGuide = input.artifact
         ? `Read back ${input.artifact.path} after writing it, and compare the content with the source data and the request.`
         : "";
-      const brief = renderMakerHandoff(handoff(), [guide, recoveryGuide, artifactGuide, primedRead ? `Already read:\n${primedRead}` : "", !input.audit && REPORT_GUIDE, `Request: ${input.request}`].filter(Boolean).join("\n\n"));
+      const brief = [guide, recoveryGuide, artifactGuide, primedRead ? `Already read:\n${primedRead}` : "", !input.audit && REPORT_GUIDE, `Request: ${input.request}`].filter(Boolean).join("\n\n");
       await input.onProgress?.(`Harness: ${choice}`);
       const evidence = await input.runAttachment(choice, brief);
       attachments += 1;
       attachedSinceRefusal = true;
-      refusal = undefined;
-      harnessId = evidence.harnessId;
-      suggestion = evidence.suggestion;
       if (evidence.written_paths && evidence.written_paths.length > 0) {
         paths = [...new Set([...paths, ...evidence.written_paths])];
         generation += 1;
@@ -230,9 +243,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         (evidence.stop_reason === "passed" || evidence.stop_reason === "harness_stop" ||
           evidence.stop_reason === "max_rounds" || evidence.stop_reason === "no_progress") &&
         (choice !== "planner" || input.planning);
-      if (choice === "planner" && !input.planning) {
-        if (evidence.narrative?.trim()) plan = evidence.narrative.trim().slice(0, 1_500);
-      } else {
+      if (choice !== "planner" || input.planning) {
         deliverables = applyReport(deliverables, evidence.narrative);
       }
       if (evidence.sensors) sensors = evidence.sensors;
@@ -263,7 +274,6 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         const blocker = open.length > 0 ? open.join("; ") : lastReport || decision.refusal;
         return finish("partial", finalText(input, deliverables, paths, sensors, blocker, "missing_deliverable", lastReport), "missing_deliverable");
       }
-      refusal = decision.refusal;
       if (!missingWorkRecoveryUsed && !input.audit && !input.readOnly && !input.planning && paths.length === 0 && attachments < MAX_ATTACHMENTS) {
         missingWorkRecoveryUsed = true;
         recoveryDirective = [
@@ -360,29 +370,6 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
     catch { /* Check display is observational and cannot change the contract result. */ }
   }
 
-  function handoff(): HandoffInput {
-    const openRequirements = input.contract
-      ? evaluateContract(input.contract, {
-          writes: paths,
-          reads,
-          findings: lastReport,
-          provenBasenames: input.provenBasenames?.() ?? [],
-        }, receiptsFromSensors(input.contract, sensors)).gaps
-      : undefined;
-    return {
-      request: input.request,
-      deliverables,
-      plan,
-      paths,
-      sensors,
-      harnessId,
-      suggestion,
-      gaps: input.gaps,
-      attachmentsLeft: MAX_ATTACHMENTS - attachments,
-      refusal,
-      ...(openRequirements && openRequirements.length > 0 ? { openRequirements } : {}),
-    };
-  }
 }
 
 function baseName(file: string): string {

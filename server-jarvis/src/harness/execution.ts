@@ -405,6 +405,7 @@ export function makerPrompt(
   failures: readonly string[],
   briefValues: Record<string, string>,
   instructions?: string,
+  stateCard?: string,
 ): string {
   const guides = renderHarnessGuides({
     rules: manifest.guides.rules.join("\n"),
@@ -421,7 +422,8 @@ export function makerPrompt(
     ? "No sensor results yet: this is the first round, so make the brief true."
     : `No failing checks were reported after round ${round - 1}.`;
   const policy = instructions?.trim() ? [`[Harness round policy]\n${instructions.trim()}`] : [];
-  return [guides.text, ...policy, `Harness round ${round} of ${manifest.loop.max_rounds}.`, status].join("\n\n");
+  return [guides.text, ...policy, stateCard?.trim(), `Harness round ${round} of ${manifest.loop.max_rounds}.`, status]
+    .filter(Boolean).join("\n\n");
 }
 
 function checkerPrompt(
@@ -834,7 +836,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     return batch;
   };
 
-  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle, workDeadlineAt }) => {
+  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, stateCard, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle, workDeadlineAt }) => {
     const readOnly = read_only === true;
     const local = localMakerFor(manifest, signal);
     const batch = latestChecks.get(manifest);
@@ -842,7 +844,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
       ? renderSensorEvidence({ ...batch, sensors: batch.sensors.filter((sensor) =>
         sensor.status !== "zero" && sensor.status !== "not_applicable") }, true).split("\n").filter(Boolean)
       : failureLines(batch, manifest);
-    const prompt = makerPrompt(manifest, round, failures, briefValues ?? defaultBriefValues, instructions);
+    const prompt = makerPrompt(manifest, round, failures, briefValues ?? defaultBriefValues, instructions, stateCard);
     const writtenPaths: string[] = [];
     // Every round tries the local maker again: one unavailable backend must not
     // pin the rest of the run to the delegate after it recovers.

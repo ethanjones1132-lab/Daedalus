@@ -6,7 +6,7 @@ import type { HarnessControllerInput, HarnessMakerInput, HarnessSensorBatch } fr
 import { runEngine } from "./engine";
 import { isArtifactRequest, isAuditTurn, isPlanningRequest, isReadOnlyTurn } from "./selector-gate";
 import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
-import { runSelectorLoop, type SelectorLoopResult } from "./selector-loop";
+import { MAX_ATTACHMENTS, runSelectorLoop, type SelectorLoopResult } from "./selector-loop";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { createTurnJournal, projectWorkHandoff, recordWorkHandoff, type TurnJournal } from "./selector-checkpoints";
 import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evaluateContract, missingBrowserDependencies, receiptsFromSensors, type CheckReceipt, type ReceiptOutcome } from "./selector-contract";
@@ -17,7 +17,7 @@ import type { HarnessMakerActivityEvent, HarnessMakerReadRange } from "./inkling
 import type { HarnessRunResult } from "./controller";
 import {
   applyMakerReport, createLedger, observeFile, recordBlocker, recordCheck as recordLedgerCheck,
-  recordFailedAttempt, recordRead, recordWrite, setRequirements, type LedgerCheck, type WorkLedger,
+  recordFailedAttempt, recordRead, recordWrite, renderStateCard, setRequirements, type LedgerCheck, type StateCardBudget, type WorkLedger,
 } from "./work-ledger";
 
 export interface ChatSelectorInput {
@@ -181,6 +181,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     provenBasenames: () => [...proven],
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
+    stateCard: (audience, budget) => renderStateCard(ledger, { audience, budget }),
     deadlineAt: input.deadlineAt,
     ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}),
     ...(input.now ? { now: input.now } : {}),
@@ -219,6 +220,17 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       const deadlineAt = input.liveDeadlineAt?.() ?? input.deadlineAt;
       const remaining = Math.max(1, deadlineAt - (input.now ?? Date.now)());
       const attachment = ++attachmentCount;
+      const makerCardBudget = (): StateCardBudget => {
+        const liveDeadline = input.liveDeadlineAt?.();
+        const currentDeadline = typeof liveDeadline === "number" && Number.isFinite(liveDeadline) ? liveDeadline : input.deadlineAt;
+        const millisecondsLeft = Math.max(0, currentDeadline - (input.now ?? Date.now)());
+        return {
+          segmentsLeft: 1,
+          segmentMsLeft: millisecondsLeft,
+          sessionMsLeft: millisecondsLeft,
+          attachmentsLeft: MAX_ATTACHMENTS - attachment + 1,
+        };
+      };
       const result = await runEngine({
         manifest: plan.manifest,
         store: new HarnessStore({ dbPath: ":memory:" }),
@@ -231,6 +243,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           for (const sensor of batch.sensors) await recordCheck(sensor.sensor_id + " · " + sensor.status);
           return batch;
         },
+        stateCard: () => renderStateCard(ledger, { audience: "maker", budget: makerCardBudget() }),
         runMaker: (makerInput) => input.runMaker({
           ...makerInput,
           chat_authority: true,
@@ -351,6 +364,10 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             if (base && file.sha256 && kind === "read" && writtenSha.get(base.toLowerCase()) === file.sha256) proven.add(base);
           },
           ...(input.requestApproval ? { requestApproval: input.requestApproval } : {}),
+        }).then((makerResult) => {
+          // Model reports update deliverables and report context only. Contract requirement state is set from runtime receipts below.
+          ledger = applyMakerReport(ledger, makerResult?.narrative);
+          return makerResult;
         }),
         runChecker: async () => { throw new Error("selector does not run a checker"); },
         briefValues: { task: newWorkspaceBuild && attachment === 1

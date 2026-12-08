@@ -35,6 +35,8 @@ export interface EngineControl {
 
 export interface EngineInput extends HarnessControllerInput {
   initial: { id: string; params?: unknown };
+  /** Render the current work state immediately before each maker round. */
+  stateCard?: () => string;
   onControl?: (control: EngineControl) => void;
   onRound?: (policy: HarnessRoundPolicy, state: EngineState) => void;
   /**
@@ -419,8 +421,10 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       }
       let maker: Awaited<ReturnType<typeof input.runMaker>>;
       try {
+        const stateCard = input.stateCard?.();
         maker = await wait(input.runMaker({
           manifest, round: rounds, signal: abort.signal, budget_left: budgetLeft(),
+          ...(stateCard !== undefined ? { stateCard } : {}),
           ...(briefValues !== undefined ? { briefValues } : {}),
           ...(policy.instructions && !input.audit ? { instructions: policy.instructions } : {}),
           ...(readOnly ? { read_only: true } : {}),
