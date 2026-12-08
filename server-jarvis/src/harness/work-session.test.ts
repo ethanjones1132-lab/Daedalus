@@ -666,6 +666,21 @@ describe("runWorkSession", () => {
     expect(result).toMatchObject({ kind: "done", subtype: "partial", code: "no_progress" });
     expect(result.text).not.toContain("unexpected direct answer");
   });
+
+  test("a resumed session never offers an answer, even from a recovered segment-0 ledger", async () => {
+    const answerFlags: boolean[] = [];
+    const result = done(await runWorkSession(makeInput({
+      resumed: true,
+      runSegment: async ({ ledger, allowAnswer }) => {
+        answerFlags.push(allowAnswer);
+        return { result: { kind: "direct", subtype: "success", text: "unexpected direct answer" }, ledger };
+      },
+      review: async () => continueReview,
+    })));
+    expect(answerFlags).toEqual([false]);
+    expect(result).toMatchObject({ kind: "done", subtype: "partial", code: "no_progress" });
+    expect(result.text).not.toContain("unexpected direct answer");
+  });
 });
 
 describe("work metrics", () => {

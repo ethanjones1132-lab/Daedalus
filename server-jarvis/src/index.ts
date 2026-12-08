@@ -2584,6 +2584,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         const codeMode = envSelectorFlag("JARVIS_CODE_MODE", cfg.tools.code_mode === "on");
         const selected = await runWorkSession({
           ledger: initialLedger,
+          resumed: Boolean(resumeObjective && recorded.workId),
           limits: workSessionLimits,
           signal: streamAbort.signal,
           superseded: () => classifyAbortReason(streamAbort.signal.reason) === "superseded",

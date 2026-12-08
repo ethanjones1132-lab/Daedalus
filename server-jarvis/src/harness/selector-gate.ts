@@ -201,12 +201,46 @@ const IMPLEMENTATION_ACTION_VERBS = [
 ].join("|");
 // Match whole verb forms, including irregular forms and prefixes such as re- and pre-.
 const IMPLEMENTATION_VERB = `(?:re-?|pre-?)*(?:${PLAN_CREATION_VERBS}|${IMPLEMENTATION_ACTION_VERBS})`;
-const PLANNING_COMMUNICATION_VERB = "plan(?:s|ned|ning)?|outline(?:s|d|ing)?|explain(?:s|ed|ing)?|describe(?:s|d|ing)?|list(?:s|ed|ing)?|summari[sz]e(?:s|d|ing)?|review(?:s|ed|ing)?|propose(?:s|d|ing)?|compare(?:s|d|ing)?|estimate(?:s|d|ing)?|think(?:s|ing|thought)|consider(?:s|ed|ing)?|show(?:s|ed|ing|n)|tell(?:s|ing|told)|document(?:s|ed|ing)?";
+const PLANNING_COMMUNICATION_VERB = "plan(?:s|ned|ning)?|outline(?:s|d|ing)?|explain(?:s|ed|ing)?|describe(?:s|d|ing)?|list(?:s|ed|ing)?|summari[sz]e(?:s|d|ing)?|review(?:s|ed|ing)?|propose(?:s|d|ing)?|compare(?:s|d|ing)?|estimate(?:s|d|ing)?|think(?:s|ing)?|thought|consider(?:s|ed|ing)?|show(?:s|ed|ing|n)?|tell(?:s|ing)?|told|document(?:s|ed|ing)?";
 const PLANNING_COMMUNICATION_VERBS = new RegExp(`\\b(?:${PLANNING_COMMUNICATION_VERB})\\b`, "gi");
 const VERB_FORM_CANDIDATE = /\b[a-z]{3,}(?:ing|ed|ize|ise|ate|ify)\b/gi;
 const VERB_CANDIDATES = new RegExp(`\\b(?:${IMPLEMENTATION_VERB}|${PLANNING_COMMUNICATION_VERB})\\b`, "gi");
 const PLAN_SUBJECT_PHRASE = new RegExp(`\\bplan\\s+(?:(?:for\\s+)?how\\s+to|to|for)\\s+(?:${IMPLEMENTATION_VERB}|${PLANNING_COMMUNICATION_VERB})\\b`, "gi");
 const PLAN_CREATION_PHRASE = new RegExp(`\\b(?:${PLAN_CREATION_VERBS}|draft(?:s|ed|ing)?|put(?:s|ting)?\\s+together)\\s+(?:(?:a|an|the|my)\\s+)?plan\\b`, "gi");
+
+const CLAUSE_SPLIT = /[.;:!?\n]+|,\s*|\s+(?:and|then|also|but)\s+/i;
+const CLAUSE_LEAD_IN = /^(?:(?:and|then|also|but|so|now|first|just|please|can you|could you|would you|will you|let's|let us|i (?:want|need) you to|i'd like you to)\s+)+/i;
+const CLAUSE_FUNCTION_WORD = new Set([
+  "a", "an", "the", "my", "our", "your", "his", "her", "its", "their", "this", "that", "these", "those",
+  "it", "i", "we", "you", "they", "he", "she", "there", "here", "for", "with", "to", "of", "on", "in", "at", "by",
+  "from", "into", "about", "as", "if", "how", "what", "why", "when", "where", "which", "who", "including", "plus",
+  "or", "nor", "not", "no", "any", "all", "each", "every", "some", "both", "either", "maybe", "because",
+  "should", "would", "could", "can", "will", "must", "might", "may", "is", "are", "was", "be",
+]);
+// An unknown word followed by one of these is shaped like an imperative ("tweak the header", "wire up the route").
+const OBJECT_MARKER = new Set([
+  "the", "a", "an", "my", "our", "your", "his", "her", "its", "their", "this", "that", "these", "those",
+  "it", "them", "him", "me", "us", "up", "down", "out", "off", "over", "back", "away", "together", "through",
+  "all", "every", "each", "some", "any", "everything", "something", "anything",
+]);
+const PLAN_CREATION_LEAD = new RegExp(`^(?:${PLAN_CREATION_VERBS}|draft(?:s|ed|ing)?|put(?:s|ting)?\\s+together)\\s+(?:(?:a|an|the|my)\\s+)?plan\\b`, "i");
+const PLANNING_WORD = new RegExp(`^(?:${PLANNING_COMMUNICATION_VERB})$`, "i");
+
+/**
+ * Deny by default: every clause outside the plan must be a planning/communication action,
+ * the plan itself, or a noun fragment. A clause led by any other word that takes an object
+ * ("tweak the header", "set up the CI") is an action no verb list has to name.
+ */
+function everyClauseIsPlanning(text: string): boolean {
+  return text.split(CLAUSE_SPLIT).every((raw) => {
+    const clause = raw.trim().replace(CLAUSE_LEAD_IN, "").trim();
+    if (!clause || PLAN_CREATION_LEAD.test(clause)) return true;
+    const words = clause.toLowerCase().match(/[a-z][a-z'-]*/g) ?? [];
+    const [first, second] = words;
+    if (!first || PLANNING_WORD.test(first) || CLAUSE_FUNCTION_WORD.has(first)) return true;
+    return second === undefined || !OBJECT_MARKER.has(second);
+  });
+}
 
 /** A prose-only plan may close without writes. Classifier hints are not authority. */
 export function isPlanningOnlyRequest(message: string): boolean {
@@ -220,6 +254,8 @@ export function isPlanningOnlyRequest(message: string): boolean {
     // "a plan for src/game.js" names the plan's subject, not its destination.
     if (!/\bplan\s+for\s+["'`]?$/i.test(text.slice(0, reference.index))) return false;
   }
+
+  if (!everyClauseIsPlanning(text)) return false;
 
   const planPhrases = [...text.matchAll(PLAN_SUBJECT_PHRASE), ...text.matchAll(PLAN_CREATION_PHRASE)];
 

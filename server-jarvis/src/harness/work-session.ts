@@ -41,6 +41,8 @@ export type WorkSessionFrame = WorkSegmentFrame | WorkMetricsFrame;
 
 export interface WorkSessionInput {
   ledger: WorkLedger;
+  /** True when the ledger came from a resumed or recovered turn: such a session never offers `answer`. */
+  resumed?: boolean;
   limits: WorkSessionLimits;
   signal: AbortSignal;
   now?: () => number;
@@ -157,6 +159,8 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
     }
 
     const before = ledger;
+    // Only the first segment of a brand-new session may hand a plain question to the Direct loop.
+    const freshFirstSegment = before.segment === 0 && input.resumed !== true;
     ledger = { ...ledger, segment: ledger.segment + 1 };
     currentSegment = ledger.segment;
     segmentPending = true;
@@ -171,7 +175,7 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
         segment: currentSegment,
         deadlineAt: segmentDeadline,
         signal: input.signal,
-        allowAnswer: currentSegment === 1 && before.segment === 0,
+        allowAnswer: freshFirstSegment,
         cardBudget: sessionBudget(input, segmentsRun, sessionMsLeft()),
         sessionDeadlineAt: sessionDeadline,
       });
@@ -181,7 +185,7 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
     }
     const { result, ledger: afterSegment } = segmentResult;
     if (result.kind === "direct" && !isCancelled(input)) {
-      if (currentSegment === 1 && before.segment === 0) return { kind: "direct" };
+      if (freshFirstSegment) return { kind: "direct" };
       ledger = afterSegment;
       segmentsRun += 1;
       return await end("no_progress", "partial");

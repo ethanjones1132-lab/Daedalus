@@ -704,6 +704,30 @@ test.each(["add", "refactor", "rename", "install", "migrate", "delete", "redo"])
   expect(isPlanningOnlyRequest(request)).toBe(false);
 });
 
+test.each([
+  "Make a plan and tweak the header.",
+  "Make a plan, then reset the database.",
+  "Make a plan and drop the legacy table.",
+  "Make a plan and wire up the new route.",
+  "Make a plan and set up the CI.",
+  "Make a plan; push the branch.",
+  "Make a plan for the menu. Then ship it.",
+  "Write a plan and please polish everything.",
+])("a mixed plan with a verb no list names stays out of planning-only mode: %s", (request) => {
+  expect(isPlanningOnlyRequest(request)).toBe(false);
+  expect(isPlanningRequest(request)).toBe(false);
+});
+
+test.each([
+  "Make a plan for the login and signup pages.",
+  "Make a plan for the menu, the score and the controls.",
+  "Make a plan for login, signup, and settings.",
+  "Write a plan; explain the tradeoffs and list the risks.",
+  "Plan how to migrate the data, and tell me the order.",
+])("a plan whose other clauses are nouns or planning words stays planning-only: %s", (request) => {
+  expect(isPlanningOnlyRequest(request)).toBe(true);
+});
+
 test("a saved finding survives the cap and the deadline", async () => {
   const evidence = (): AttachmentEvidence => ({
     harnessId: "worker", run_id: "r", stop_reason: "harness_stop", rounds: 1,

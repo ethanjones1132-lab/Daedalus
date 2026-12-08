@@ -555,7 +555,8 @@ test("a resumed turn starts from the ledger, not from a concatenated message", a
   expect(snapshot).toContain("Resume note: continue");
   expect(snapshot).not.toContain("Continue the unfinished objective");
   expect(snapshot).not.toContain("Resume note: Build a browser");
-  // A resumed ledger never offers a direct answer: the session must not fall out into the Direct loop.
+  // The selector offers `answer` only when the work session grants it (never here); the resume gate itself
+  // is pinned in work-session.test.ts ("a resumed session never offers an answer").
   expect(snapshot).toMatch(/Eligible choices: [^\n]*request_complete/u);
   expect(snapshot).not.toMatch(/Eligible choices: [^\n]*\banswer\b/u);
 });
