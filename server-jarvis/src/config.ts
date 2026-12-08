@@ -561,6 +561,13 @@ export interface OrchestratorConfig {
   stage_models?: StageModels;
   /** Ordered stage fallbacks after the selected primary; [] disables fallback. */
   fallback_chains?: StageFallbacks;
+  work_session?: {
+    max_wall_ms: number;
+    max_segments: number;
+    no_progress_segments: number;
+    segment_ms: number;
+    max_tokens: number | null;
+  };
   max_recursion_depth: number;
   /** B-02: bound on how many times a single turn may re-invoke the conductor
    *  via `conductor_replan` before the replan loop just runs the remaining
@@ -935,6 +942,13 @@ export function defaultConfig(home: string = isolatedTestStateRoot() ?? homedir(
         enabled: false,
         n: 3,
         stages: ["executor"],
+      },
+      work_session: {
+        max_wall_ms: 3_600_000,
+        max_segments: 8,
+        no_progress_segments: 2,
+        segment_ms: 900_000,
+        max_tokens: null,
       },
       max_recursion_depth: 2,
       max_conductor_replans: 2,

@@ -3,7 +3,89 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync
 import { tmpdir } from "os";
 import { join } from "path";
 import { InvalidConfigError, defaultConfig, loadConfig, llamaCppSetupIssues, llamaCppStartRefusal, normalizeConfig, normalizeSettingMutation, saveConfig, validateConfig, ensureWorkspaceDirectory } from "./config";
+import { resolveWorkSessionLimits } from "./harness/work-session-limits";
 import { hasStageRouteOverride, resolveStageRoute, validateStageRouteConfig } from "./orchestration/stage-route-policy";
+
+describe("work-session limits", () => {
+  const defaults = {
+    maxWallMs: 3_600_000,
+    maxSegments: 8,
+    noProgressSegments: 2,
+    segmentMs: 900_000,
+    maxTokens: null,
+  };
+
+  test("defaults resolve when the block is absent", () => {
+    const cfg = defaultConfig();
+    delete cfg.orchestrator.work_session;
+
+    expect(resolveWorkSessionLimits(cfg)).toEqual(defaults);
+  });
+
+  test("a blank or zero saved field keeps the default", () => {
+    const cfg = normalizeConfig({
+      orchestrator: {
+        work_session: {
+          max_wall_ms: 0,
+          max_segments: "",
+          no_progress_segments: null,
+          segment_ms: Number.NaN,
+          max_tokens: 0,
+        },
+      },
+    });
+
+    expect(resolveWorkSessionLimits(cfg)).toEqual(defaults);
+  });
+
+  test("values are clamped", () => {
+    const belowMinimums = normalizeConfig({
+      orchestrator: {
+        work_session: {
+          max_wall_ms: 1,
+          max_segments: 0.5,
+          no_progress_segments: 0.5,
+          segment_ms: 1,
+        },
+      },
+    });
+    const aboveMaximums = normalizeConfig({
+      orchestrator: {
+        work_session: {
+          max_wall_ms: 14_400_001,
+          max_segments: 25,
+          no_progress_segments: 7,
+          segment_ms: 1_800_001,
+        },
+      },
+    });
+
+    expect(resolveWorkSessionLimits(belowMinimums)).toEqual({
+      ...defaults,
+      maxWallMs: 300_000,
+      maxSegments: 1,
+      noProgressSegments: 1,
+      segmentMs: 300_000,
+    });
+    expect(resolveWorkSessionLimits(aboveMaximums)).toEqual({
+      ...defaults,
+      maxWallMs: 14_400_000,
+      maxSegments: 24,
+      noProgressSegments: 6,
+      segmentMs: 1_800_000,
+    });
+  });
+
+  test("max_tokens is unlimited unless it is a positive integer", () => {
+    const positiveLimit = normalizeConfig({ orchestrator: { work_session: { max_tokens: 12_000 } } });
+    const fractionalLimit = normalizeConfig({ orchestrator: { work_session: { max_tokens: 12_000.5 } } });
+    const negativeLimit = normalizeConfig({ orchestrator: { work_session: { max_tokens: -1 } } });
+
+    expect(resolveWorkSessionLimits(positiveLimit).maxTokens).toBe(12_000);
+    expect(resolveWorkSessionLimits(fractionalLimit).maxTokens).toBeNull();
+    expect(resolveWorkSessionLimits(negativeLimit).maxTokens).toBeNull();
+  });
+});
 
 describe("normalizeSettingMutation", () => {
   test("rejects an unknown key", () => {
