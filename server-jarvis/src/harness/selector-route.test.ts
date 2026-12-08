@@ -9,6 +9,10 @@ const TETRIS = "Hey bud, I want you to try and build me a remake of tetris that 
 const NIGHT_SHIFT = "Build and deliver a polished, original falling-block puzzle called Night Shift that plays offline in the browser. Give it a distinctive arcade cabinet design, responsive controls, scoring, pause and restart, and satisfying visual feedback. Include everything it needs in this workspace and tell me how to play.";
 const CONTINUE = "continue";
 const ENGINE = "The HTML and CSS are there but the game engine is missing. Write the JavaScript engine so the game actually runs.";
+const POLITE_BUILD = "Can you build me a game in this workspace?";
+const BUILD_WITH_QUESTION = "Build me a game in this workspace. Can it run offline?";
+const LOADER_AUDIT = "audit src/loader.py";
+const WORKSPACE_POEM = "Write a poem about the game in poem.txt.";
 const WORKSPACE = "C:/work/home-base";
 
 const unfinished = {
@@ -44,13 +48,13 @@ test("routes the December 6 prompts and controls", () => {
       workId: null,
     },
     {
-      name: "engine continuation resumes the saved objective",
-      input: { ...eligible, message: ENGINE, unfinished },
+      name: "engine request starts work without an unfinished objective",
+      input: { ...eligible, message: ENGINE },
       route: "selector",
-      reason: "resume_unfinished",
-      objective: TETRIS,
+      reason: "work_request",
+      objective: ENGINE,
       readOnly: false,
-      workId: "work-tetris",
+      workId: null,
     },
     {
       name: "continue resumes the saved objective",
@@ -62,7 +66,7 @@ test("routes the December 6 prompts and controls", () => {
       workId: "work-tetris",
     },
     {
-      name: "engine nudge resumes the same objective",
+      name: "engine continuation resumes the saved objective",
       input: { ...eligible, message: ENGINE, unfinished },
       route: "selector",
       reason: "resume_unfinished",
@@ -86,6 +90,60 @@ test("routes the December 6 prompts and controls", () => {
       reason: "question",
       objective: null,
       readOnly: false,
+      workId: null,
+    },
+    {
+      name: "a question about choosing a language stays direct",
+      input: { ...eligible, message: "Should I build the game in Rust?" },
+      route: "direct",
+      reason: "question",
+      objective: null,
+      readOnly: false,
+      workId: null,
+    },
+    {
+      name: "a polite build request starts work",
+      input: { ...eligible, message: POLITE_BUILD },
+      route: "selector",
+      reason: "work_request",
+      objective: POLITE_BUILD,
+      readOnly: false,
+      workId: null,
+    },
+    {
+      name: "a follow-up question keeps the preceding build request",
+      input: { ...eligible, message: BUILD_WITH_QUESTION },
+      route: "selector",
+      reason: "work_request",
+      objective: BUILD_WITH_QUESTION,
+      readOnly: false,
+      workId: null,
+    },
+    {
+      name: "a poem about a workspace topic stays in chat",
+      input: { ...eligible, message: "Write a poem about the game." },
+      route: "direct",
+      reason: "question",
+      objective: null,
+      readOnly: false,
+      workId: null,
+    },
+    {
+      name: "a poem requested in a file starts work",
+      input: { ...eligible, message: WORKSPACE_POEM },
+      route: "selector",
+      reason: "work_request",
+      objective: WORKSPACE_POEM,
+      readOnly: false,
+      workId: null,
+    },
+    {
+      name: "audit a source file with read-only access",
+      input: { ...eligible, message: LOADER_AUDIT },
+      route: "selector",
+      reason: "read_only",
+      objective: LOADER_AUDIT,
+      readOnly: true,
       workId: null,
     },
     {

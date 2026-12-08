@@ -9,7 +9,7 @@ import { parsePythonUnittest, getHarnessCommand } from "./commands";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import {
-  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, isAuditTurn, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
+  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, isAuditTurn, isPlanningRequest, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
 } from "./selector-gate";
 import { runSelectorLoop, type AttachmentEvidence } from "./selector-loop";
 import { runChatHarnessSelector } from "./chat-selector";
@@ -87,6 +87,22 @@ test("a write-shaped objective with no recorded write never ends success", async
   expect(result.subtype).not.toBe("success");
   expect(result.code).toBe("missing_deliverable");
   expect(result.text).toContain("No workspace write was recorded for a requested deliverable.");
+});
+
+test("a planner report delivers a requested plan without writing files", async () => {
+  const request = "plan how to build the game";
+  const result = await runSelectorLoop({
+    request, readOnly: false, planning: isPlanningRequest(request), gaps: [], requiredIds: [],
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => JSON.stringify({ choice: "planner" }),
+    runAttachment: async (harnessId): Promise<AttachmentEvidence> => ({
+      harnessId, run_id: "r", stop_reason: "harness_stop", rounds: 1,
+      narrative: "Done D1: Plan the playfield, controls, and scoring tests.",
+    }),
+  });
+  expect(result.kind).toBe("done");
+  expect(result.subtype).toBe("success");
+  expect(result.text).toContain("Plan the playfield, controls, and scoring tests.");
 });
 
 test("a saved finding survives the cap and the deadline", async () => {

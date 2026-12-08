@@ -1,9 +1,11 @@
 import type { HarnessSensorBatch } from "./controller";
 import type { HarnessModule } from "./module";
 
-const QUESTION = /^(what|why|how|when|where|who|explain|describe|summarize)\b/i;
+const QUESTION_START = /^(?:(?:what|why|how|when|where|who|which|whose|whom|explain|describe|summarize|am|is|are|was|were|can|could|would|will|should|shall|may|might|must|does|did|has|had)\b|(?:do|have)\s+(?:i|you|we|they)\b)/i;
+const POLITE_REQUEST = /^(?:can|could|would|will)\s+you\b|\bplease\b/i;
 const EXPLICIT_WORK = /\b(fix|implement|audit|refactor|edit|create|change|update|broken|failing|failed)\b|\brun\s+the\s+tests\b/i;
 const FILE_REFERENCE = /\b[\w-]+\.[a-z][\w-]*\b|\b(?:file|workspace|project|repo)\b/i;
+const CREATIVE_TEXT_REQUEST = /^(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:write|create|make|produce|compose|draft|generate)\s+(?:[\w-]+\s+)*(?:poems?|haiku|lyrics|songs?|jokes?|stor(?:y|ies)|riddles?)\b/i;
 const ACTION_REQUEST = /\b(?:build|make|produce|write)\b/i;
 const RUN_CHECK_REQUEST = /\brun\s+(?:the\s+)?(?:tests?|checks?|typecheck)\b|\btypecheck\b/i;
 const WORK_TARGET = /\b(?:app|application|browser|cli|code|command|component|css|diff|engine|feature|function|game|javascript|module|page|program|puzzle|python|rust|script|site|tetris|typescript|website)\b/i;
@@ -16,10 +18,19 @@ const CONTEXT_NOISE = new Set([
   "to", "under", "up", "update", "was", "were", "what", "when", "with", "write", "workspace", "you", "your",
 ]);
 
+function isDirectConversation(text: string): boolean {
+  const [opening = ""] = text.split(/(?<=[.!?])\s+|\r?\n/, 1);
+  if ((QUESTION_START.test(opening) || opening.endsWith("?")) && !POLITE_REQUEST.test(text)) return true;
+
+  // The topic of a creative request can mention software without asking us to make it.
+  const [request = ""] = opening.split(/\b(?:about|for|in|on|with|inspired by)\b/i, 1);
+  return CREATIVE_TEXT_REQUEST.test(request) && !FILE_REFERENCE.test(text);
+}
+
 /** A conservative work cue. A path, or the word "test" alone, does not qualify. */
 export function isSelectorWork(message: string): boolean {
   const text = message.trim();
-  if (!text || QUESTION.test(text)) return false;
+  if (!text || isDirectConversation(text)) return false;
   return EXPLICIT_WORK.test(text)
     || (ACTION_REQUEST.test(text) && (FILE_REFERENCE.test(text) || WORK_TARGET.test(text)))
     || RUN_CHECK_REQUEST.test(text);
@@ -53,7 +64,7 @@ export interface RouteDecision {
 
 export function isArtifactRequest(message: string): boolean {
   const text = message.trim();
-  return Boolean(text) && !QUESTION.test(text) && (ARTIFACT_REQUEST.test(text) || CODE_ARTIFACT_REQUEST.test(text));
+  return Boolean(text) && !isDirectConversation(text) && (ARTIFACT_REQUEST.test(text) || CODE_ARTIFACT_REQUEST.test(text));
 }
 
 function scopedUnfinished(input: RouteDecisionInput): UnfinishedWork | undefined {
@@ -83,7 +94,7 @@ export function decideWorkspaceRoute(input: RouteDecisionInput): RouteDecision {
   if (input.explicitMode === "direct") return direct("explicit_mode");
   if (!input.eligible) return direct("question");
   const message = input.message.trim();
-  if (!message || QUESTION.test(message)) return direct("question");
+  if (!message || isDirectConversation(message)) return direct("question");
   const unfinished = scopedUnfinished(input);
   if (CONTINUATION.test(message)) {
     if (!unfinished) return direct("question");
