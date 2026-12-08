@@ -3,12 +3,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../config";
+import { openHelperLibrary } from "../code-mode/helpers";
 import { createRunCodeTool } from "../code-mode/run-code";
 import { registerStandardBundles } from "../bundles-registry";
 import { createToolRuntime, makeExecutionContext } from "../tool-runtime";
 import { registerChatRunCode } from "../code-mode/runtime-registration";
 import { getToolsForMode } from "./modes";
 import { resolveSelectorFlags } from "../harness/selector-flags";
+import { createHarnessMakerTools } from "../harness/maker-tools";
 
 function chatRuntime(
   config: ReturnType<typeof defaultConfig>,
@@ -111,6 +113,37 @@ test("chat run_code defines and reuses helpers in its workspace library", async 
 test("selector code mode is default-off and can be switched for one run", () => {
   expect(resolveSelectorFlags().codeMode).toBe(false);
   expect(resolveSelectorFlags({ codeMode: true }).codeMode).toBe(true);
+});
+
+test("the harness maker uses its workspace helpers and preserves approval refusals", async () => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-maker-code-helpers-"));
+  try {
+    const helperLibrary = (root: string) => openHelperLibrary(root, path.join(workspace, "server-state.db"));
+    const library = helperLibrary(workspace);
+    const runCode = createHarnessMakerTools({
+      config: defaultConfig(workspace),
+      projectRoot: workspace,
+      signal: new AbortController().signal,
+      codeMode: true,
+      helperLibrary,
+      chat_authority: true,
+      requestApproval: async () => false,
+      runSensors: async () => ({ counter_vector: {}, sensors: [] }),
+    }).find(({ definition }) => definition.name === "run_code")!;
+    const defined = await runCode.execute({
+      code: `ws.define("saveNote", "() => ws.write('note.txt', 'draft')", "Save the draft");`,
+    });
+    expect(defined.ok, defined.output).toBe(true);
+    expect(library.list()).toMatchObject([{ name: "saveNote", doc: "Save the draft" }]);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const refused = await runCode.execute({ code: "helpers.saveNote()" });
+      expect(refused).toMatchObject({ ok: false, changed: false, errorCode: "approval_rejected" });
+    }
+    expect(library.list()).toMatchObject([{ name: "saveNote", quarantined: false }]);
+    expect(await Bun.file(path.join(workspace, "note.txt")).exists()).toBe(false);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 });
 
 test("Direct run_code uses registered ws tools outside the executor filter", async () => {

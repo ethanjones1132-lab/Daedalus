@@ -8,6 +8,7 @@ import { createToolRuntime, makeExecutionContext, toolResultModelText, type Exec
 import type { HarnessMakerInput, HarnessSensorBatch } from "./controller";
 import { MAKER_TOOL_OUTPUT_MAX_CHARS, type HarnessMakerFileReadRange, type HarnessMakerReadRange, type HarnessMakerTool } from "./inkling-maker";
 import { resumeWorkWrite } from "./selector-checkpoints";
+import type { HelperLibrary } from "../code-mode/helper-types";
 import { createRunCodeTool } from "../code-mode/run-code";
 import { CODE_MODE_TOOLS, isCodeModePolicyRefusal } from "../code-mode/ws-api";
 
@@ -38,6 +39,7 @@ export interface HarnessMakerToolOptions {
   signal: AbortSignal;
   /** Per-run selector override; absent harness-page runs use config/env. */
   codeMode?: boolean;
+  helperLibrary?: (workspace: string) => HelperLibrary;
   /** The owning loop's live deadline, including any approval pause. */
   wallDeadlineAt?: () => number;
   runSensors: () => Promise<HarnessSensorBatch>;
@@ -183,6 +185,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
     let mutationErrorCode: string | undefined;
     const runCode = createRunCodeTool({
       available,
+      helpers: input.helperLibrary?.(projectRoot),
       wallDeadlineAt: input.wallDeadlineAt,
       invoke: async (name, args) => {
         const wrapped = wrappedByName.get(name);

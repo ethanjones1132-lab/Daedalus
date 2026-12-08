@@ -13,6 +13,7 @@
  */
 
 import { execFile } from "child_process";
+import type { HelperLibrary } from "../code-mode/helper-types";
 import { loadConfig, type JarvisConfig } from "../config";
 import { makeCallModel, reportedCostUsd } from "../eval/call-model";
 import { cascadeCanReachPaidProvider } from "../openrouter";
@@ -137,6 +138,7 @@ export interface HarnessExecutionDeps {
   /** Read current llama.cpp settings when a new local run starts. */
   getConfig?: () => JarvisConfig;
   requestMaker?: HarnessMakerRequest;
+  helperLibrary?: (workspace: string) => HelperLibrary;
   /** The agent call used for the checker. */
   callModel: HarnessModelCall;
   /** Direct command spawn; defaults to execFile with no shell. */
@@ -879,6 +881,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
         ...(workDeadlineAt !== undefined ? { workDeadlineAt } : {}),
         tools: createHarnessMakerTools({
           config, projectRoot: manifest.project_root, signal, read_only: readOnly,
+          helperLibrary: deps.helperLibrary,
           ...(codeMode !== undefined ? { codeMode } : {}),
           ...(requestApproval ? { requestApproval } : {}),
           ...(chat_authority ? { chat_authority } : {}),

@@ -7428,6 +7428,7 @@ function serverHarnessExecution(): HarnessExecution {
   if (harnessExecution) return harnessExecution;
   harnessExecution = createHarnessExecution({
     store: new HarnessStore(),
+    helperLibrary: openHelperLibrary,
     agents: normalizeConfig(loadConfig()).orchestrator.agents,
     makerDelegate: {
       // Fresh per turn, matching the old per-turn load. An "auto" delegate

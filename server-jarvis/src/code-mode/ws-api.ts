@@ -1,5 +1,3 @@
-import type { HelperSummary } from "./helper-types";
-
 export type ToolInvoker = (name: string, args: Record<string, unknown>) => Promise<{
   ok: boolean;
   output: string;
@@ -67,32 +65,13 @@ export function hasMutatingWsMethod(available: ReadonlySet<string>): boolean {
   return methodEntries.some(([, method]) => "mutating" in method && available.has(method.tool));
 }
 
-export function buildWsPrelude(
-  available: ReadonlySet<string>,
-  helpers: HelperSummary[],
-  helperSources?: ReadonlyMap<string, string>,
-  helperFailureToken?: string,
-): string {
+export function buildWsPrelude(available: ReadonlySet<string>, withHelpers = false): string {
   const wrappers = methodEntries.filter(([, { tool }]) => available.has(tool))
     .map(([name, { tool, args }]) => `ws.${name} = (...args) => invoke(${JSON.stringify(tool)}, (${args})(...args));`);
-  if (helperSources) {
+  if (withHelpers) {
     wrappers.push(`ws.define = (name, source, doc) => invoke("define", { name, source, doc });`);
   }
-  const installedHelpers = helpers.filter((helper) => !helper.quarantined && helperSources?.has(helper.name));
-  const helperDefinitions = installedHelpers.map((helper, index) => {
-    const source = helperSources!.get(helper.name)!;
-    return `const helper_${index} = (${source});
-      Object.defineProperty(helperFunctions, ${JSON.stringify(helper.name)}, {
-        value: (...args) => {
-          try { return helper_${index}(...args); }
-          catch (error) {
-            try { invoke("helper_failure", { name: ${JSON.stringify(helper.name)}, token: helperFailureToken }); } catch {}
-            throw error;
-          }
-        }, enumerable: true, writable: false, configurable: false
-      });`;
-  });
-  return `(() => {
+  return `(${withHelpers ? "(helperData, trackHelper)" : "()"} => {
     const call = globalThis.host.call;
     const failures = new WeakMap();
     const markFailure = failures.set.bind(failures);
@@ -109,7 +88,7 @@ export function buildWsPrelude(
     };
     const ws = Object.create(null);
     ${wrappers.join("\n    ")}
-    ${helperSources ? `const helperFailureToken = ${JSON.stringify(helperFailureToken ?? "")};\n    const helperFunctions = Object.create(null);\n    ${helperDefinitions.join("\n    ")}` : ""}
+    ${withHelpers ? installHelpers : ""}
     // QuickJS installs these globals in addition to the ECMAScript builtins.
     for (const name of ["InternalError", "queueMicrotask", "DOMException", "btoa", "atob", "performance"]) {
       delete globalThis[name];
@@ -117,9 +96,38 @@ export function buildWsPrelude(
     delete globalThis[Symbol.toStringTag];
     Object.defineProperties(globalThis, {
       ws: { value: Object.freeze(ws) },
-      ${helperSources ? "helpers: { value: Object.freeze(helperFunctions) }," : ""}
+      ${withHelpers ? "helpers: { value: Object.freeze(helperFunctions) }," : ""}
       WsError: { value: WsError },
     });
     return failureIndex;
-  })();`;
+  })${withHelpers ? "" : "()"};`;
 }
+
+const installHelpers = `
+    const indirectEval = (0, eval);
+    const InvalidHelper = TypeError;
+    const helperFunctions = Object.create(null);
+    for (const [index, { name, source }] of JSON.parse(helperData).entries()) {
+      let helper;
+      Object.defineProperty(helperFunctions, name, {
+        value: (...args) => {
+          trackHelper("enter", index);
+          try {
+            if (!helper) {
+              const compiled = indirectEval("(" + source + "\\n)");
+              if (typeof compiled !== "function") throw new InvalidHelper("Helper source must evaluate to a function");
+              helper = compiled;
+            }
+            const value = helper(...args);
+            trackHelper("leave", index);
+            return value;
+          } catch (error) {
+            trackHelper("throw", index);
+            throw error;
+          }
+        },
+        enumerable: true,
+        writable: false,
+        configurable: false,
+      });
+    }`;

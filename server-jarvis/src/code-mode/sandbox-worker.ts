@@ -49,23 +49,26 @@ function evaluate(vm: QuickJS, code: string): JSValueHandle {
   return vm.evalCode(source, SCRIPT_NAME, EvalFlags.STRICT);
 }
 
-function compileSource(vm: QuickJS, source: string): void {
-  try { using compiled = vm.evalCode(source, SCRIPT_NAME, EvalFlags.STRICT | EvalFlags.COMPILE_ONLY); }
-  catch (error) {
-    if (!(error instanceof JSException) || error.name !== "SyntaxError") throw error;
-    error.dispose();
-    using compiled = vm.evalCode(transpiler.transformSync(source), SCRIPT_NAME, EvalFlags.STRICT | EvalFlags.COMPILE_ONLY);
-  }
-}
-
-function preparePrelude(vm: QuickJS, prelude: string | undefined, tagGuestErrors?: boolean): JSValueHandle | undefined {
+function preparePrelude(
+  vm: QuickJS,
+  prelude: string | undefined,
+  tagGuestErrors: boolean | undefined,
+  helperBindings?: { data: string; track: JSValueHandle },
+): JSValueHandle | undefined {
   if (!prelude) return;
-  const prepared = evaluate(vm, prelude);
+  let prepared = evaluate(vm, prelude);
+  if (helperBindings) {
+    using factory = prepared;
+    using data = vm.newString(helperBindings.data);
+    prepared = vm.callFunction(factory, vm.undefined, data, helperBindings.track);
+  }
   if (tagGuestErrors && prepared.isFunction) return prepared;
   prepared.dispose();
 }
 
-async function run({ code, prelude, tagGuestErrors, compileOnly, cpuMs, memoryMb, memoryBytes, port, signal, wallDeadline }: SandboxJob): Promise<ScriptResult> {
+async function run({
+  code, prelude, tagGuestErrors, compileOnly, helpers, helperState, cpuMs, memoryMb, memoryBytes, port, signal, wallDeadline,
+}: SandboxJob): Promise<ScriptResult & { budgetExceeded?: boolean }> {
   const wallDeadlineSlot = new Float64Array(wallDeadline);
   let cpuUsedMs = 0;
   let cpuSegmentStartedAt = 0;
@@ -86,9 +89,10 @@ async function run({ code, prelude, tagGuestErrors, compileOnly, cpuMs, memoryMb
   };
   const cpuError = `Harness script exceeded the CPU time cap (${cpuMs} ms)`;
   const wallError = "Harness script exceeded the wall deadline";
-  const failure = (error: unknown, tag?: number): ScriptResult => {
-    if (Date.now() >= wallDeadlineSlot[0]) return { ok: false, error: wallError };
-    if (cpuTime() >= cpuMs) return { ok: false, error: cpuError };
+  const budgetFailure = (error: string) => ({ ok: false, error, budgetExceeded: true });
+  const failure = (error: unknown, tag?: number): ScriptResult & { budgetExceeded?: boolean } => {
+    if (Date.now() >= wallDeadlineSlot[0]) return budgetFailure(wallError);
+    if (cpuTime() >= cpuMs) return budgetFailure(cpuError);
     const why = error instanceof Error ? error.message : String(error);
     if (tag !== undefined) return { ok: false, error: why, error_tag: tag };
     return { ok: false, error: /out of memory|wasm_malloc failed/i.test(why) ?
@@ -109,7 +113,7 @@ async function run({ code, prelude, tagGuestErrors, compileOnly, cpuMs, memoryMb
       send({ kind: "started" });
       resumeCpu();
       try {
-        compileSource(vm, code);
+        using compiled = vm.evalCode(code, SCRIPT_NAME, EvalFlags.STRICT | EvalFlags.COMPILE_ONLY);
         if (timeExceeded()) return failure(new Error("QuickJS compile exceeded its execution cap"));
         return { ok: true };
       } catch (error) {
@@ -124,9 +128,7 @@ async function run({ code, prelude, tagGuestErrors, compileOnly, cpuMs, memoryMb
         reply?.dispose();
         reply = undefined;
         let response: string | undefined;
-        const methodName = method?.isString ? method.toString() : "";
-        const accountingAfterAuthorityStop = hostStop !== undefined && methodName === "helper_failure";
-        if (method?.isString && args?.isString && (!shouldInterrupt() || accountingAfterAuthorityStop)) {
+        if (method?.isString && args?.isString && !shouldInterrupt()) {
           pauseCpu();
           try {
             Atomics.store(signal, 0, 0);
@@ -161,17 +163,32 @@ async function run({ code, prelude, tagGuestErrors, compileOnly, cpuMs, memoryMb
       });
       using bind = vm.evalCode(bindHost, "code-mode-host-bindings.js");
       using stringify = vm.callFunction(bind, vm.undefined, bridge);
+      const activeHelpers: number[] = [];
+      using trackHelper = helperState ? vm.newFunction("trackHelper", (phase, index) => {
+        if (!phase?.isString || !index?.isNumber || shouldInterrupt()) return vm.undefined;
+        const slot = index.toNumber() + 1;
+        const action = phase.toString();
+        if (action === "enter") {
+          activeHelpers.push(slot);
+        } else {
+          if (action === "throw") Atomics.add(helperState, slot, 1);
+          activeHelpers.pop();
+        }
+        Atomics.store(helperState, 0, activeHelpers.at(-1) ?? 0);
+        return vm.undefined;
+      }) : undefined;
 
       send({ kind: "started" });
       resumeCpu();
-      using tagError = preparePrelude(vm, prelude, tagGuestErrors);
+      using tagError = preparePrelude(vm, prelude, tagGuestErrors,
+        trackHelper ? { data: JSON.stringify(helpers), track: trackHelper } : undefined);
       try {
         using result = evaluate(vm, code);
         if (hostStop) return hostStop;
         if (result.isPromise) return { ok: false, error: "Harness scripts must return a synchronous value" };
         using json = vm.callFunction(stringify, vm.undefined, result);
-        if (Date.now() >= wallDeadlineSlot[0]) return { ok: false, error: wallError };
-        if (cpuTime() >= cpuMs) return { ok: false, error: cpuError };
+        if (Date.now() >= wallDeadlineSlot[0]) return budgetFailure(wallError);
+        if (cpuTime() >= cpuMs) return budgetFailure(cpuError);
         return json.isUndefined ? { ok: true } : { ok: true, value: JSON.parse(json.toString()) };
       } catch (error) {
         if (hostStop) return hostStop;

@@ -19,8 +19,10 @@ export interface ScriptCaps {
   tag_guest_errors?: boolean;
   /** Compile in QuickJS without executing the guest source or the prelude. */
   compile_only?: boolean;
+  /** Sources for the code-mode prelude factory. These are worker data. */
+  helpers?: Array<{ name: string; source: string }>;
 }
-export type ScriptResult = { ok: boolean; value?: unknown; error?: string; error_tag?: number };
+export type ScriptResult = { ok: boolean; value?: unknown; error?: string; error_tag?: number; helperFailures?: number[] };
 
 /** A trusted host dispatch can stop the VM even if guest code catches an error. */
 export class SandboxHostStop {
@@ -34,6 +36,8 @@ export type SandboxJob = {
   prelude?: string;
   tagGuestErrors?: boolean;
   compileOnly?: boolean;
+  helpers?: ScriptCaps["helpers"];
+  helperState?: Int32Array;
   cpuMs: number;
   memoryMb: number;
   memoryBytes: number;
@@ -42,7 +46,7 @@ export type SandboxJob = {
   wallDeadline: SharedArrayBuffer;
 };
 export type SandboxMessage = { kind: "started" } | { kind: "call"; method: string; args: string } |
-  { kind: "result"; result: ScriptResult };
+  { kind: "result"; result: ScriptResult & { budgetExceeded?: boolean } };
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -78,6 +82,10 @@ export async function runSandboxedScript(
   const wallDeadline = new SharedArrayBuffer(Float64Array.BYTES_PER_ELEMENT);
   const wallDeadlineSlot = new Float64Array(wallDeadline);
   wallDeadlineSlot[0] = initialWallDeadline;
+  // Slot zero identifies the running helper (one-based). The rest count throws.
+  const helperState = caps.helpers && new Int32Array(new SharedArrayBuffer(
+    (caps.helpers.length + 1) * Int32Array.BYTES_PER_ELEMENT,
+  ));
 
   return new Promise((resolve) => {
     let currentWallDeadline = initialWallDeadline;
@@ -88,8 +96,9 @@ export async function runSandboxedScript(
     let startupTimer: ReturnType<typeof setTimeout> | undefined;
     let wallTimer: ReturnType<typeof setTimeout> | undefined;
     let wallPoll: ReturnType<typeof setInterval> | undefined;
+    let authorityStopped = false;
 
-    const finish = (result: ScriptResult) => {
+    const finish = (result: ScriptResult, budgetExceeded = false) => {
       if (stopped) return;
       stopped = true;
       if (startupTimer) clearTimeout(startupTimer);
@@ -97,6 +106,13 @@ export async function runSandboxedScript(
       if (wallPoll) clearInterval(wallPoll);
       port1.close();
       worker.terminate();
+      if (helperState) {
+        const active = budgetExceeded && !authorityStopped ? Atomics.load(helperState, 0) : 0;
+        result.helperFailures = Array.from({ length: helperState.length - 1 }, (_, index) => {
+          const slot = index + 1;
+          return Atomics.load(helperState, slot) + Number(slot === active);
+        });
+      }
       resolve(result);
     };
 
@@ -115,7 +131,7 @@ export async function runSandboxedScript(
         refreshWallDeadline();
         if (stopped) return;
         if (Date.now() >= currentWallDeadline + WALL_WAIT_SETTLE_MS) {
-          finish({ ok: false, error: "Script exceeded the wall deadline" });
+          finish({ ok: false, error: "Script exceeded the wall deadline" }, true);
         } else armWallTimer();
       }, delay);
     };
@@ -136,7 +152,7 @@ export async function runSandboxedScript(
       const pendingDispatchTime = dispatchStartedAt === undefined ? 0 : now - dispatchStartedAt;
       // The worker enforces the precise CPU budget. This also bounds native WASM stalls.
       if (now - startedAt - dispatchTimeMs - pendingDispatchTime > cpuMs + INTERRUPT_SETTLE_MS) {
-        finish({ ok: false, error: `Harness script hit the CPU time cap (${cpuMs} ms) or stalled at the memory cap (${memoryMb} MB)` });
+        finish({ ok: false, error: `Harness script hit the CPU time cap (${cpuMs} ms) or stalled at the memory cap (${memoryMb} MB)` }, true);
       }
     };
 
@@ -145,7 +161,7 @@ export async function runSandboxedScript(
       refreshWallDeadline();
       if (stopped) return;
       if (Date.now() >= currentWallDeadline) {
-        finish({ ok: false, error: "Script exceeded the wall deadline" });
+        finish({ ok: false, error: "Script exceeded the wall deadline" }, true);
         return;
       }
 
@@ -161,9 +177,12 @@ export async function runSandboxedScript(
           dispatchStartedAt = undefined;
         }
         if (stopped) return;
-        reply = value instanceof SandboxHostStop
-          ? { stop: { ok: false, error: value.error, error_tag: value.errorTag } }
-          : JSON.stringify({ ok: true, value });
+        if (value instanceof SandboxHostStop) {
+          authorityStopped = true;
+          reply = { stop: { ok: false, error: value.error, error_tag: value.errorTag } };
+        } else {
+          reply = JSON.stringify({ ok: true, value });
+        }
       } catch (error) {
         reply = JSON.stringify({ ok: false, error: errorMessage(error) });
       }
@@ -171,7 +190,7 @@ export async function runSandboxedScript(
       refreshWallDeadline();
       if (stopped) return;
       if (Date.now() >= currentWallDeadline) {
-        finish({ ok: false, error: "Script exceeded the wall deadline" });
+        finish({ ok: false, error: "Script exceeded the wall deadline" }, true);
         return;
       }
       port1.postMessage(reply);
@@ -195,7 +214,11 @@ export async function runSandboxedScript(
         case "call":
           void answerCall(data.method, data.args);
           break;
-        case "result": finish(data.result); break;
+        case "result": {
+          const { budgetExceeded, ...result } = data.result;
+          finish(result, budgetExceeded);
+          break;
+        }
       }
     };
 
@@ -208,6 +231,7 @@ export async function runSandboxedScript(
     wallPoll = setInterval(pollBudgets, BUDGET_POLL_MS);
     const job: SandboxJob = {
       code, prelude: caps.prelude, tagGuestErrors: caps.tag_guest_errors, compileOnly: caps.compile_only,
+      helpers: caps.helpers, helperState,
       cpuMs, memoryMb, memoryBytes, port: port2, signal, wallDeadline,
     };
     try { worker.postMessage(job, [port2]); }
@@ -219,9 +243,10 @@ export async function runSandboxedScript(
 }
 
 /** Validate source with the sandbox's QuickJS compiler without executing it. */
-export function validateScript(source: string): Promise<ScriptResult> {
+export function validateScript(source: string, wallDeadlineAt?: () => number): Promise<ScriptResult> {
+  const compileDeadline = Date.now() + WORKER_STARTUP_MS + 2_000;
   return runSandboxedScript(source, async () => undefined, {
-    wall_deadline_at: () => Date.now() + WORKER_STARTUP_MS + 2_000,
+    wall_deadline_at: () => Math.min(compileDeadline, wallDeadlineAt?.() ?? Infinity),
     compile_only: true,
   });
 }
