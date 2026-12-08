@@ -14,7 +14,7 @@ import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evalua
 import { fingerprintTextFiles, runBrowserInteractionVerifier, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-verify";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
 import { HarnessStore, serverStateDbPath } from "./store";
-import type { HarnessMakerActivityEvent, HarnessMakerReadRange } from "./inkling-maker";
+import type { HarnessMakerActivityEvent, HarnessMakerConversation, HarnessMakerReadRange } from "./inkling-maker";
 import type { HarnessRunResult } from "./controller";
 import {
   applyMakerReport, createLedger, observeFile, recordBlocker, recordCheck as recordLedgerCheck,
@@ -226,6 +226,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       const deadlineAt = input.liveDeadlineAt?.() ?? input.deadlineAt;
       const remaining = Math.max(1, deadlineAt - (input.now ?? Date.now)());
       const attachment = ++attachmentCount;
+      const makerConversation: HarnessMakerConversation = {};
       const makerCardBudget = (): StateCardBudget => {
         const liveDeadline = input.liveDeadlineAt?.();
         const currentDeadline = typeof liveDeadline === "number" && Number.isFinite(liveDeadline) ? liveDeadline : input.deadlineAt;
@@ -257,6 +258,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         stateCard: () => renderLedgerCard("maker", makerCardBudget()),
         runMaker: (makerInput) => input.runMaker({
           ...makerInput,
+          continueConversation: flags.continueConversation,
+          conversation: makerConversation,
           chat_authority: true,
           ...(input.onModelOutput ? { onModelOutput: input.onModelOutput } : {}),
           ...(flags.stableCache ? { stableCache: true } : { stableCache: false }),

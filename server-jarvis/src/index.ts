@@ -2584,6 +2584,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             stableCache: envSelectorFlag("JARVIS_SELECTOR_STABLE_CACHE", true),
             readBundle: envSelectorFlag("JARVIS_SELECTOR_READ_BUNDLE", true),
             fusedFirstAction: envSelectorFlag("JARVIS_SELECTOR_FUSED_ACTION", false),
+            continueConversation: envSelectorFlag("JARVIS_MAKER_CONTINUE_CONVERSATION", false),
           },
           sensors: execution.sensors,
           runMaker: execution.runMaker,

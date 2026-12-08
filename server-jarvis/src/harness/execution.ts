@@ -836,7 +836,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     return batch;
   };
 
-  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, stateCard, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle, workDeadlineAt }) => {
+  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, stateCard, continueConversation, conversation, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle, workDeadlineAt }) => {
     const readOnly = read_only === true;
     const local = localMakerFor(manifest, signal);
     const batch = latestChecks.get(manifest);
@@ -845,6 +845,9 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
         sensor.status !== "zero" && sensor.status !== "not_applicable") }, true).split("\n").filter(Boolean)
       : failureLines(batch, manifest);
     const prompt = makerPrompt(manifest, round, failures, briefValues ?? defaultBriefValues, instructions, stateCard);
+    const conversationPrompt = continueConversation
+      ? makerPrompt(manifest, round, failures, briefValues ?? defaultBriefValues, instructions)
+      : undefined;
     const writtenPaths: string[] = [];
     // Every round tries the local maker again: one unavailable backend must not
     // pin the rest of the run to the delegate after it recovers.
@@ -857,6 +860,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
       const profile = chat_authority && stableCache !== false ? stableMakerProfile(config.llama_cpp.model) : undefined;
       const turn = await runInklingMaker({
         backend: config.llama_cpp, prompt, round, signal,
+        ...(continueConversation ? { continueConversation: true, conversation, stateCard, conversationPrompt } : {}),
         ...(onActivity ? { onActivity } : {}),
         ...(onModelOutput ? { onModelOutput } : {}),
         ...(browserWriteFeedback ? { browserWriteFeedback } : {}),

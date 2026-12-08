@@ -113,6 +113,7 @@ export type HarnessMakerEvent =
 
 interface MakerRoundEvidence {
   round: number;
+  conversation: "fresh" | "continued" | "compacted";
   report?: string;
   model_id: string;
   cost_usd: 0;
@@ -151,11 +152,23 @@ export type HarnessMakerRequest = (url: URL, init: RequestInit) => Promise<Respo
 
 export type BrowserWriteFeedback = (path: string, budgetMs: number) => Promise<{ text: string; repairNeeded: boolean } | undefined>;
 
+type Message = { role: "system" | "user" | "assistant"; content: string };
+
+export interface HarnessMakerConversation {
+  messages?: Message[];
+  suppliedReadPages?: Map<string, Message>;
+  round?: number;
+}
+
 interface InklingMakerInput {
   prompt: string;
   backend: Pick<LlamaCppConfig, "base_url" | "model">;
   round: number;
   signal: AbortSignal;
+  continueConversation?: boolean;
+  conversation?: HarnessMakerConversation;
+  stateCard?: string;
+  conversationPrompt?: string;
   tools: readonly HarnessMakerTool[];
   recordEvent: RecordMakerEvent;
   /** Best-effort user-facing progress; receives no raw reasoning or tool output. */
@@ -197,7 +210,6 @@ export type InklingMakerResult =
   };
 
 type JsonObject = Record<string, unknown>;
-type Message = { role: "system" | "user" | "assistant"; content: string };
 
 function closedObject(properties: JsonObject, required = Object.keys(properties)): JsonObject {
   return { type: "object", properties, required, additionalProperties: false };
@@ -336,6 +348,61 @@ function modelEndpoint(baseUrl: string): URL {
   }
   url.pathname = `${url.pathname.replace(/\/+$/, "")}/chat/completions`;
   return url;
+}
+
+const DEFAULT_CONTEXT_SIZE = 32_768;
+const PROPS_TIMEOUT_MS = 1_500;
+const contextSizeByBaseUrl = new Map<string, Promise<number>>();
+
+function contextPropsEndpoint(baseUrl: string): URL {
+  const url = modelEndpoint(baseUrl);
+  const prefix = url.pathname.replace(/\/chat\/completions$/, "").replace(/\/v1$/, "");
+  url.pathname = (prefix || "") + "/props";
+  return url;
+}
+
+async function readContextSize(baseUrl: string, request: HarnessMakerRequest): Promise<number> {
+  const existing = contextSizeByBaseUrl.get(baseUrl);
+  if (existing) return existing;
+  const pending = (async () => {
+    const controller = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<undefined>((resolve) => {
+      timeout = setTimeout(() => {
+        controller.abort();
+        resolve(undefined);
+      }, PROPS_TIMEOUT_MS);
+    });
+    try {
+      const props = request(contextPropsEndpoint(baseUrl), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      }).then(async (response) => response.ok ? await response.json() as unknown : undefined)
+        .catch(() => undefined);
+      const value = await Promise.race([props, timedOut]);
+      if (!isObject(value)) return DEFAULT_CONTEXT_SIZE;
+      const defaultSettings = isObject(value.default_generation_settings) ? value.default_generation_settings : undefined;
+      const candidate = [defaultSettings?.n_ctx, value.n_ctx].find((entry) =>
+        typeof entry === "number" && Number.isFinite(entry) && entry > 0,
+      );
+      return typeof candidate === "number" ? Math.floor(candidate) : DEFAULT_CONTEXT_SIZE;
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+      controller.abort();
+    }
+  })().catch(() => DEFAULT_CONTEXT_SIZE);
+  contextSizeByBaseUrl.set(baseUrl, pending);
+  return pending;
+}
+
+function roundConversationMessage(round: number, stateCard: string | undefined, prompt: string): string {
+  const card = stateCard?.trim();
+  return [("[Round " + round + "]" + (card ? " " + card : "")), prompt].filter(Boolean).join("\n\n");
+}
+
+function promptTokenEstimate(messages: readonly Message[]): number {
+  return messages.reduce((characters, message) => characters + message.content.length, 0) / 4;
 }
 
 interface Completion {
@@ -727,7 +794,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
   };
   const startedAt = performance.now();
   const evidence: MakerRoundEvidence = {
-    round, model_id: backend.model, cost_usd: 0, requests: 0, wall_ms: 0, generated_tokens: null, prefill_tokens: null,
+    round, conversation: "fresh", model_id: backend.model, cost_usd: 0, requests: 0, wall_ms: 0, generated_tokens: null, prefill_tokens: null,
     cached_tokens: null, decode_tokens_per_second: null, tool_calls: 0, valid_tool_calls: 0, refused_calls: 0,
     invalid_replies: 0, outcome: "error",
   };
@@ -809,7 +876,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       : { temperature: 1, top_p: 1, top_k: 0, min_p: 0 };
     const normalFormat = responseFormat(tools, input.audit);
     let inspectionsAfterBrowserFailure: number | undefined;
-    const messages: Message[] = [
+    const initialMessages: Message[] = [
       { role: "system", content: [
         input.appRunsChecks ? LOCAL_HARNESS_PREFIX : "",
         "You are the Harness maker. Work in the project using one JSON action per reply.",
@@ -826,7 +893,31 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       ].filter(Boolean).join("\n") },
       { role: "user", content: input.prompt },
     ];
-    const suppliedReadPages = new Map<string, Message>();
+    const continuationEnabled = input.continueConversation === true;
+    const previousConversation = continuationEnabled ? input.conversation : undefined;
+    const canContinue = Boolean(previousConversation?.round === round - 1 && previousConversation.messages?.length);
+    const messages = canContinue ? previousConversation!.messages! : initialMessages;
+    const suppliedReadPages = canContinue
+      ? previousConversation!.suppliedReadPages ?? new Map<string, Message>()
+      : new Map<string, Message>();
+    if (canContinue) {
+      messages.push({
+        role: "user",
+        content: roundConversationMessage(round, input.stateCard, input.conversationPrompt ?? input.prompt),
+      });
+      evidence.conversation = "continued";
+    }
+    if (continuationEnabled && previousConversation) {
+      previousConversation.messages = messages;
+      previousConversation.suppliedReadPages = suppliedReadPages;
+      previousConversation.round = round;
+    }
+    const contextSize = continuationEnabled ? await readContextSize(backend.base_url, request) : DEFAULT_CONTEXT_SIZE;
+    const pruneReadPages = () => {
+      for (const [key, message] of suppliedReadPages) {
+        if (!messages.includes(message)) suppliedReadPages.delete(key);
+      }
+    };
 
     if (input.profile) evidence.profile_id = input.profile.id;
     let retryFirstAction = false;
@@ -835,8 +926,10 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       signal.throwIfAborted();
       if (workWindowClosed()) return finalizeForChecks();
       input.compactMessages?.(messages);
+      pruneReadPages();
+      const requestAdditions: Message[] = [];
       if (step === MAX_REQUESTS_PER_ROUND - 1) {
-        messages.push({
+        requestAdditions.push({
           role: "user",
           content: input.audit
             ? `This is your last reply. ${AUDIT_FINISH} Do not call a tool.`
@@ -852,7 +945,21 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const format = repairDue
         ? responseFormat(tools.filter(tool => MUTATING_TOOLS.has(tool.definition.name)), input.audit)
         : normalFormat;
-      if (repairDue) messages.push({ role: "user", content: "Act on the browser failure using the evidence already collected. Make a focused repair now, or finish with the exact blocker." });
+      if (repairDue) requestAdditions.push({
+        role: "user",
+        content: "Act on the browser failure using the evidence already collected. Make a focused repair now, or finish with the exact blocker.",
+      });
+      messages.push(...requestAdditions);
+      if (continuationEnabled && promptTokenEstimate(messages) > contextSize * 0.7) {
+        const systemMessage = messages.find((message) => message.role === "system");
+        if (systemMessage) {
+          const roundPrompt = roundConversationMessage(round, input.stateCard, input.conversationPrompt ?? input.prompt);
+          const compactedPrompt = [roundPrompt, ...requestAdditions.map((message) => message.content)].filter(Boolean).join("\n\n");
+          messages.splice(0, messages.length, systemMessage, { role: "user", content: compactedPrompt });
+          suppliedReadPages.clear();
+          evidence.conversation = "compacted";
+        }
+      }
       const compactFirstAction = input.appRunsChecks === true && round === 1 && step === 0;
       const phase = retryFirstAction ? PHASES.planning : round === 1 && step === 0
         ? input.appRunsChecks ? PHASES.selectorPlanning : PHASES.planning
@@ -1076,6 +1183,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const action = choice?.finish_reason === "stop" ? decodeAction(choice.message?.content) : undefined;
       const narrative = action ? finishNarrative(action, input.audit === true) : undefined;
       if (narrative !== undefined) {
+        if (continuationEnabled && action) messages.push({ role: "assistant", content: JSON.stringify(action) });
         evidence.outcome = "finished";
         if (narrative.length > 0) evidence.report = Array.from(narrative).slice(0, 8_000).join("");
         if (narrative.length > 0) await emitActivity({

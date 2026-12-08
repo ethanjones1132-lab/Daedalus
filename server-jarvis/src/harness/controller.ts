@@ -4,6 +4,7 @@ import { runEngine, type EngineControl } from "./engine";
 import type { HarnessManifest } from "./manifest";
 import type { RunBudget } from "./module";
 import type { HarnessRoundInput, HarnessStore } from "./store";
+import type { HarnessMakerConversation } from "./inkling-maker";
 
 export { MAX_DEADLINE_MS } from "./engine";
 
@@ -72,6 +73,9 @@ export interface HarnessMakerInput {
   signal: AbortSignal;
   /** Current work-ledger state rendered for this maker round. */
   stateCard?: string;
+  /** One local maker conversation, scoped by the chat selector to one attachment. */
+  continueConversation?: boolean;
+  conversation?: HarnessMakerConversation;
   /**
    * Values this run's brief is filled from, owned by the run rather than the
    * execution boundary, so concurrent runs never share a brief.

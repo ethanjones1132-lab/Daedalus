@@ -4,6 +4,7 @@ export interface SelectorTrialFlags {
   stableCache: boolean;
   readBundle: boolean;
   fusedFirstAction: boolean;
+  continueConversation: boolean;
 }
 
 export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
@@ -11,6 +12,7 @@ export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
   stableCache: true,
   readBundle: true,
   fusedFirstAction: false,
+  continueConversation: false,
 };
 
 export function resolveSelectorFlags(flags?: Partial<SelectorTrialFlags>): SelectorTrialFlags {

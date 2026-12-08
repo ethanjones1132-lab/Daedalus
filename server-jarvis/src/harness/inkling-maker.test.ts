@@ -75,6 +75,105 @@ class VirtualClock {
 const sse = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
 
 describe("Inkling maker tool loop", () => {
+  test("with the flag, round 2 reuses round 1's messages and appends the card", async () => {
+    const conversation = {};
+    const requestBodies: string[] = [];
+    const events: HarnessMakerEvent[] = [];
+    let propsRequests = 0;
+    const request = async (url: URL, init: RequestInit) => {
+      if (init.method === "GET") {
+        propsRequests++;
+        return Response.json({ default_generation_settings: { n_ctx: 32_768 } });
+      }
+      requestBodies.push(String(init.body));
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(finish) } }] });
+    };
+    const shared = {
+      backend: { base_url: "http://127.0.0.1:18081/v1", model: "qwen" },
+      signal: new AbortController().signal,
+      tools: [] as HarnessMakerTool[],
+      recordEvent: (event: HarnessMakerEvent) => { events.push(event); },
+      request,
+      continueConversation: true,
+      conversation,
+    };
+
+    await runInklingMaker({ ...shared, round: 1, prompt: "Round one prompt" });
+    await runInklingMaker({
+      ...shared, round: 2, prompt: "Round two prompt", stateCard: "latest state card",
+      conversationPrompt: "Round two prompt without the state card",
+    });
+
+    const secondMessages = JSON.parse(requestBodies[1]!).messages as Array<{ role: string; content: string }>;
+    expect(secondMessages).toMatchObject([
+      { role: "system" },
+      { role: "user", content: "Round one prompt" },
+      { role: "assistant", content: JSON.stringify(finish) },
+      { role: "user", content: "[Round 2] latest state card\n\nRound two prompt without the state card" },
+    ]);
+    expect(propsRequests).toBe(1);
+    expect(events.filter((event) => event.event_type === "maker_round").map((event) => event.payload.conversation))
+      .toEqual(["fresh", "continued"]);
+  });
+
+  test("past 70% of context, history compacts to system plus card", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const events: HarnessMakerEvent[] = [];
+    const longOutput = Array.from({ length: 1_000 }, (_, index) => "line-" + index.toString(36) + "-" + (index * 7919).toString(36)).join("\n");
+    let requestCount = 0;
+    const result = await runInklingMaker({
+      prompt: "short round prompt", backend: { base_url: "http://127.0.0.1:18082/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, continueConversation: true,
+      stateCard: "latest state card", conversationPrompt: "short round prompt",
+      tools: [{
+        definition: {
+          name: "read_file", description: "read",
+          parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+        },
+        execute: async () => ({ ok: true, output: longOutput }),
+      }],
+      recordEvent: (event) => { events.push(event); },
+      request: async (_url, init) => {
+        if (init.method === "GET") return Response.json({ n_ctx: 1_024 });
+        requests.push(JSON.parse(String(init.body)));
+        requestCount++;
+        const reply = requestCount === 1 ? read("large.txt") : finish;
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    const compacted = requests[1]!.messages as Array<{ role: string; content: string }>;
+    expect(compacted).toHaveLength(2);
+    expect(compacted[0]).toMatchObject({ role: "system" });
+    expect(compacted[1]).toEqual({ role: "user", content: "[Round 1] latest state card\n\nshort round prompt" });
+    expect(events.find((event) => event.event_type === "maker_round")?.payload.conversation).toBe("compacted");
+  });
+
+  test("with the flag off, behavior is unchanged", async () => {
+    const bodies: string[] = [];
+    const conversation = {};
+    let propsRequests = 0;
+    const run = async (options: { round: number; continueConversation?: boolean; conversation?: object }) => runInklingMaker({
+      prompt: "same prompt", backend: { base_url: "http://127.0.0.1:18083/v1", model: "qwen" },
+      signal: new AbortController().signal, round: options.round, tools: [], recordEvent: () => {},
+      request: async (_url, init) => {
+        if (init.method === "GET") propsRequests++;
+        else bodies.push(String(init.body));
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(finish) } }] });
+      },
+      ...(options.continueConversation !== undefined ? { continueConversation: options.continueConversation } : {}),
+      ...(options.conversation ? { conversation: options.conversation } : {}),
+    });
+
+    await run({ round: 2 });
+    await run({ round: 2, continueConversation: false, conversation });
+
+    expect(bodies[1]).toBe(bodies[0]);
+    expect(JSON.parse(bodies[1]!).messages).toHaveLength(2);
+    expect(propsRequests).toBe(0);
+  });
+
   test("refuses a non-read tool call with identical arguments and reports it to the model", async () => {
     const same = { action: "tool_call", tool: "shell", arguments: { command: "echo hello" } };
     const maker = fakeMaker([same, same, finish]);
