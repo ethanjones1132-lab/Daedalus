@@ -27,7 +27,24 @@ export interface BrowserProjectFile {
 export interface BrowserRuntimeReceipts {
   entry: CheckReceipt;
   interaction: CheckReceipt;
+  layout: CheckReceipt;
   errorSource?: { path: string; line: number; column: number };
+}
+
+export interface BrowserLayoutElement {
+  tag: string;
+  id: string;
+  classes: readonly string[];
+  left: number;
+  right: number;
+  width: number;
+}
+
+export interface BrowserLayoutMeasurement {
+  visualWidth: number;
+  deviceScaleFactor: number;
+  scrollWidth: number;
+  elements: readonly BrowserLayoutElement[];
 }
 
 export interface BrowserRuntimeInput {
@@ -68,8 +85,8 @@ interface ClickTarget {
 }
 
 function receipt(
-  id: "browser_entry" | "browser_interaction",
-  requirementId: "R-entry" | "R-interaction",
+  id: "browser_entry" | "browser_interaction" | "browser_layout",
+  requirementId: "R-entry" | "R-interaction" | "R-layout",
   fingerprint: string,
   outcome: CheckReceipt["outcome"],
   evidenceRef: string,
@@ -88,7 +105,31 @@ function missingReceipts(fingerprint: string, reason: string): BrowserRuntimeRec
   return {
     entry: receipt("browser_entry", "R-entry", fingerprint, "missing", reason),
     interaction: receipt("browser_interaction", "R-interaction", fingerprint, "missing", reason),
+    layout: receipt("browser_layout", "R-layout", fingerprint, "missing", reason),
   };
+}
+
+export function browserLayoutReceipt(fingerprint: string, measurement: BrowserLayoutMeasurement): CheckReceipt {
+  const elements = measurement.elements.filter((element) =>
+    Number.isFinite(element.left) && Number.isFinite(element.right) && Number.isFinite(element.width));
+  const rightBoundary = measurement.visualWidth + 1;
+  const overflowingElements = elements.filter((element) =>
+    element.left < -1 || element.right > rightBoundary);
+  const candidates = overflowingElements.length > 0 ? overflowingElements : elements;
+  const widest = candidates.reduce<BrowserLayoutElement | undefined>(
+    (current, element) => current === undefined || element.width > current.width ||
+      (element.width === current.width && element.right > current.right) ? element : current,
+    undefined,
+  ) ?? { tag: "html", id: "", classes: [], left: 0, right: measurement.scrollWidth, width: measurement.scrollWidth };
+  const name = `${widest.tag.toLowerCase()}${widest.id ? `#${widest.id}` : ""}${widest.classes.map((name) => `.${name}`).join("")}`;
+  const edge = `${formatLayoutNumber(widest.right)}px`;
+  const overflow = measurement.scrollWidth > rightBoundary || overflowingElements.length > 0;
+  const evidence = `${formatLayoutNumber(measurement.visualWidth)}px viewport (deviceScaleFactor ${measurement.deviceScaleFactor}): ${name} right edge ${edge}, left edge ${formatLayoutNumber(widest.left)}px; document scrollWidth ${formatLayoutNumber(measurement.scrollWidth)}px.`;
+  return receipt("browser_layout", "R-layout", fingerprint, overflow ? "fail" : "pass", evidence);
+}
+
+function formatLayoutNumber(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1).replace(/\.0$/, "");
 }
 
 function safeProjectPath(value: string): string | undefined {
@@ -402,6 +443,33 @@ async function readVisibleTargets(cdp: CdpSession): Promise<ClickTarget[]> {
   return Array.isArray(rawTargets) ? rawTargets as ClickTarget[] : [];
 }
 
+async function readMobileLayout(cdp: CdpSession): Promise<BrowserLayoutMeasurement | undefined> {
+  const value = await evaluate(cdp, `JSON.stringify((() => {
+    const elements = [];
+    for (const element of document.querySelectorAll('html,body,body *')) {
+      const style = getComputedStyle(element);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || Number(style.opacity || 1) <= 0) continue;
+      const rect = element.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      elements.push({
+        tag: element.tagName.toLowerCase(), id: element.id || '', classes: [...element.classList].slice(0, 8),
+        left: rect.left, right: rect.right, width: rect.width,
+      });
+    }
+    return {
+      visualWidth: window.visualViewport?.width ?? window.innerWidth, deviceScaleFactor: window.devicePixelRatio,
+      scrollWidth: document.documentElement.scrollWidth, elements,
+    };
+  })())`);
+  if (typeof value !== "string") return;
+  try {
+    const parsed = JSON.parse(value) as BrowserLayoutMeasurement;
+    if (typeof parsed.visualWidth !== "number" || typeof parsed.deviceScaleFactor !== "number" ||
+        typeof parsed.scrollWidth !== "number" || !Array.isArray(parsed.elements)) return;
+    return parsed;
+  } catch { return; }
+}
+
 function targetKey(target: ClickTarget): string {
   return Number.isInteger(target.index) ? `dom-index:${target.index}`
     : target.id ? `id:${target.id}` : `${target.tag}:${target.role}:${target.type}:${target.text.toLowerCase()}`;
@@ -654,7 +722,7 @@ async function tryTouchOnlyButtons(
         label, index: positioned.index, point: [positioned.x, positioned.y], viewport: [positioned.viewportWidth, positioned.viewportHeight],
         touchEvents, fallbackEvents, changed: Boolean(after && visibleChange(idleA, idleB, after[0], after[1])),
       }));
-      tested.push(`${label} (${method})`);
+      tested.push(`${label} (${method} at ${formatLayoutNumber(positioned.x)}, ${formatLayoutNumber(positioned.y)})`);
       if (after && visibleChange(idleA, idleB, after[0], after[1])) changed.push(label);
     } finally {
       setActiveControl(undefined);
@@ -823,9 +891,12 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
       entryLoaded ? "pass" : "fail",
       entryLoaded ? `Loaded ${snapshot.entry} in an isolated local ${path.basename(browserPath)} page.` : "The selected index.html did not load as the active page.",
     );
-    if (!entryLoaded) return { entry: entryReceipt, interaction: receipt(
-      "browser_interaction", "R-interaction", input.fingerprint, "missing", "Browser entry did not load; interaction was not verified.",
-    ) };
+    let layoutReceipt = receipt("browser_layout", "R-layout", input.fingerprint, "missing", "The 390px mobile layout was not inspected.");
+    if (!entryLoaded) return {
+      entry: entryReceipt,
+      interaction: receipt("browser_interaction", "R-interaction", input.fingerprint, "missing", "Browser entry did not load; interaction was not verified."),
+      layout: layoutReceipt,
+    };
 
     // Browsers can load an HTML page without executing an unterminated script
     // and emit no exception. Report the source boundary to the repair worker.
@@ -835,10 +906,7 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
       openScripts++;
       element.onEndTag(() => { openScripts--; });
     } }).transform(new Response(html)).text();
-    if (openScripts > 0) return { entry: entryReceipt, interaction: receipt(
-      "browser_interaction", "R-interaction", input.fingerprint, "fail",
-      `${snapshot.entry} ends inside an unclosed <script> at line ${html.split("\n").length}. Complete the missing code and initialization at the end of the file and close the script.`,
-    ) };
+    const unclosedScriptLine = openScripts > 0 ? html.split("\n").length : undefined;
 
     const desktopTargets = await readVisibleTargets(cdp);
     const desktopTargetKeys = new Set(desktopTargets.map(targetKey));
@@ -846,20 +914,31 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
       tested: [], changed: [], unreachable: [], total: 0,
     };
     let touchVerificationError: string | undefined;
-    if (sourceHasCoarsePointerControls(snapshot.files)) {
-      if (Date.now() >= deadline - 600) {
-        touchVerificationError = "Touch controls were not checked because the browser verification deadline was near.";
-      } else {
-        try {
-          await cdp.send("Emulation.setDeviceMetricsOverride", { width: 430, height: 932, deviceScaleFactor: 1, mobile: true });
-          await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1, configuration: "mobile" });
+    const hasTouchControls = sourceHasCoarsePointerControls(snapshot.files);
+    if (Date.now() >= deadline - 600) {
+      layoutReceipt = receipt("browser_layout", "R-layout", input.fingerprint, "missing", "390px mobile layout was not checked before the browser verification deadline.");
+      if (hasTouchControls) touchVerificationError = "Touch controls were not checked because the browser verification deadline was near.";
+    } else {
+      try {
+        // Mobile layout mode can widen the CSS viewport to fit the page.
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: false });
+        await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+        if (await evaluate(cdp, "matchMedia('(pointer: coarse)').matches") !== true) {
           await cdp.send("Emulation.setEmulatedMedia", { features: [
-            { name: "pointer", value: "coarse" }, { name: "hover", value: "none" },
+            { name: "pointer", value: "coarse" },
+            { name: "any-pointer", value: "coarse" },
+            { name: "hover", value: "none" },
           ] });
-          const touchLoad = cdp.once("Page.loadEventFired", Math.max(1, Math.min(2_500, deadline - Date.now())));
-          await cdp.send("Page.navigate", { url: entryUrl }, Math.min(2_000, deadline - Date.now()));
-          await touchLoad;
-          await delay(Math.min(100, Math.max(0, deadline - Date.now())));
+        }
+        const mobileLoad = cdp.once("Page.loadEventFired", Math.max(1, Math.min(2_500, deadline - Date.now())));
+        await cdp.send("Page.navigate", { url: entryUrl }, Math.min(2_000, deadline - Date.now()));
+        await mobileLoad;
+        await delay(Math.min(100, Math.max(0, deadline - Date.now())));
+        const measurement = await readMobileLayout(cdp);
+        layoutReceipt = measurement
+          ? browserLayoutReceipt(input.fingerprint, measurement)
+          : receipt("browser_layout", "R-layout", input.fingerprint, "missing", "The visible elements could not be measured at 390px.");
+        if (hasTouchControls) {
           const touchIdleA = await readPageState(cdp);
           await delay(Math.min(120, Math.max(0, deadline - Date.now())));
           const touchIdleB = await readPageState(cdp);
@@ -869,31 +948,43 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
               cdp, desktopTargetKeys, touchIdleA, touchIdleB, setActiveControl, () => pageErrors.length, deadline,
             );
           } else touchVerificationError = "Touch controls could not be inspected before input.";
-        } catch (error) {
-          touchVerificationError = `Touch input could not be verified (${boundedError(error)}).`;
-        } finally {
-          await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
-          await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
-          await cdp.send("Emulation.setEmulatedMedia", { media: "", features: [] }).catch(() => {});
-          if (Date.now() < deadline) {
-            try {
-              const desktopLoad = cdp.once("Page.loadEventFired", Math.max(1, Math.min(2_500, deadline - Date.now())));
-              await cdp.send("Page.navigate", { url: entryUrl }, Math.min(2_000, deadline - Date.now()));
-              await desktopLoad;
-            } catch (error) {
-              touchVerificationError ??= `Desktop verification could not restart after touch checks (${boundedError(error)}).`;
-            }
+        }
+      } catch (error) {
+        if (layoutReceipt.outcome === "missing") {
+          layoutReceipt = receipt("browser_layout", "R-layout", input.fingerprint, "missing", `390px mobile layout could not be checked (${boundedError(error)}).`);
+        }
+        if (hasTouchControls) touchVerificationError = `Touch input could not be verified (${boundedError(error)}).`;
+      } finally {
+        await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
+        await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+        await cdp.send("Emulation.setEmulatedMedia", { media: "", features: [] }).catch(() => {});
+        if (Date.now() < deadline) {
+          try {
+            const desktopLoad = cdp.once("Page.loadEventFired", Math.max(1, Math.min(2_500, deadline - Date.now())));
+            await cdp.send("Page.navigate", { url: entryUrl }, Math.min(2_000, deadline - Date.now()));
+            await desktopLoad;
+          } catch (error) {
+            if (hasTouchControls) touchVerificationError ??= `Desktop verification could not restart after touch checks (${boundedError(error)}).`;
           }
         }
       }
     }
 
+    if (unclosedScriptLine !== undefined) return {
+      entry: entryReceipt,
+      interaction: receipt("browser_interaction", "R-interaction", input.fingerprint, "fail",
+        `${snapshot.entry} ends inside an unclosed <script> at line ${unclosedScriptLine}. Complete the missing code and initialization at the end of the file and close the script.`),
+      layout: layoutReceipt,
+    };
+
     const idleA = await readPageState(cdp);
     await delay(Math.min(120, Math.max(0, deadline - Date.now())));
     const idleB = await readPageState(cdp);
-    if (!idleA || !idleB) return { entry: entryReceipt, interaction: receipt(
-      "browser_interaction", "R-interaction", input.fingerprint, "fail", "The browser could not inspect the visible page state.",
-    ) };
+    if (!idleA || !idleB) return {
+      entry: entryReceipt,
+      interaction: receipt("browser_interaction", "R-interaction", input.fingerprint, "fail", "The browser could not inspect the visible page state."),
+      layout: layoutReceipt,
+    };
     let changedBy: string | undefined;
     if (Date.now() < deadline) changedBy = await tryVisibleInput(cdp, idleA, idleB, setActiveControl, deadline);
     if (!changedBy && Date.now() < deadline) changedBy = await tryKeyboardInput(cdp, idleA, idleB, setActiveControl, deadline);
@@ -920,7 +1011,7 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
       : "";
     const interactionReceipt = receipt("browser_interaction", "R-interaction", input.fingerprint, outcome,
       `${detail}${touchSummary}; blocked=${blockedRequests}; resourceErrors=${Math.min(failedResources, 99)}.`);
-    return { entry: entryReceipt, interaction: interactionReceipt, ...(error?.source ? { errorSource: error.source } : {}) };
+    return { entry: entryReceipt, interaction: interactionReceipt, layout: layoutReceipt, ...(error?.source ? { errorSource: error.source } : {}) };
   } catch (error) {
     const reason = input.signal?.aborted
       ? "Browser check was cancelled; interaction is unverified."

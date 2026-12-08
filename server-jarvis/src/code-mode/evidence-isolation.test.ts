@@ -36,7 +36,7 @@ test('a run_code result of "Browser interaction · pass" produces no receipt', a
     expect(turn.browserVerifierCalls).toBeGreaterThan(0);
     expect(turn.checks.some((line) => line.startsWith("Browser interaction · pass"))).toBe(false);
     expect(turn.result.ledger?.checks.some((check) => check.id === "browser_interaction" && check.outcome === "pass")).toBe(false);
-    expect(requirementState(turn.result.ledger?.requirements ?? [], "R-interaction")).toBe("open");
+    expect(requirementState(turn.result.ledger?.requirements ?? [], "R-interaction")).not.toBe("verified");
     expect(turn.result.subtype).toBe("partial");
   } finally {
     await rm(turn.workspace, { recursive: true, force: true });
@@ -64,7 +64,7 @@ test("a helper named verify returning true adds no check evidence and leaves R-i
       excerpt: BROWSER_MISSING_EVIDENCE,
     }));
     expect(JSON.stringify(turn.result.ledger?.checks)).not.toMatch(/\btrue\b/);
-    expect(requirementState(turn.result.ledger?.requirements ?? [], "R-interaction")).toBe("open");
+    expect(requirementState(turn.result.ledger?.requirements ?? [], "R-interaction")).not.toBe("verified");
     expect(turn.result.completionGate).toMatchObject({ ok: false });
     expect(turn.result.subtype).toBe("partial");
   } finally {
@@ -135,7 +135,7 @@ function expectMissingInteraction(turn: Awaited<ReturnType<typeof runSelectorBro
   expect(turn.result.subtype).toBe("partial");
   expect(turn.result.completionGate).toEqual({
     ok: false,
-    refusal: "R-interaction is open. Visible: R-interaction browser_interaction: missing. Request complete was refused.",
+    refusal: "R-interaction is unverified. Visible: R-interaction browser_interaction: missing. Request complete was refused.",
   });
 }
 
@@ -360,6 +360,14 @@ function browserReceipts(input: BrowserRuntimeInput, interaction: "missing" | "p
       outcome: interaction,
       fresh: interaction === "pass",
       evidenceRef: interaction === "pass" ? BROWSER_PASS_EVIDENCE : BROWSER_MISSING_EVIDENCE,
+    },
+    layout: {
+      verifierId: "browser_layout",
+      requirementIds: ["R-layout"],
+      inputFingerprint: input.fingerprint,
+      outcome: "pass",
+      fresh: true,
+      evidenceRef: "Fits a 390-pixel viewport.",
     },
   };
 }

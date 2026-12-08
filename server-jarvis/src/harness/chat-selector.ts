@@ -144,7 +144,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     const currentFiles = browserFiles?.();
     const currentFingerprint = currentFiles ? fingerprintTextFiles(currentFiles) : undefined;
     const browserReceipts = latestBrowserVerification
-      ? [latestBrowserVerification.dependencies, latestBrowserVerification.runtime.entry, latestBrowserVerification.runtime.interaction]
+      ? [latestBrowserVerification.dependencies, latestBrowserVerification.runtime.entry, latestBrowserVerification.runtime.interaction, latestBrowserVerification.runtime.layout]
       : [];
     const receipts = [
       ...receiptsFromSensors(contract, attachment?.sensors),
@@ -166,7 +166,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     })));
   };
   const recordCheck = async (summary: string, fingerprint: string | null = null, source = "check", excerpt?: string): Promise<void> => {
-    const browserCheck = summary.match(/^(Browser (?:entry|dependencies|interaction)) · (?:pass|fail|missing|stale) · /);
+    const browserCheck = summary.match(/^(Browser (?:entry|dependencies|interaction|layout)) · (?:pass|fail|missing|stale) · /);
     if (browserCheck) browserChecks.set(browserCheck[1]!, summary);
     const check = parseLedgerCheck(summary, fingerprint);
     if (check) ledger = recordLedgerCheck(ledger, excerpt ? { ...check, excerpt: excerpt.slice(0, 500) } : check);
@@ -308,6 +308,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               const runtime = await verifyBrowserAndCapture({ files: currentFiles, fingerprint, signal: input.signal, budgetMs });
               await recordCheck(`Browser entry · ${runtime.entry.outcome} · ${runtime.entry.evidenceRef}`, fingerprint);
               await recordCheck(`Browser interaction · ${runtime.interaction.outcome} · ${runtime.interaction.evidenceRef}`, fingerprint);
+              await recordCheck(`Browser layout · ${runtime.layout.outcome} · ${runtime.layout.evidenceRef}`, fingerprint);
               if (!browserRepairRequested && input.onBrowserRepairRequested &&
                 runtime.interaction.verifierId === "browser_interaction" && runtime.interaction.outcome === "fail" &&
                 runtime.interaction.requirementIds.includes("R-interaction")) {
@@ -491,7 +492,11 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       browserProof.runtime.interaction.verifierId === "browser_interaction" &&
       browserProof.runtime.interaction.requirementIds.includes("R-interaction") &&
       browserProof.runtime.interaction.inputFingerprint === browserProof.fingerprint &&
-      browserProof.runtime.interaction.outcome === "pass" && browserProof.runtime.interaction.fresh;
+      browserProof.runtime.interaction.outcome === "pass" && browserProof.runtime.interaction.fresh &&
+      browserProof.runtime.layout.verifierId === "browser_layout" &&
+      browserProof.runtime.layout.requirementIds.includes("R-layout") &&
+      browserProof.runtime.layout.inputFingerprint === browserProof.fingerprint &&
+      browserProof.runtime.layout.outcome === "pass" && browserProof.runtime.layout.fresh;
     const entries = (currentBrowserFiles ?? []).filter(file => /(?:^|\/)index\.html$/i.test(file.path));
     const verifiedEntry = browserProofCurrent && entries.length === 1 ? entries[0]!.path : undefined;
     if (verifiedEntry) {
@@ -624,7 +629,7 @@ function parseLedgerCheck(summary: string, fingerprint: string | null): Omit<Led
       : status === "not_applicable" || status === "skipped" ? "missing"
         : status === "unapproved" ? "denied"
           : status as ReceiptOutcome;
-  const browser = /^Browser (entry|dependencies|interaction)$/i.test(label);
+  const browser = /^Browser (entry|dependencies|interaction|layout)$/i.test(label);
   const id = browser ? label.toLowerCase().replace(" ", "_") : label;
   return { id, outcome, excerpt: (match[3] ?? summary).slice(0, 500), fingerprint: browser ? fingerprint : null };
 }
@@ -661,6 +666,7 @@ function renderBrowserWriteFeedback(
     ["Dependencies", dependencies],
     ["Entry", runtime.entry],
     ["Interaction", runtime.interaction],
+    ["Layout", runtime.layout],
   ] as const;
   const summary = checks.map(([label, receipt]) => `${label}: ${receipt.outcome} (${receipt.evidenceRef || "no evidence"})`).join("; ");
   const passed = checks.every(([, receipt]) => receipt.outcome === "pass" && receipt.fresh);

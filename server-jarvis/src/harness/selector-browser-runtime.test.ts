@@ -4,6 +4,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { fingerprintTextFiles, runBrowserInteractionVerifier } from "./selector-verify";
+import { browserLayoutReceipt } from "./selector-browser-runtime";
 import { runSelectorLoop } from "./selector-loop";
 import { deriveContract } from "./selector-contract";
 
@@ -43,6 +44,39 @@ const touchBrokenPage = `<!doctype html><html><head><meta charset="utf-8"><title
 <script>document.querySelector('#desktop-start').addEventListener('click',()=>{document.querySelector('#state').textContent='Started'});
 document.querySelector('#rotate-left').addEventListener('pointerdown',e=>{e.preventDefault();rotateCCW()});</script></body></html>`;
 
+const overflowPage = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0"><main id="wide-board" class="board play-area" style="width:458px;height:80px">Wide board</main></body></html>`;
+
+test("layout receipt rejects an element wider than a 390-pixel viewport", () => {
+  const result = browserLayoutReceipt("fingerprint", {
+    visualWidth: 390,
+    deviceScaleFactor: 3,
+    scrollWidth: 458,
+    elements: [{ tag: "main", id: "wide-board", classes: ["board", "play-area"], left: 0, right: 458, width: 458 }],
+  });
+  expect(result).toMatchObject({ verifierId: "browser_layout", requirementIds: ["R-layout"], outcome: "fail", fresh: false });
+  expect(result.evidenceRef).toContain("main#wide-board.board.play-area");
+  expect(result.evidenceRef).toContain("right edge 458px");
+  const leftOverflow = browserLayoutReceipt("fingerprint", {
+    visualWidth: 390,
+    deviceScaleFactor: 3,
+    scrollWidth: 390,
+    elements: [{ tag: "section", id: "shifted", classes: [], left: -10, right: 390, width: 400 }],
+  });
+  expect(leftOverflow.outcome).toBe("fail");
+  expect(leftOverflow.evidenceRef).toContain("section#shifted right edge 390px");
+});
+
+test("layout receipts use the measured visual width without requiring an exact 390px", () => {
+  const layout = { visualWidth: 375, deviceScaleFactor: 3, scrollWidth: 376, elements: [] };
+  expect(browserLayoutReceipt("fingerprint", layout).outcome).toBe("pass");
+  expect(browserLayoutReceipt("fingerprint", { ...layout, scrollWidth: 377 }).outcome).toBe("fail");
+  expect(browserLayoutReceipt("fingerprint", {
+    ...layout,
+    elements: [{ tag: "main", id: "shifted", classes: [], left: 2, right: 377, width: 375 }],
+  }).outcome).toBe("fail");
+});
+
 describe("isolated browser runtime verifier", () => {
   test("a missing browser leaves both browser requirements explicitly unverified", async () => {
     const files = [{ path: "index.html", text: workingPage }];
@@ -54,6 +88,7 @@ describe("isolated browser runtime verifier", () => {
     });
     expect(receipts.entry).toMatchObject({ verifierId: "browser_entry", outcome: "missing", fresh: false });
     expect(receipts.interaction).toMatchObject({ verifierId: "browser_interaction", outcome: "missing", fresh: false });
+    expect(receipts.layout).toMatchObject({ verifierId: "browser_layout", requirementIds: ["R-layout"], outcome: "missing", fresh: false });
     expect(receipts.interaction.evidenceRef).toContain("No installed Edge or Chromium");
   });
 
@@ -80,7 +115,7 @@ describe("isolated browser runtime verifier", () => {
     expect(broken.interaction.evidenceRef).toContain("No visible page state changed");
   }, 30_000);
 
-  test.skipIf(!hasInstalledBrowser())("coarse-pointer-only buttons are tapped and runtime errors name their source and control", async () => {
+  test.skipIf(!hasInstalledBrowser())("touch-only controls are exercised at their on-screen position", async () => {
     const workingFiles = [{ path: "index.html", text: touchWorkingPage }];
     const working = await runBrowserInteractionVerifier({
       files: workingFiles,
@@ -90,7 +125,8 @@ describe("isolated browser runtime verifier", () => {
     expect(working.entry.outcome).toBe("pass");
     expect(working.interaction.outcome).toBe("pass");
     expect(working.interaction.evidenceRef).toContain("Coarse-pointer controls exercised:");
-    expect(working.interaction.evidenceRef).toContain("Rotate left (touch)");
+    expect(working.interaction.evidenceRef).toMatch(/Rotate left \(touch at [\d.]+, [\d.]+\)/);
+    expect(working.layout).toMatchObject({ verifierId: "browser_layout", requirementIds: ["R-layout"], outcome: "pass", fresh: true });
 
     const brokenFiles = [{ path: "index.html", text: touchBrokenPage }];
     const broken = await runBrowserInteractionVerifier({
@@ -105,6 +141,16 @@ describe("isolated browser runtime verifier", () => {
     expect(broken.interaction.evidenceRef).toContain("index.html:");
     expect(broken.errorSource).toMatchObject({ path: "index.html", line: expect.any(Number) });
   }, 45_000);
+
+  test.skipIf(!hasInstalledBrowser())("a 390-pixel viewport with horizontal overflow fails the layout receipt", async () => {
+    const files = [{ path: "index.html", text: overflowPage }];
+    const receipts = await runBrowserInteractionVerifier({ files, fingerprint: fingerprintTextFiles(files), budgetMs: 12_000 });
+    expect(receipts.entry.outcome).toBe("pass");
+    expect(receipts.layout).toMatchObject({ verifierId: "browser_layout", requirementIds: ["R-layout"], outcome: "fail", fresh: false });
+    expect(receipts.layout.evidenceRef).toContain("390px viewport (deviceScaleFactor 3)");
+    expect(receipts.layout.evidenceRef).toContain("main#wide-board.board.play-area");
+    expect(receipts.layout.evidenceRef).toContain("right edge 458px");
+  }, 20_000);
 
   test.skipIf(!hasInstalledBrowser())("an HTML entry truncated inside its script reports a repairable location", async () => {
     const files = [{ path: "index.html", text: "<button>Play</button>\n<script>function start() {}" }];
@@ -167,6 +213,7 @@ describe("isolated browser runtime verifier", () => {
     expect(checks.some((line) => line.includes("Browser interaction · running"))).toBe(true);
     expect(checks.some((line) => line.includes("Browser entry · missing · No index.html entry"))).toBe(true);
     expect(checks.some((line) => line.includes("Browser interaction · missing · No index.html entry"))).toBe(true);
+    expect(checks.some((line) => line.includes("Browser layout · missing · No index.html entry"))).toBe(true);
   });
 });
 

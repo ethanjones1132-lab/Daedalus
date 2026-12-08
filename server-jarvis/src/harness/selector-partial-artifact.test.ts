@@ -86,5 +86,13 @@ function passingBrowserReceipts(fingerprint: string): BrowserRuntimeReceipts {
       fresh: true,
       evidenceRef: "Visible state changed after a real button click.",
     },
+    layout: {
+      verifierId: "browser_layout",
+      requirementIds: ["R-layout"],
+      inputFingerprint: fingerprint,
+      outcome: "pass",
+      fresh: true,
+      evidenceRef: "390px viewport (deviceScaleFactor 3): main right edge 390px; document scrollWidth 390px.",
+    },
   };
 }

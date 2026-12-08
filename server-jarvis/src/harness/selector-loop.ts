@@ -344,9 +344,11 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         signal: input.signal,
         budgetMs: Math.min(12_000, Math.max(0, deadline() - now())),
       });
-      browserReceipts.push(runtime.entry, runtime.interaction);
+      // A verifier without a layout receipt leaves R-layout unproven (fail closed) instead of crashing the turn.
+      browserReceipts.push(runtime.entry, runtime.interaction, ...(runtime.layout ? [runtime.layout] : []));
       await emitCheck(`Browser entry · ${runtime.entry.outcome} · ${runtime.entry.evidenceRef}`, fingerprint);
       await emitCheck(`Browser interaction · ${runtime.interaction.outcome} · ${runtime.interaction.evidenceRef}`, fingerprint);
+      if (runtime.layout) await emitCheck(`Browser layout · ${runtime.layout.outcome} · ${runtime.layout.evidenceRef}`, fingerprint);
     }
     const contractDecision = input.contract
       ? evaluateContract(input.contract, {
@@ -357,6 +359,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
             ...(input.provenBasenames?.() ?? []),
             ...(input.artifact && paths.length === 1 && await input.artifact.verified() ? [baseName(input.artifact.path)] : []),
           ],
+          ...(input.browserFiles ? { fingerprint: fingerprintTextFiles(input.browserFiles()) } : {}),
         }, [...receiptsFromSensors(input.contract, sensors), ...browserReceipts])
       : undefined;
     if (contractDecision && contractDecision.terminal !== "success") {

@@ -1,3 +1,5 @@
+import { getHarnessCommand } from "./commands";
+
 export type HandlingMode = "implementation" | "artifact" | "read_only";
 export type RequirementState = "open" | "unverified" | "blocked" | "verified";
 export type ReceiptOutcome = "pass" | "fail" | "missing" | "stale" | "denied" | "zero_tests";
@@ -67,7 +69,7 @@ export function deriveContract(input: {
     });
     return { revision: 1, request, requirements };
   }
-  const browser = !input.audit && !input.readOnly && !input.artifactPath && input.requiredVerifierIds.length === 0
+  const browser = !input.audit && !input.readOnly && !input.artifactPath
     ? deriveBrowserContract(request)
     : undefined;
   if (browser) return browser;
@@ -143,8 +145,9 @@ export function evaluateContract(
       receipt.requirementIds.includes(requirement.id) && requirement.verifierIds.includes(receipt.verifierId));
     for (const receipt of matching) {
       if (receipt.outcome !== "pass") visible.push(`${requirement.id} ${receipt.verifierId}: ${receipt.outcome}`);
+      else if (!receiptCurrent(receipt, checkpoint)) visible.push(`${requirement.id} ${receipt.verifierId}: stale`);
     }
-    const current = matching.filter((receipt) => receiptCurrent(receipt, checkpoint));
+    const current = matching.filter((receipt) => isSupportedVerifierId(receipt.verifierId) && receiptCurrent(receipt, checkpoint));
     states[requirement.id] = stateFor(requirement, current, checkpoint, proven, writes);
     if (states[requirement.id] !== "verified") {
       gaps.push(`${requirement.id} is ${states[requirement.id]}`);
@@ -202,6 +205,7 @@ function stateFor(
   proven: Set<string>,
   writes: readonly string[],
 ): RequirementState {
+  if (requirement.verifierIds.every((id) => !isSupportedVerifierId(id))) return "unverified";
   if (receipts.some((receipt) => receipt.outcome === "denied")) return "blocked";
   if (requirement.mode === "read_only") {
     if (checkpoint.findings.trim() && checkpoint.reads.length > 0) return "verified";
@@ -210,20 +214,31 @@ function stateFor(
   }
   if (requirement.mode === "artifact") {
     const token = (requirement.artifactToken ?? "").toLowerCase();
-    if (token && [...proven].some((name) => name.includes(token))) return "verified";
-    if (token && writes.some((file) => file.includes(token))) return "unverified";
-    return receipts.some((receipt) => receipt.outcome === "pass") ? "verified" : "open";
+    if (token) {
+      if ([...proven].some((name) => name.includes(token))) return "verified";
+      if (writes.some((file) => file.includes(token))) return "unverified";
+      return "open";
+    }
+    if (receipts.some((receipt) => receipt.outcome === "pass")) return "verified";
+    if (receipts.length > 0) return "unverified";
+    return "open";
   }
   if (receipts.some((receipt) => receipt.outcome === "pass")) return "verified";
   if (receipts.length > 0) return "unverified";
   return "open";
 }
 
+function isSupportedVerifierId(id: string): boolean {
+  return id.startsWith("artifact:") || id === "read_coverage" ||
+    id === "browser_entry" || id === "browser_dependencies" || id === "browser_interaction" || id === "browser_layout" ||
+    getHarnessCommand(id) !== undefined;
+}
+
 const BROWSER_ARTIFACT = /\b(?:build|remake|make|create)\b[\s\S]{0,160}\b(?:game|browser)\b/i;
 const BROWSER_REPAIR = /\b(?:repair|fix|update|polish|improve)\b[\s\S]{0,160}\b(?:browser[- ](?:game|app(?:lication)?|puzzle)|web[- ]game|index\.html)\b/i;
 const HTML_ENTRY = /(?:^|\/)index\.html$/i;
 
-/** A browser deliverable has an entry, local dependencies, and an interaction that files alone cannot close. */
+/** A browser deliverable needs a loaded entry, local dependencies, real interaction, and a narrow-layout pass. */
 export function deriveBrowserContract(request: string): TaskContract | undefined {
   if (!BROWSER_ARTIFACT.test(request) && !BROWSER_REPAIR.test(request)) return undefined;
   return {
@@ -233,6 +248,7 @@ export function deriveBrowserContract(request: string): TaskContract | undefined
       { id: "R-entry", text: "Load index.html in the browser", source: "request", mode: "artifact", verifierIds: ["browser_entry"] },
       { id: "R-deps", text: "Resolve local browser dependencies", source: "request", mode: "artifact", verifierIds: ["browser_dependencies"] },
       { id: "R-interaction", text: "Respond to browser input with a visible change", source: "request", mode: "artifact", verifierIds: ["browser_interaction"] },
+      { id: "R-layout", text: "Fit a 390-pixel-wide screen without sideways scrolling", source: "request", mode: "artifact", verifierIds: ["browser_layout"] },
     ],
   };
 }

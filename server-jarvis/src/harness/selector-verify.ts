@@ -1,8 +1,15 @@
 import { createHash } from "crypto";
 import type { CheckReceipt, ReceiptOutcome } from "./selector-contract";
-import { runBrowserInteractionVerifier, type BrowserProjectFile, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-browser-runtime";
+import {
+  browserLayoutReceipt,
+  runBrowserInteractionVerifier,
+  type BrowserLayoutMeasurement,
+  type BrowserProjectFile,
+  type BrowserRuntimeInput,
+  type BrowserRuntimeReceipts,
+} from "./selector-browser-runtime";
 
-export { runBrowserInteractionVerifier, type BrowserProjectFile, type BrowserRuntimeInput, type BrowserRuntimeReceipts };
+export { browserLayoutReceipt, runBrowserInteractionVerifier, type BrowserLayoutMeasurement, type BrowserProjectFile, type BrowserRuntimeInput, type BrowserRuntimeReceipts };
 
 const IGNORED_INPUT = /(?:^|\/)(?:__pycache__|\.pytest_cache|node_modules|dist|build)(?:\/|$)|(?:\.pyc|\.pyo)$/i;
 

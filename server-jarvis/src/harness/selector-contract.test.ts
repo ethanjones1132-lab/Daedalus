@@ -61,6 +61,7 @@ test("a fully verified browser contract can close without command sensors", () =
     pass("browser_entry", ["R-entry"]),
     pass("browser_dependencies", ["R-deps"]),
     pass("browser_interaction", ["R-interaction"]),
+    pass("browser_layout", ["R-layout"]),
   ]);
   expect(decideCompletion({
     deliverables: [{ id: "D1", text: "created the playable game", status: "done" }],
@@ -79,6 +80,7 @@ test("reading the HTML cannot substitute for the browser loading the entry", () 
     { ...pass("browser_entry", ["R-entry"]), outcome: "fail" },
     pass("browser_dependencies", ["R-deps"]),
     pass("browser_interaction", ["R-interaction"]),
+    pass("browser_layout", ["R-layout"]),
   ]);
   expect(decision.states["R-entry"]).not.toBe("verified");
   expect(decision.terminal).toBe("partial");
@@ -94,6 +96,7 @@ test("a browser contract without an interaction receipt stays incomplete", () =>
   }, [
     pass("browser_entry", ["R-entry"]),
     pass("browser_dependencies", ["R-deps"]),
+    pass("browser_layout", ["R-layout"]),
   ]);
   expect(missingInteraction.terminal).toBe("partial");
   expect(decideCompletion({

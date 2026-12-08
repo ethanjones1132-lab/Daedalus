@@ -47,6 +47,7 @@ test("a browser write gets immediate interaction feedback, but only the final re
 
   expect(feedback).toHaveLength(1);
   expect(feedback[0]).toContain("Interaction: pass");
+  expect(feedback[0]).toContain("Layout: pass");
   expect(feedback[0]).toMatch(/requested behavior.*finish.*how to play/i);
   expect(verifierCalls.length).toBeGreaterThan(1);
   expect(verifierCalls[0]?.budgetMs).toBe(11_250);
@@ -74,6 +75,14 @@ function browserReceipts(input: BrowserRuntimeInput, interaction: "pass" | "fail
       outcome: interaction,
       fresh: interaction === "pass",
       evidenceRef,
+    },
+    layout: {
+      verifierId: "browser_layout",
+      requirementIds: ["R-layout"],
+      inputFingerprint: "fixture",
+      outcome: "pass",
+      fresh: true,
+      evidenceRef: "390px viewport (deviceScaleFactor 3): main right edge 390px; document scrollWidth 390px.",
     },
   };
 }

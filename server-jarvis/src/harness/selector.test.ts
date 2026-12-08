@@ -716,7 +716,7 @@ test("a seven-read zero-write partial result persists real activity and an hones
   expect(ledger?.usage.requests).toBeGreaterThan(0);
   expect(ledger?.requirements.some((requirement) => requirement.state !== "verified")).toBe(true);
   expect(ledger?.nextAction).toMatch(/^Resolve /);
-  expect(ledger?.checks.at(-1)).toMatchObject({
+  expect(ledger?.checks.filter((check) => check.id === "browser_interaction").at(-1)).toMatchObject({
     id: "browser_interaction", outcome: "missing", excerpt: expect.stringMatching(/index\.html/i),
   });
   expect(result.text).toMatch(/Browser interaction · missing · .*index\.html/i);
@@ -839,6 +839,10 @@ test("a scripted segment fills the ledger from receipts", async () => {
             verifierId: "browser_interaction", requirementIds: ["R-interaction"], inputFingerprint: request.fingerprint,
             outcome: "fail", fresh: false, evidenceRef: "No visible page state changed after real input.",
           },
+          layout: {
+            verifierId: "browser_layout", requirementIds: ["R-layout"], inputFingerprint: request.fingerprint,
+            outcome: "pass", fresh: true, evidenceRef: "390px viewport (deviceScaleFactor 3): main right edge 390px; document scrollWidth 390px.",
+          },
         };
       },
       runMaker: async (maker) => {
@@ -886,18 +890,20 @@ test("a scripted segment fills the ledger from receipts", async () => {
       { tool: "multi_edit", path: "index.html", reason: "no exact match", count: 1, boundary: "s1·a1·r1" },
     ]);
     expect(browserFingerprints).toHaveLength(4);
-    expect(result.ledger?.checks).toHaveLength(12);
+    expect(result.ledger?.checks).toHaveLength(16);
     expect(result.ledger?.checks.map(({ id, outcome, fingerprint }) => ({ id, outcome, fingerprint }))).toEqual(
       browserFingerprints.flatMap((fingerprint) => [
         { id: "browser_dependencies", outcome: "pass", fingerprint },
         { id: "browser_entry", outcome: "pass", fingerprint },
         { id: "browser_interaction", outcome: "fail", fingerprint },
+        { id: "browser_layout", outcome: "pass", fingerprint },
       ]),
     );
     expect(result.ledger?.requirements.map(({ id, state, text }) => ({ id, state, text }))).toEqual([
       { id: "R-entry", state: "verified", text: "Load index.html in the browser" },
       { id: "R-deps", state: "verified", text: "Resolve local browser dependencies" },
-      { id: "R-interaction", state: "open", text: "Respond to browser input with a visible change" },
+      { id: "R-interaction", state: "unverified", text: "Respond to browser input with a visible change" },
+      { id: "R-layout", state: "verified", text: "Fit a 390-pixel-wide screen without sideways scrolling" },
     ]);
   } finally {
     await rm(workspace, { recursive: true, force: true });
@@ -999,7 +1005,7 @@ test.each([
 
     expect(result.ledger?.files.map(({ path }) => path)).toEqual(deleted ? ["empty.txt"] : ["index.html", "empty.txt"]);
     expect(result.ledger?.files.find(({ path }) => path === "empty.txt")).toMatchObject({ lines: 0, changedOutside: false });
-    expect(result.ledger?.requirements).toHaveLength(3);
+    expect(result.ledger?.requirements).toHaveLength(4);
     expect(result.ledger?.requirements.every(({ evidence }) => !evidence?.includes("index.html"))).toBe(true);
     const card = renderStateCard(result.ledger!, {
       audience: "maker", budget: { segmentsLeft: 1, segmentMsLeft: 1, sessionMsLeft: 1 },
