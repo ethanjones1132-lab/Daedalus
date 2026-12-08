@@ -451,9 +451,26 @@ async function readMobileLayout(cdp: CdpSession): Promise<BrowserLayoutMeasureme
       if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || Number(style.opacity || 1) <= 0) continue;
       const rect = element.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) continue;
+      // Content inside a horizontally clipping or scrolling ancestor (carousel, scroller,
+      // overflow:hidden wrapper) does not widen the page: measure only its visible part.
+      let left = rect.left;
+      let right = rect.right;
+      let fixed = style.position === 'fixed';
+      for (let ancestor = element.parentElement; ancestor && ancestor !== document.documentElement; ancestor = ancestor.parentElement) {
+        const ancestorStyle = getComputedStyle(ancestor);
+        if (ancestorStyle.position === 'fixed') fixed = true;
+        if (ancestor === document.body || ancestorStyle.overflowX === 'visible') continue;
+        const box = ancestor.getBoundingClientRect();
+        left = Math.max(left, box.left);
+        right = Math.min(right, box.right);
+      }
+      if (right - left <= 0) continue;
+      const viewWidth = window.visualViewport?.width ?? window.innerWidth;
+      // A fixed element entirely off-screen (a closed drawer) is invisible and cannot be scrolled to.
+      if (fixed && (right <= 0 || left >= viewWidth)) continue;
       elements.push({
         tag: element.tagName.toLowerCase(), id: element.id || '', classes: [...element.classList].slice(0, 8),
-        left: rect.left, right: rect.right, width: rect.width,
+        left, right, width: right - left,
       });
     }
     return {

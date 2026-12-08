@@ -142,6 +142,18 @@ describe("isolated browser runtime verifier", () => {
     expect(broken.errorSource).toMatchObject({ path: "index.html", line: expect.any(Number) });
   }, 45_000);
 
+  test.skipIf(!hasInstalledBrowser())("wide content clipped by an overflow container or parked off-screen does not fail the layout", async () => {
+    const page = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0"><div id="carousel" style="width:100%;overflow-x:auto"><div style="width:1200px;height:40px">Slides</div></div>
+<div id="clip" style="width:100%;overflow:hidden"><div style="width:900px;height:40px">Clipped</div></div>
+<nav id="drawer" style="position:fixed;top:0;left:100%;width:300px;height:100px">Closed drawer</nav>
+<button id="go" onclick="document.body.dataset.done='1';this.textContent='Done'">Go</button></body></html>`;
+    const files = [{ path: "index.html", text: page }];
+    const receipts = await runBrowserInteractionVerifier({ files, fingerprint: fingerprintTextFiles(files), budgetMs: 12_000 });
+    expect(receipts.entry.outcome).toBe("pass");
+    expect(receipts.layout).toMatchObject({ verifierId: "browser_layout", outcome: "pass" });
+  }, 20_000);
+
   test.skipIf(!hasInstalledBrowser())("a 390-pixel viewport with horizontal overflow fails the layout receipt", async () => {
     const files = [{ path: "index.html", text: overflowPage }];
     const receipts = await runBrowserInteractionVerifier({ files, fingerprint: fingerprintTextFiles(files), budgetMs: 12_000 });

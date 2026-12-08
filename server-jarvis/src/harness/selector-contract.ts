@@ -238,9 +238,17 @@ const BROWSER_ARTIFACT = /\b(?:build|remake|make|create)\b[\s\S]{0,160}\b(?:game
 const BROWSER_REPAIR = /\b(?:repair|fix|update|polish|improve)\b[\s\S]{0,160}\b(?:browser[- ](?:game|app(?:lication)?|puzzle)|web[- ]game|index\.html)\b/i;
 const HTML_ENTRY = /(?:^|\/)index\.html$/i;
 
-/** A browser deliverable needs a loaded entry, local dependencies, real interaction, and a narrow-layout pass. */
+/** An explicit desktop-only request (and no mobile/touch/responsive wording) opts out of the narrow-layout check. */
+const DESKTOP_ONLY = /\b(?:desktop[- ]only|desktop (?:app|application|dashboard|site|page|tool)|(?:no|not for|without) (?:mobile|phones?))\b/i;
+const MOBILE_WORDING = /\b(?:mobile|phones?|touch|responsive|tablet)\b/i;
+
+/**
+ * A browser deliverable needs a loaded entry, local dependencies, real interaction, and a narrow-layout pass.
+ * The narrow-layout requirement is dropped only when the user explicitly asked for desktop-only.
+ */
 export function deriveBrowserContract(request: string): TaskContract | undefined {
   if (!BROWSER_ARTIFACT.test(request) && !BROWSER_REPAIR.test(request)) return undefined;
+  const desktopOnly = DESKTOP_ONLY.test(request) && !MOBILE_WORDING.test(request.replace(new RegExp(DESKTOP_ONLY.source, "gi"), ""));
   return {
     revision: 1,
     request,
@@ -248,7 +256,9 @@ export function deriveBrowserContract(request: string): TaskContract | undefined
       { id: "R-entry", text: "Load index.html in the browser", source: "request", mode: "artifact", verifierIds: ["browser_entry"] },
       { id: "R-deps", text: "Resolve local browser dependencies", source: "request", mode: "artifact", verifierIds: ["browser_dependencies"] },
       { id: "R-interaction", text: "Respond to browser input with a visible change", source: "request", mode: "artifact", verifierIds: ["browser_interaction"] },
-      { id: "R-layout", text: "Fit a 390-pixel-wide screen without sideways scrolling", source: "request", mode: "artifact", verifierIds: ["browser_layout"] },
+      ...(desktopOnly ? [] : [
+        { id: "R-layout", text: "Fit a 390-pixel-wide screen without sideways scrolling", source: "request" as const, mode: "artifact" as const, verifierIds: ["browser_layout"] },
+      ]),
     ],
   };
 }

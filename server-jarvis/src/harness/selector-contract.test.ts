@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { decideCompletion } from "./selector-gate";
 import {
-  deriveContract, evaluateContract, proposeRequirements,
+  deriveBrowserContract, deriveContract, evaluateContract, proposeRequirements,
   type CheckReceipt, type TaskContract,
 } from "./selector-contract";
 
@@ -199,4 +199,13 @@ test("a current artifact proof satisfies the requirement and a stale pass does n
     { ...pass("python_unittest", ["R-python_unittest"]), outcome: "zero_tests", fresh: false },
   ]);
   expect(empty.states["R-python_unittest"]).toBe("unverified");
+});
+
+test("an explicit desktop-only browser request has no narrow-layout requirement", () => {
+  const ids = (request: string) => deriveBrowserContract(request)?.requirements.map((requirement) => requirement.id);
+  expect(ids("Build a desktop-only browser dashboard for the shop")).toEqual(["R-entry", "R-deps", "R-interaction"]);
+  expect(ids("Create a browser game, desktop app only, no mobile")).toEqual(["R-entry", "R-deps", "R-interaction"]);
+  expect(ids("Build a browser game with touch controls")).toContain("R-layout");
+  expect(ids("Build a desktop-only browser game that also works on phones")).toContain("R-layout");
+  expect(ids("Create a browser game with working controls")).toContain("R-layout");
 });

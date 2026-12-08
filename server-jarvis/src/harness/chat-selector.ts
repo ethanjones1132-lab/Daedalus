@@ -481,6 +481,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     const currentBrowserFiles = browserFiles?.();
     const currentBrowserFingerprint = currentBrowserFiles ? fingerprintTextFiles(currentBrowserFiles) : undefined;
     const browserProof = latestBrowserVerification;
+    // A desktop-only request has no R-layout requirement, so the launcher does not wait on the narrow-layout pass.
+    const layoutRequired = deriveBrowserContract(input.message)?.requirements.some((requirement) => requirement.id === "R-layout") ?? true;
     const browserProofCurrent = browserProof !== undefined && browserProof.fingerprint === currentBrowserFingerprint &&
       browserProof.dependencies.verifierId === "browser_dependencies" &&
       browserProof.dependencies.requirementIds.includes("R-deps") &&
@@ -494,10 +496,11 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       browserProof.runtime.interaction.requirementIds.includes("R-interaction") &&
       browserProof.runtime.interaction.inputFingerprint === browserProof.fingerprint &&
       browserProof.runtime.interaction.outcome === "pass" && browserProof.runtime.interaction.fresh &&
-      browserProof.runtime.layout.verifierId === "browser_layout" &&
-      browserProof.runtime.layout.requirementIds.includes("R-layout") &&
-      browserProof.runtime.layout.inputFingerprint === browserProof.fingerprint &&
-      browserProof.runtime.layout.outcome === "pass" && browserProof.runtime.layout.fresh;
+      (!layoutRequired || (
+        browserProof.runtime.layout?.verifierId === "browser_layout" &&
+        browserProof.runtime.layout.requirementIds.includes("R-layout") &&
+        browserProof.runtime.layout.inputFingerprint === browserProof.fingerprint &&
+        browserProof.runtime.layout.outcome === "pass" && browserProof.runtime.layout.fresh));
     const entries = (currentBrowserFiles ?? []).filter(file => /(?:^|\/)index\.html$/i.test(file.path));
     const verifiedEntry = browserProofCurrent && entries.length === 1 ? entries[0]!.path : undefined;
     if (verifiedEntry) {
