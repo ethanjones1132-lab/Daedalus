@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -14,7 +15,30 @@ import { contentSha256 } from "./orchestration/content-fingerprint";
 const alias = "direct-route-live-fixture";
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+async function assertServerPortAvailable(): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const socket = createConnection({ host: "127.0.0.1", port: SERVER_PORT });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error(`Timed out checking whether server port ${SERVER_PORT} is available`));
+    }, 1_000);
+    timer.unref();
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      socket.destroy();
+      reject(new Error(`Server port ${SERVER_PORT} is already in use; refusing to test another process`));
+    });
+    socket.once("error", (error: Error & { code?: string }) => {
+      clearTimeout(timer);
+      socket.destroy();
+      if (error.code === "ECONNREFUSED") resolve();
+      else reject(error);
+    });
+  });
+}
+
 test("Direct redirects a stalled work request and reports the latest confirmed write on cut-off", async () => {
+  await assertServerPortAvailable();
   const root = mkdtempSync(join(import.meta.dir, ".direct-recovery-"));
   const workspace = join(root, "workspace");
   const requests: Array<Array<{ role: string; content: string | null }>> = [];
@@ -63,7 +87,12 @@ test("Direct redirects a stalled work request and reports the latest confirmed w
     for (let tries = 0; tries < 120; tries++) {
       if (child.exitCode !== null) throw new Error(`Owned Bun exited: ${await errors}`);
       const health = await fetch(`${base}/health`, { headers, signal: AbortSignal.timeout(500) }).catch(() => undefined);
-      if (health?.ok && (await health.json() as { ok?: boolean }).ok) { ready = true; break; }
+      if (health?.ok) {
+        const identity = await health.json() as { ok?: boolean; bind_host?: string; bind_port?: number; git_sha?: string };
+        expect(identity).toMatchObject({ ok: true, bind_host: "127.0.0.1", bind_port: SERVER_PORT, git_sha: "dev" });
+        ready = true;
+        break;
+      }
       await pause(50);
     }
     expect(ready).toBe(true);
@@ -301,6 +330,7 @@ const TETRIS = "Hey bud, I want you to try and build me a remake of tetris that 
 const AUDIT = 'Audit "D:/lab/stock.py" and say which changes to make later. Do not edit it.';
 
 test("the chat endpoint records the route before a scripted model failure and resumes from the checkpoint", async () => {
+  await assertServerPortAvailable();
   const seen: Array<{ schema?: string; user: string }> = [];
   const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const url = new URL(req.url);
@@ -351,9 +381,14 @@ test("the chat endpoint records the route before a scripted model failure and re
     for (let tries = 0; tries < 120; tries++) {
       if (child.exitCode !== null) throw new Error(`owned Bun exited: ${await errors}`);
       try {
-        const health = await (await fetch(`${base}/health`, { headers: auth, signal: AbortSignal.timeout(500) })).json() as { ok?: boolean };
-        ready = health.ok === true;
-        if (ready) break;
+        const health = await (await fetch(`${base}/health`, { headers: auth, signal: AbortSignal.timeout(500) })).json() as {
+          ok?: boolean; bind_host?: string; bind_port?: number; git_sha?: string;
+        };
+        if (health.ok === true) {
+          expect(health).toMatchObject({ ok: true, bind_host: "127.0.0.1", bind_port: SERVER_PORT, git_sha: "dev" });
+          ready = true;
+          break;
+        }
       } catch { /* startup only */ }
       await pause(50);
     }

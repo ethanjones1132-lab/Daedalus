@@ -1,9 +1,12 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { createConnection } from "node:net";
 import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../config";
+import type { PreparedMemoryTurn } from "../memory-contract";
 import { fingerprintBytes } from "../orchestration/content-fingerprint";
 import { createTurnBudget, StopCauseError } from "../orchestration/turn-budget";
 import { SERVER_PORT } from "../server-guards";
@@ -28,8 +31,55 @@ import { capWorkSegmentBudget, extendWorkSegmentBudget } from "./work-session-li
 
 const ROOT = "/workspace/project";
 
-test("the chat work session starts the next segment after an attachment ends on generation_cut_off", async () => {
-  const fixtureRoot = await mkdtemp(path.join(import.meta.dir, ".work-session-live-"));
+async function assertServerPortAvailable(): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const socket = createConnection({ host: "127.0.0.1", port: SERVER_PORT });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error(`Timed out checking whether server port ${SERVER_PORT} is available`));
+    }, 1_000);
+    timer.unref();
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      socket.destroy();
+      reject(new Error(`Server port ${SERVER_PORT} is already in use; refusing to test another process`));
+    });
+    socket.once("error", (error: Error & { code?: string }) => {
+      clearTimeout(timer);
+      socket.destroy();
+      if (error.code === "ECONNREFUSED") resolve();
+      else reject(error);
+    });
+  });
+}
+
+/**
+ * The owned server may launch Edge for browser checks with its profile under the fixture root;
+ * Windows keeps those files locked briefly after the server exits. Retry, then leave the
+ * system-temp folder behind rather than fail an otherwise passing test.
+ */
+async function removeFixtureRoot(root: string): Promise<void> {
+  try {
+    await rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 500 });
+  } catch (error) {
+    console.warn(`[selector.test] could not remove ${root}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+async function expectSelfTuningStoreUntouched(root: string): Promise<void> {
+  const dbPath = path.join(root, "self-tuning.db");
+  const exists = await Bun.file(dbPath).exists();
+  if (!exists) {
+    expect(exists).toBe(false);
+    return;
+  }
+  using db = new Database(dbPath, { readonly: true });
+  expect(db.query("SELECT COUNT(*) AS count FROM stage_runs").get()).toEqual({ count: 0 });
+  expect(db.query("SELECT COUNT(*) AS count FROM model_attributions").get()).toEqual({ count: 0 });
+}
+
+test("only gate_passed is labelled success, and segment checkpoints are not scored as failures", async () => {
+  const fixtureRoot = await mkdtemp(path.join(tmpdir(), "jarvis-work-session-live-"));
   const workspace = path.join(fixtureRoot, "workspace");
   const dbPath = path.join(fixtureRoot, "server-state.db");
   const modelName = "work-session-fixture";
@@ -76,7 +126,10 @@ test("the chat work session starts the next segment after an attachment ends on 
       { headers: { "Content-Type": "text/event-stream" } });
   } });
   const token = crypto.randomUUID();
+  const memoryCapability = crypto.randomUUID();
+  const appInstanceId = crypto.randomUUID();
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const memoryHeaders = { Authorization: `Bearer ${memoryCapability}`, "X-Jarvis-Token": token, "Content-Type": "application/json" };
   const base = `http://127.0.0.1:${SERVER_PORT}`;
   const sessionId = crypto.randomUUID();
   const directSession = crypto.randomUUID();
@@ -104,18 +157,25 @@ test("the chat work session starts the next segment after an attachment ends on 
         INSERT INTO ledger_writes VALUES (new.session_id, json_extract(new.payload_json, '$.segment'));
       END;
     `);
+    await assertServerPortAvailable();
     child = Bun.spawn([process.execPath, "--no-env-file", path.join(import.meta.dir, "..", "index.ts")], {
       cwd: path.join(import.meta.dir, "..", ".."), stdin: "ignore", stdout: "ignore", stderr: "pipe", windowsHide: true,
       env: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "",
         USERPROFILE: fixtureRoot, APPDATA: fixtureRoot, LOCALAPPDATA: fixtureRoot, TEMP: fixtureRoot, TMP: fixtureRoot,
-        NODE_ENV: "test", JARVIS_TEST_STATE_ROOT: fixtureRoot, JARVIS_SERVER_HOST: "127.0.0.1", JARVIS_SERVER_TOKEN: token },
+        NODE_ENV: "test", JARVIS_TEST_STATE_ROOT: fixtureRoot, JARVIS_SERVER_HOST: "127.0.0.1", JARVIS_SERVER_TOKEN: token,
+        JARVIS_NATIVE_MEMORY_CAPABILITY: memoryCapability, JARVIS_NATIVE_APP_INSTANCE_ID: appInstanceId },
     });
     const errors = new Response(child.stderr).text();
     let ready = false;
     for (let tries = 0; tries < 120; tries++) {
       if (child.exitCode !== null) throw new Error(`Owned Bun exited: ${await errors}`);
       const health = await fetch(`${base}/health`, { headers, signal: AbortSignal.timeout(500) }).catch(() => undefined);
-      if (health?.ok && (await health.json() as { ok?: boolean }).ok) { ready = true; break; }
+      if (health?.ok) {
+        const identity = await health.json() as { ok?: boolean; bind_host?: string; bind_port?: number; git_sha?: string };
+        expect(identity).toMatchObject({ ok: true, bind_host: "127.0.0.1", bind_port: SERVER_PORT, git_sha: "dev" });
+        ready = true;
+        break;
+      }
       await Bun.sleep(50);
     }
     expect(ready).toBe(true);
@@ -124,16 +184,55 @@ test("the chat work session starts the next segment after an attachment ends on 
       type: string;
       phase?: string;
       segment?: number;
+      reason?: string;
       next?: string;
       call_id?: string;
       name?: string;
       arguments?: unknown;
       work_id?: string | null;
     };
-    const chat = async (session_id: string, message: string) => {
+    const registerMemoryTurn = async (session_id: string, message: string) => {
+      const turnId = crypto.randomUUID();
+      const preparationId = crypto.randomUUID();
+      const preparedAt = new Date().toISOString();
+      const envelope: PreparedMemoryTurn = {
+        schema_version: 1,
+        preparation_id: preparationId,
+        turn_id: turnId,
+        session_id,
+        message_hash: createHash("sha256").update(message, "utf8").digest("hex"),
+        scope: { kind: "agent", agent_id: "selector-fixture", project_root: null },
+        include_user_scope: false,
+        effective_workspace: workspace,
+        store_revision: 1,
+        selected: [],
+        block: "",
+        prepared_at: preparedAt,
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        app_instance_id: appInstanceId,
+      };
+      const registered = await fetch(`${base}/internal/memory/preparations`, {
+        method: "POST", headers: memoryHeaders, body: JSON.stringify(envelope),
+      });
+      expect(registered.status).toBe(200);
+      return { turnId, preparationId };
+    };
+    const memoryReceipt = async (preparationId: string) => {
+      const response = await fetch(`${base}/internal/memory/turns/${preparationId}`, { headers: memoryHeaders });
+      expect(response.status).toBe(200);
+      return await response.json() as { terminal_status: string | null; finished_at: string | null };
+    };
+    const chat = async (
+      session_id: string,
+      message: string,
+      memoryTurn?: { turnId: string; preparationId: string },
+      onFrame?: (frame: Frame) => Promise<void> | void,
+    ) => {
       const response = await fetch(`${base}/chat/stream`, {
         method: "POST", headers: { ...headers, "X-Jarvis-Approval-UI": "1" },
-        body: JSON.stringify({ message, session_id, history: [] }), signal: AbortSignal.timeout(20_000),
+        body: JSON.stringify({ message, session_id, history: [], ...(memoryTurn ? {
+          turn_id: memoryTurn.turnId, memory_preparation_id: memoryTurn.preparationId,
+        } : {}) }), signal: AbortSignal.timeout(20_000),
       });
       expect(response.status).toBe(200);
       const frames: Frame[] = [];
@@ -150,6 +249,7 @@ test("the chat work session starts the next segment after an attachment ends on 
           if (!line.startsWith("data: {")) continue;
           const frame = JSON.parse(line.slice(6)) as Frame;
           frames.push(frame);
+          await onFrame?.(frame);
           if (frame.type === "tool_approval_request") {
             expect(frame.name).toBe("write_file");
             expect(frame.arguments).toMatchObject({ path: "reorder.txt", content });
@@ -162,9 +262,20 @@ test("the chat work session starts the next segment after an attachment ends on 
       }
       return frames;
     };
-    const frames = await chat(sessionId, "Write reorder.txt listing items at 5 or under from stock.csv.");
+    const message = "Write reorder.txt listing items at 5 or under from stock.csv.";
+    const memoryTurn = await registerMemoryTurn(sessionId, message);
+    let receiptAtSecondSegmentStart: Awaited<ReturnType<typeof memoryReceipt>> | undefined;
+    const frames = await chat(sessionId, message, memoryTurn, async (frame) => {
+      if (frame.type === "work_segment" && frame.phase === "start" && frame.segment === 2) {
+        receiptAtSecondSegmentStart = await memoryReceipt(memoryTurn.preparationId);
+      }
+    });
     const starts = frames.filter(frame => frame.type === "work_segment" && frame.phase === "start");
     expect(starts).toHaveLength(2);
+    expect(frames.filter(frame => frame.type === "work_segment" && frame.phase === "end")).toEqual([
+      expect.objectContaining({ reason: "gate_passed" }),
+    ]);
+    expect(receiptAtSecondSegmentStart).toMatchObject({ terminal_status: null, finished_at: null });
     expect(frames.filter(frame => frame.type === "work_segment" && frame.phase === "review")).toEqual([
       expect.objectContaining({ segment: starts[0]!.segment, next }),
     ]);
@@ -189,6 +300,9 @@ test("the chat work session starts the next segment after an attachment ends on 
     expect(metrics.recent_attempts).toContainEqual(expect.objectContaining({
       session_id: sessionId, stage: "segment_review", run_id: expect.stringMatching(new RegExp(`:segment-review:${starts[0]!.segment}$`)),
     }));
+    const terminal = await memoryReceipt(memoryTurn.preparationId);
+    expect(terminal).toMatchObject({ terminal_status: "completed", finished_at: expect.any(String) });
+    await expectSelfTuningStoreUntouched(fixtureRoot);
 
     const direct = await chat(directSession, "Where do the stock quantities come from?");
     expect(direct).toContainEqual(expect.objectContaining({ type: "route_decision", route: "direct", work_id: null }));
@@ -196,9 +310,168 @@ test("the chat work session starts the next segment after an attachment ends on 
   } finally {
     if (child && child.exitCode === null) { child.kill(); await child.exited; }
     model.stop(true);
-    await rm(fixtureRoot, { recursive: true, force: true });
+    await removeFixtureRoot(fixtureRoot);
   }
 }, 30_000);
+
+test("a work session that ended session_budget with a playable artifact is labelled partial, never success", async () => {
+  const fixtureRoot = await mkdtemp(path.join(tmpdir(), "jarvis-work-session-budget-live-"));
+  const workspace = path.join(fixtureRoot, "workspace");
+  const modelName = "work-session-budget-fixture";
+  const game = `<!doctype html>
+<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Keyboard Chase</title>
+<style>body{font-family:sans-serif}#board{position:relative;width:1200px;height:300px;background:#eee;overflow:hidden}#player{position:absolute;left:0;top:100px;width:40px;height:40px;background:#1463ff}</style>
+</head><body><h1>Keyboard Chase</h1><p>Score: <output id="score">0</output></p><button id="start">Start</button><div id="board"><div id="player"></div></div>
+<script>let x=0,score=0;const player=document.querySelector('#player'),out=document.querySelector('#score');function move(){x=(x+40)%1160;score++;player.style.left=x+'px';out.value=String(score)}document.querySelector('#start').addEventListener('click',move);document.addEventListener('keydown',e=>{if(e.key.startsWith('Arrow'))move()})</script>
+</body></html>`;
+  const firstSegment = [
+    { action: "tool_call", tool: "write_file", arguments: { path: "index.html", content: game } },
+    { action: "tool_call", tool: "read_file", arguments: { path: "index.html" } },
+    { action: "finish", summary: "Done D1: Created a playable browser game with a start button, keyboard controls, and a visible score." },
+  ];
+  const secondSegment = [
+    { action: "tool_call", tool: "read_file", arguments: { path: "index.html" } },
+    { action: "finish", summary: "Open D1: The game artifact is present, but the requested browser checks are not all verified." },
+  ];
+  let reviews = 0;
+  const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    if (new URL(request.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: modelName }] });
+    const body = await request.json() as { stream?: boolean; response_format?: { json_schema?: { name?: string } } };
+    const schema = body.response_format?.json_schema?.name;
+    let reply: unknown;
+    if (schema === "harness_choice") reply = { choice: "worker" };
+    else if (schema === "segment_review") {
+      reviews += 1;
+      reply = { decision: "continue", next: "Verify the game interaction and narrow layout", why: "The runtime gate still has open browser requirements." };
+    } else if (schema === "harness_maker_action") {
+      reply = (reviews === 0 ? firstSegment : secondSegment).shift();
+    } else if (!schema && body.stream) reply = "The game is present in index.html.";
+    if (reply === undefined) return new Response(`Unexpected model request: ${schema}`, { status: 500 });
+    const text = typeof reply === "string" ? reply : JSON.stringify(reply);
+    if (!body.stream) return Response.json({ choices: [{ message: { content: text }, finish_reason: "stop" }] });
+    const chunks = [
+      { choices: [{ delta: { content: text }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 10 } },
+    ];
+    return new Response(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n",
+      { headers: { "Content-Type": "text/event-stream" } });
+  } });
+  const token = crypto.randomUUID();
+  const memoryCapability = crypto.randomUUID();
+  const appInstanceId = crypto.randomUUID();
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const memoryHeaders = { Authorization: `Bearer ${memoryCapability}`, "X-Jarvis-Token": token, "Content-Type": "application/json" };
+  const base = `http://127.0.0.1:${SERVER_PORT}`;
+  const sessionId = crypto.randomUUID();
+  const turnId = crypto.randomUUID();
+  const preparationId = crypto.randomUUID();
+  const message = "Create a playable browser game with a start button, keyboard controls, and a visible score.";
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    await mkdir(workspace);
+    await writeFile(path.join(fixtureRoot, "config.json"), JSON.stringify({
+      active_backend: "llama_cpp", jarvis_path: workspace,
+      llama_cpp: { base_url: `http://127.0.0.1:${model.port}/v1`, model: modelName },
+      claude_cli: { enabled: false }, tools: { enabled: true },
+      orchestrator: { enabled: true, allow_cloud_helpers: false, agents: [],
+        conductor: { enabled: false }, work_session: { segment_ms: 300_000, max_segments: 2 },
+        conductor_learning: { enabled: false, trajectory_export: false },
+        skill_distillation: { enabled: false }, session_memory: { enabled: false } },
+    }));
+    await assertServerPortAvailable();
+    child = Bun.spawn([process.execPath, "--no-env-file", path.join(import.meta.dir, "..", "index.ts")], {
+      cwd: path.join(import.meta.dir, "..", ".."), stdin: "ignore", stdout: "ignore", stderr: "pipe", windowsHide: true,
+      env: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "",
+        USERPROFILE: fixtureRoot, APPDATA: fixtureRoot, LOCALAPPDATA: fixtureRoot, TEMP: fixtureRoot, TMP: fixtureRoot,
+        NODE_ENV: "test", JARVIS_TEST_STATE_ROOT: fixtureRoot, JARVIS_SERVER_HOST: "127.0.0.1", JARVIS_SERVER_TOKEN: token,
+        JARVIS_NATIVE_MEMORY_CAPABILITY: memoryCapability, JARVIS_NATIVE_APP_INSTANCE_ID: appInstanceId },
+    });
+    const errors = new Response(child.stderr).text();
+    let ready = false;
+    for (let tries = 0; tries < 120; tries++) {
+      if (child.exitCode !== null) throw new Error(`Owned Bun exited: ${await errors}`);
+      const health = await fetch(`${base}/health`, { headers, signal: AbortSignal.timeout(500) }).catch(() => undefined);
+      if (health?.ok) {
+        const identity = await health.json() as { ok?: boolean; bind_host?: string; bind_port?: number; git_sha?: string };
+        expect(identity).toMatchObject({ ok: true, bind_host: "127.0.0.1", bind_port: SERVER_PORT, git_sha: "dev" });
+        ready = true;
+        break;
+      }
+      await Bun.sleep(50);
+    }
+    expect(ready).toBe(true);
+
+    const now = new Date().toISOString();
+    const envelope: PreparedMemoryTurn = {
+      schema_version: 1, preparation_id: preparationId, turn_id: turnId, session_id: sessionId,
+      message_hash: createHash("sha256").update(message, "utf8").digest("hex"),
+      scope: { kind: "agent", agent_id: "selector-fixture", project_root: null },
+      include_user_scope: false, effective_workspace: workspace, store_revision: 1, selected: [], block: "",
+      prepared_at: now, expires_at: new Date(Date.now() + 60_000).toISOString(), app_instance_id: appInstanceId,
+    };
+    const registered = await fetch(`${base}/internal/memory/preparations`, {
+      method: "POST", headers: memoryHeaders, body: JSON.stringify(envelope),
+    });
+    expect(registered.status).toBe(200);
+
+    const response = await fetch(`${base}/chat/stream`, {
+      method: "POST", headers: { ...headers, "X-Jarvis-Approval-UI": "1" },
+      body: JSON.stringify({ message, session_id: sessionId, turn_id: turnId, memory_preparation_id: preparationId, history: [] }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    expect(response.status).toBe(200);
+    const frames: Array<{ type: string; phase?: string; segment?: number; reason?: string; subtype?: string; code?: string; name?: string; call_id?: string; arguments?: unknown }> = [];
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let pending = "";
+    let receiptAtSecondSegmentStart: { terminal_status: string | null; finished_at: string | null } | undefined;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      pending += decoder.decode(value, { stream: true });
+      const lines = pending.split("\n");
+      pending = lines.pop()!;
+      for (const line of lines) {
+        if (!line.startsWith("data: {")) continue;
+        const frame = JSON.parse(line.slice(6)) as typeof frames[number];
+        frames.push(frame);
+        if (frame.type === "work_segment" && frame.phase === "start" && frame.segment === 2) {
+          const receipt = await fetch(`${base}/internal/memory/turns/${preparationId}`, { headers: memoryHeaders });
+          expect(receipt.status).toBe(200);
+          receiptAtSecondSegmentStart = await receipt.json() as typeof receiptAtSecondSegmentStart;
+        }
+        if (frame.type === "tool_approval_request") {
+          expect(frame.name).toBe("write_file");
+          expect(frame.arguments).toMatchObject({ path: "index.html", content: game });
+          const decision = await fetch(`${base}/tool/decision`, {
+            method: "POST", headers, body: JSON.stringify({ call_id: frame.call_id, approved: true }),
+          });
+          expect(await decision.json()).toMatchObject({ ok: true });
+        }
+      }
+    }
+    expect(receiptAtSecondSegmentStart).toMatchObject({ terminal_status: null, finished_at: null });
+    const starts = frames.filter(frame => frame.type === "work_segment" && frame.phase === "start");
+    expect(starts).toHaveLength(2);
+    expect(frames.filter(frame => frame.type === "work_segment" && frame.phase === "end")).toEqual([
+      expect.objectContaining({ reason: "session_budget" }),
+    ]);
+    expect(reviews).toBe(2);
+    expect(await readFile(path.join(workspace, "index.html"), "utf8")).toBe(game);
+    expect(game).toContain("addEventListener('keydown'");
+    expect(frames.filter(frame => frame.type === "result")).toEqual([
+      expect.objectContaining({ subtype: "partial", code: "session_budget" }),
+    ]);
+    const receiptResponse = await fetch(`${base}/internal/memory/turns/${preparationId}`, { headers: memoryHeaders });
+    expect(receiptResponse.status).toBe(200);
+    expect(await receiptResponse.json()).toMatchObject({ terminal_status: "partial", finished_at: expect.any(String) });
+    await expectSelfTuningStoreUntouched(fixtureRoot);
+  } finally {
+    if (child && child.exitCode === null) { child.kill(); await child.exited; }
+    model.stop(true);
+    await removeFixtureRoot(fixtureRoot);
+  }
+}, 75_000);
 
 test("a selector turn without a work ID leaves no durable ledger or checkpoint", async () => {
   const fixtureRoot = await mkdtemp(path.join(import.meta.dir, ".selector-no-work-id-"));
