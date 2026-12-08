@@ -49,6 +49,7 @@ export interface HarnessMakerTool {
     /** True only when this scoped call recorded a real file change. */
     changed?: boolean;
     range?: HarnessMakerReadRange;
+    ranges?: HarnessMakerFileReadRange[];
   }>;
 }
 
@@ -56,6 +57,10 @@ export interface HarnessMakerReadRange {
   from: number;
   to: number;
   sha256: string;
+}
+
+export interface HarnessMakerFileReadRange extends HarnessMakerReadRange {
+  path: string;
 }
 
 /** Safe, structured activity from one local maker request. Never carries reasoning or raw tool output. */
@@ -73,6 +78,7 @@ export type HarnessMakerActivityEvent =
     changed?: boolean;
     target?: string;
     range?: HarnessMakerReadRange;
+    ranges?: HarnessMakerFileReadRange[];
     summary: string;
   }
   | {
@@ -1105,7 +1111,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       const findingsOk = extra.length === 0 || (
         extra.length === 1 && extra[0] === "findings" && typeof action.findings === "string" && MUTATING_TOOLS.has(name)
       );
-      let result: { ok: boolean; output: string; errorCode?: string; path?: string; changed?: boolean; range?: HarnessMakerReadRange };
+      let result: Awaited<ReturnType<HarnessMakerTool["execute"]>>;
       let toolRefusal: RefusalReason | undefined;
       if (!tool || !validArgs(args, tool.definition.parameters) || !findingsOk ||
         (name === "multi_edit" && !validBatchEdits(args.edits))) {
@@ -1174,6 +1180,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         ...(result.changed !== undefined ? { changed: result.changed } : {}),
         ...(resultTarget ? { target: resultTarget } : {}),
         ...(result.range ? { range: result.range } : {}),
+        ...(result.ranges ? { ranges: result.ranges } : {}),
         summary: boundedActivityText(toolActivitySummary(name, result, resultTarget, toolRefusal), 500),
       });
       signal.throwIfAborted();

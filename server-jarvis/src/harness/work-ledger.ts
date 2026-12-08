@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { contentSha256 } from "../orchestration/content-fingerprint";
 import { applyReport, type Deliverable } from "./selector-gate";
 import type { ReceiptOutcome, RequirementState } from "./selector-contract";
 import { outlineFile, type OutlineEntry } from "./file-outline";
@@ -98,8 +98,13 @@ function cloneLedger(ledger: WorkLedger): WorkLedger {
   };
 }
 
-function sha256(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
+// Disk callers supply the original bytes. Text callers supply the UTF-8 content itself.
+type LedgerFileInput = { path: string } & ({ text: string } | { bytes: Buffer });
+
+function describeFile(input: LedgerFileInput): { text: string; hash: string } {
+  return "bytes" in input
+    ? { text: input.bytes.toString("utf8"), hash: contentSha256(input.bytes) }
+    : { text: input.text, hash: contentSha256(input.text) };
 }
 
 function editorLineCount(text: string): number {
@@ -169,17 +174,17 @@ export function boundaryLabel(ledger: WorkLedger): string {
   return `s${ledger.segment}·a${ledger.attachment}·r${ledger.round}`;
 }
 
-export function observeFile(ledger: WorkLedger, input: { path: string; text: string }): WorkLedger {
+export function observeFile(ledger: WorkLedger, input: LedgerFileInput): WorkLedger {
   const next = cloneLedger(ledger);
-  const hash = sha256(input.text);
+  const { text, hash } = describeFile(input);
   const file = ensureFile(next, input.path, hash);
   if (file.sha256 !== hash) {
     file.seen = file.seen.filter((range) => range.sha256 === hash);
     file.changedOutside = true;
   }
-  file.lines = editorLineCount(input.text);
+  file.lines = editorLineCount(text);
   file.sha256 = hash;
-  file.outline = outlineFile(input.path, input.text);
+  file.outline = outlineFile(input.path, text);
   return next;
 }
 
@@ -193,14 +198,14 @@ export function recordRead(ledger: WorkLedger, input: { path: string; sha256: st
   return next;
 }
 
-export function recordWrite(ledger: WorkLedger, input: { path: string; text: string }): WorkLedger {
+export function recordWrite(ledger: WorkLedger, input: LedgerFileInput): WorkLedger {
   const next = cloneLedger(ledger);
-  const hash = sha256(input.text);
+  const { text, hash } = describeFile(input);
   const file = ensureFile(next, input.path, hash);
   if (file.sha256 !== hash) file.seen = file.seen.filter((range) => range.sha256 === hash);
-  file.lines = editorLineCount(input.text);
+  file.lines = editorLineCount(text);
   file.sha256 = hash;
-  file.outline = outlineFile(input.path, input.text);
+  file.outline = outlineFile(input.path, text);
   file.written = true;
   file.changedOutside = false;
   if (!file.writtenHashes.includes(hash)) file.writtenHashes.push(hash);

@@ -506,14 +506,20 @@ test("a scripted segment fills the ledger from receipts", async () => {
   }
 });
 
-test("paged reads observe the file and record both ranges at its whole-file hash", async () => {
+test.each([
+  ["plain UTF-8", ""],
+  ["UTF-8 with BOM", "\uFEFF"],
+  ["invalid UTF-8", Buffer.from([0xff])],
+] as const)("paged reads record both ranges at the whole-file hash for %s", async (_encoding, prefix) => {
   const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-selector-ledger-read-"));
-  const source = ["export function run() {}", ...Array.from({ length: 199 }, (_, index) => `// line ${index + 2}`)].join("\n");
+  const source = ["// sample", "export function run() {}", ...Array.from({ length: 198 }, (_, index) => `// line ${index + 3}`)].join("\n");
+  const bytes = Buffer.concat([typeof prefix === "string" ? Buffer.from(prefix) : prefix, Buffer.from(source)]);
   const config = defaultConfig(workspace);
   config.tools.enabled = true;
   const wholeFileReads: string[] = [];
+  const pastEnd: Array<{ ok: boolean; range?: unknown }> = [];
   try {
-    await writeFile(path.join(workspace, "sample.ts"), source);
+    await writeFile(path.join(workspace, "sample.ts"), bytes);
     const result = await runChatHarnessSelector({
       workspace, message: "Make a plan for sample.ts", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
       deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
@@ -530,9 +536,10 @@ test("paged reads observe the file and record both ranges at its whole-file hash
           runSensors: async () => ({ counter_vector: {}, sensors: [] }),
         });
         const read = tools.find(({ definition }) => definition.name === "read_file")!;
-        for (const offset of [1, 81]) {
+        for (const offset of [1, 81, 201]) {
           const callId = `read-${offset}`;
           const readResult = await read.execute({ path: "sample.ts", offset, limit: 80 }, callId);
+          if (offset === 201) pastEnd.push({ ok: readResult.ok, range: readResult.range });
           await maker.onActivity?.({
             type: "tool_result", round: maker.round, request: offset, call_id: callId, tool: "read_file", ok: readResult.ok,
             target: "sample.ts", summary: "Read sample.ts.", range: readResult.range,
@@ -543,14 +550,21 @@ test("paged reads observe the file and record both ranges at its whole-file hash
       sensors: async () => ({ counter_vector: {}, sensors: [] }),
     });
 
-    const sha256 = fingerprintBytes(source, "sample.ts").sha256;
+    const sha256 = fingerprintBytes(bytes, "sample.ts").sha256;
     expect(wholeFileReads).toEqual([]);
+    expect(pastEnd.length).toBeGreaterThan(0);
+    expect(pastEnd.every(({ ok, range }) => ok && range === undefined)).toBe(true);
     expect(result.ledger?.files).toHaveLength(1);
     expect(result.ledger?.files[0]).toMatchObject({ path: "sample.ts", lines: 200, written: false, sha256 });
     expect(result.ledger?.files[0]?.outline.length).toBeGreaterThan(0);
     expect(result.ledger?.files[0]?.seen.map(({ from, to, sha256 }) => ({ from, to, sha256 }))).toEqual([
       { from: 1, to: 80, sha256 }, { from: 81, to: 160, sha256 },
     ]);
+    const card = renderStateCard(result.ledger!, {
+      audience: "maker", budget: { segmentsLeft: 1, segmentMsLeft: 1, sessionMsLeft: 1 },
+    });
+    expect(card).toContain("You last saw lines 1-80");
+    expect(card).toContain("You last saw lines 81-160");
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
@@ -592,7 +606,11 @@ test.each([
     const card = renderStateCard(result.ledger!, {
       audience: "maker", budget: { segmentsLeft: 1, segmentMsLeft: 1, sessionMsLeft: 1 },
     });
-    if (deleted) expect(card).not.toContain("index.html  ");
+    if (deleted) {
+      const fileSection = card.split("Files you have worked on (current version):\n")[1];
+      const fileRows = fileSection?.split("\n").filter((line) => /^\s+\S+\s+\d+ lines\b/.test(line));
+      expect(fileRows?.map((line) => line.trim().split(/\s+/)[0])).toEqual(["empty.txt"]);
+    }
     else {
       expect(result.ledger?.files[0]).toMatchObject({ changedOutside: true, seen: [] });
       expect(card).toContain("Changed outside this run since you read it.");

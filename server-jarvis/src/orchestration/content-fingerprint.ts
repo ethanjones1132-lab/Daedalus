@@ -31,13 +31,16 @@ export interface WriteEffectSink {
   onWriteSettled?: (effect: WriteEffectObservation) => void;
 }
 
+export function contentSha256(content: string | Uint8Array): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
 export function fingerprintBytes(content: string | Uint8Array, path: string): ContentFingerprint {
-  const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content);
   return {
     path,
     exists: true,
-    bytes: bytes.byteLength,
-    sha256: createHash("sha256").update(bytes).digest("hex"),
+    bytes: typeof content === "string" ? Buffer.byteLength(content, "utf8") : content.byteLength,
+    sha256: contentSha256(content),
   };
 }
 

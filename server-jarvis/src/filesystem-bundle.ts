@@ -289,19 +289,19 @@ async function readBytePrefix(
       ? utf8CompletePrefix(prefix).toString("utf-8")
       : prefix.toString("utf-8");
     let fingerprint: ContentFingerprint | undefined;
-    if (fingerprintOptions) {
+    if (fingerprintOptions && filled === size) {
+      fingerprint = fingerprintBytes(prefix, path);
+    } else if (fingerprintOptions) {
       const hash = createHash("sha256").update(prefix);
-      if (filled < size) {
-        // The model still receives only the prefix. Hash the rest with bounded memory.
-        const chunk = Buffer.alloc(64 * 1024);
-        let position = filled;
-        while (position < size) {
-          fingerprintOptions.signal?.throwIfAborted();
-          const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
-          if (bytesRead === 0) throw new Error("File changed while reading");
-          hash.update(chunk.subarray(0, bytesRead));
-          position += bytesRead;
-        }
+      // The model still receives only the prefix. Hash the rest with bounded memory.
+      const chunk = Buffer.alloc(64 * 1024);
+      let position = filled;
+      while (position < size) {
+        fingerprintOptions.signal?.throwIfAborted();
+        const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
+        if (bytesRead === 0) throw new Error("File changed while reading");
+        hash.update(chunk.subarray(0, bytesRead));
+        position += bytesRead;
       }
       fingerprint = { path, exists: true, bytes: size, sha256: hash.digest("hex") };
     }

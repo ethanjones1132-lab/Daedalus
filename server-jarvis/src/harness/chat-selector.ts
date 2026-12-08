@@ -13,7 +13,7 @@ import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evalua
 import { fingerprintTextFiles, runBrowserInteractionVerifier, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-verify";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
 import { HarnessStore, serverStateDbPath } from "./store";
-import type { HarnessMakerActivityEvent } from "./inkling-maker";
+import type { HarnessMakerActivityEvent, HarnessMakerReadRange } from "./inkling-maker";
 import type { HarnessRunResult } from "./controller";
 import {
   applyMakerReport, createLedger, observeFile, recordBlocker, recordCheck as recordLedgerCheck,
@@ -88,13 +88,22 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   });
   const deletedPaths = new Set<string>();
   for (const file of ledger.files) {
-    const text = readLedgerFile(input.workspace, file.path);
-    if (text === null) deletedPaths.add(file.path);
-    else if (text !== undefined) ledger = observeFile(ledger, { path: file.path, text });
+    const bytes = readLedgerFile(input.workspace, file.path);
+    if (bytes === null) deletedPaths.add(file.path);
+    else if (bytes !== undefined) ledger = observeFile(ledger, { path: file.path, bytes });
   }
   if (deletedPaths.size > 0) {
     ledger = { ...ledger, files: ledger.files.filter((file) => !deletedPaths.has(file.path)) };
   }
+  const recordFileRead = (filePath: string, range: HarnessMakerReadRange): void => {
+    const known = ledger.files.find((file) => file.path === filePath);
+    if (known?.sha256 !== range.sha256) {
+      const bytes = readLedgerFile(input.workspace, filePath);
+      if (!bytes) return;
+      ledger = observeFile(ledger, { path: filePath, bytes });
+    }
+    ledger = recordRead(ledger, { path: filePath, ...range });
+  };
   const journal = flags.checkpoints ? openSelectorJournal(input) : undefined;
   const contract = flags.checkpoints ? deriveContract({
     request: input.message,
@@ -279,13 +288,11 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             await input.onActivity?.(event);
             recordMakerActivity(journal, event, attachment);
             if (event.type === "tool_result" && event.ok && event.tool === "read_file" && event.range && event.target) {
-              const known = ledger.files.find((file) => file.path === event.target);
-              if (known?.sha256 !== event.range.sha256) {
-                const text = readLedgerFile(input.workspace, event.target);
-                if (typeof text !== "string") return;
-                ledger = observeFile(ledger, { path: event.target, text });
+              recordFileRead(event.target, event.range);
+            } else if (event.type === "tool_result" && event.ok && event.tool === "read_bundle" && event.ranges) {
+              for (const { path, ...range } of event.ranges) {
+                recordFileRead(path, range);
               }
-              ledger = recordRead(ledger, { path: event.target, ...event.range });
             } else if (event.type === "tool_result" && !event.ok &&
               (event.tool === "multi_edit" || event.tool === "edit_file") &&
               /unique exact match|could not match the current file|no exact match/i.test(event.summary)) {
@@ -327,16 +334,16 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             });
             if (effect.changed) {
               const relative = workspaceRelativePath(input.workspace, effect.path);
-              const text = relative ? readLedgerFile(input.workspace, relative) : undefined;
-              if (relative && typeof text === "string") ledger = recordWrite(ledger, { path: relative, text });
+              const bytes = relative ? readLedgerFile(input.workspace, relative) : undefined;
+              if (relative && bytes) ledger = recordWrite(ledger, { path: relative, bytes });
             }
           },
           onFileEvidence: (kind, file) => {
             artifact?.record(kind, file);
             if (kind === "read") {
               const relative = workspaceRelativePath(input.workspace, file.path);
-              const text = relative ? readLedgerFile(input.workspace, relative) : undefined;
-              if (relative && typeof text === "string") ledger = observeFile(ledger, { path: relative, text });
+              const bytes = relative ? readLedgerFile(input.workspace, relative) : undefined;
+              if (relative && bytes) ledger = observeFile(ledger, { path: relative, bytes });
             }
             const base = file.path.replace(/\\/g, "/").split("/").pop();
             if (base && kind === "read") reads.push(base);
@@ -575,7 +582,7 @@ function workspaceRelativePath(workspace: string, filePath: string): string | un
   return relative.replace(/\\/g, "/");
 }
 
-function readLedgerFile(workspace: string, filePath: string): string | null | undefined {
+function readLedgerFile(workspace: string, filePath: string): Buffer | null | undefined {
   const relative = workspaceRelativePath(workspace, filePath);
   if (!relative) return undefined;
   try {
@@ -583,7 +590,7 @@ function readLedgerFile(workspace: string, filePath: string): string | null | un
     const target = realpathSync(path.resolve(root, relative));
     const resolved = path.relative(root, target);
     if (!resolved || resolved.startsWith("..") || path.isAbsolute(resolved)) return undefined;
-    return readFileSync(target, "utf8");
+    return readFileSync(target);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
     return undefined;
