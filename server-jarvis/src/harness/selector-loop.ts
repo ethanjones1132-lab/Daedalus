@@ -1,7 +1,7 @@
 import type { HarnessRunResult } from "./controller";
 import { catalogue } from "./module";
 import {
-  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, parseChoice, parseFusedChoice, requestedScope, selectableHarnesses,
+  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, parseChoice, parseFusedChoice, requestedScope, selectableHarnesses,
   type Deliverable,
 } from "./selector-gate";
 import { renderMakerHandoff, renderSelectorSnapshot, renderSensorEvidence, type HandoffInput } from "./selector-handoff";
@@ -339,6 +339,10 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
 
   function delivered(): SelectorLoopResult {
     const report = finalText(input, deliverables, paths, sensors, undefined, undefined, lastReport);
+    if (isArtifactRequest(input.request) && !input.readOnly && paths.length === 0) {
+      const refusal = "No workspace write was recorded for a requested deliverable.";
+      return finish("partial", finalText(input, deliverables, paths, sensors, refusal, "missing_deliverable", lastReport), "missing_deliverable");
+    }
     return finish("success", input.artifact
       ? `${report.replace("Checks: none ran.", "Command checks: none required.")}\nVerified read-back: ${input.artifact.path}.`
       : report);

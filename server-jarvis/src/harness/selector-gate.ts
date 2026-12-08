@@ -3,14 +3,26 @@ import type { HarnessModule } from "./module";
 
 const QUESTION = /^(what|why|how|when|where|who|explain|describe|summarize)\b/i;
 const EXPLICIT_WORK = /\b(fix|implement|audit|refactor|edit|create|change|update|broken|failing|failed)\b|\brun\s+the\s+tests\b/i;
-const WRITE_REQUEST = /^(?:please\s+)?write\b/i;
 const FILE_REFERENCE = /\b[\w-]+\.[a-z][\w-]*\b|\b(?:file|workspace|project|repo)\b/i;
+const ACTION_REQUEST = /\b(?:build|make|produce|write)\b/i;
+const RUN_CHECK_REQUEST = /\brun\s+(?:the\s+)?(?:tests?|checks?|typecheck)\b|\btypecheck\b/i;
+const WORK_TARGET = /\b(?:app|application|browser|cli|code|command|component|css|diff|engine|feature|function|game|javascript|module|page|program|puzzle|python|rust|script|site|tetris|typescript|website)\b/i;
+const CODE_ARTIFACT_REQUEST = /\b(?:build|make|produce|write|implement|fix|edit|change|update|refactor)\b[\s\S]{0,160}(?:\b(?:code|script|javascript|typescript|python|rust|engine|function|module|component|cli|command|tests?|bug|issue)\b|[\w-]+\.[a-z][\w-]*)/i;
+const CONTEXT_NOISE = new Set([
+  "a", "an", "and", "app", "application", "are", "as", "at", "already", "be", "been", "but", "by",
+  "browser", "build", "change", "code", "create", "do", "does", "edit", "file", "fix", "for", "from",
+  "game", "has", "have", "how", "if", "in", "is", "it", "make", "may", "me", "my", "not", "of",
+  "on", "or", "project", "repo", "run", "site", "so", "that", "the", "their", "then", "there", "this",
+  "to", "under", "up", "update", "was", "were", "what", "when", "with", "write", "workspace", "you", "your",
+]);
 
 /** A conservative work cue. A path, or the word "test" alone, does not qualify. */
 export function isSelectorWork(message: string): boolean {
   const text = message.trim();
   if (!text || QUESTION.test(text)) return false;
-  return EXPLICIT_WORK.test(text) || (WRITE_REQUEST.test(text) && FILE_REFERENCE.test(text));
+  return EXPLICIT_WORK.test(text)
+    || (ACTION_REQUEST.test(text) && (FILE_REFERENCE.test(text) || WORK_TARGET.test(text)))
+    || RUN_CHECK_REQUEST.test(text);
 }
 
 const ARTIFACT_REQUEST = /\b(?:build|remake|make|create)\b[\s\S]{0,160}\b(?:game|app|application|page|site|browser)\b|\bdeliver\b[\s\S]{0,80}\b(?:it|game|app|page)\b/i;
@@ -33,14 +45,15 @@ export interface RouteDecisionInput {
 
 export interface RouteDecision {
   route: "selector" | "direct";
-  reason: string;
+  reason: "work_request" | "resume_unfinished" | "question" | "explicit_mode" | "read_only" | "new_objective";
   objective: string | null;
   readOnly: boolean;
   workId: string | null;
 }
 
 export function isArtifactRequest(message: string): boolean {
-  return ARTIFACT_REQUEST.test(message);
+  const text = message.trim();
+  return Boolean(text) && !QUESTION.test(text) && (ARTIFACT_REQUEST.test(text) || CODE_ARTIFACT_REQUEST.test(text));
 }
 
 function scopedUnfinished(input: RouteDecisionInput): UnfinishedWork | undefined {
@@ -52,22 +65,28 @@ function scopedUnfinished(input: RouteDecisionInput): UnfinishedWork | undefined
   return same ? work : undefined;
 }
 
+function relatedContinuation(message: string, objective: string): boolean {
+  const words = (value: string) => value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  const objectiveWords = new Set(words(objective).filter((word) => word.length >= 3 && !CONTEXT_NOISE.has(word)));
+  return words(message).some((word) => word.length >= 3 && !CONTEXT_NOISE.has(word) && objectiveWords.has(word));
+}
+
 /**
  * Chat route for one message. Questions stay direct. A continuation resumes
  * only the unfinished objective bound to this workspace. Any other work
  * request starts its own objective.
  */
 export function decideWorkspaceRoute(input: RouteDecisionInput): RouteDecision {
-  const direct = (reason: string): RouteDecision => ({
+  const direct = (reason: "question" | "explicit_mode"): RouteDecision => ({
     route: "direct", reason, objective: null, readOnly: false, workId: null,
   });
-  if (input.explicitMode === "direct") return direct("explicit_direct_mode");
-  if (!input.eligible) return direct("not_eligible");
+  if (input.explicitMode === "direct") return direct("explicit_mode");
+  if (!input.eligible) return direct("question");
   const message = input.message.trim();
   if (!message || QUESTION.test(message)) return direct("question");
   const unfinished = scopedUnfinished(input);
   if (CONTINUATION.test(message)) {
-    if (!unfinished) return direct("continuation_without_work");
+    if (!unfinished) return direct("question");
     return {
       route: "selector",
       reason: "resume_unfinished",
@@ -77,18 +96,22 @@ export function decideWorkspaceRoute(input: RouteDecisionInput): RouteDecision {
     };
   }
   const work = isSelectorWork(message) || isArtifactRequest(message);
-  if (!work) return direct("not_work");
+  if (!work) return direct("question");
   const readOnly = input.readOnlyPermission === true || isReadOnlyTurn(message);
   const objective = message;
-  if (input.readOnlyPermission === true) {
-    return { route: "selector", reason: "permission_read_only", objective, readOnly: true, workId: null };
-  }
-  if (readOnly) {
-    return { route: "selector", reason: "read_only_work", objective, readOnly: true, workId: null };
+  if (readOnly) return { route: "selector", reason: "read_only", objective, readOnly: true, workId: null };
+  if (unfinished && relatedContinuation(message, unfinished.objective)) {
+    return {
+      route: "selector",
+      reason: "resume_unfinished",
+      objective: unfinished.objective,
+      readOnly: false,
+      workId: unfinished.workId,
+    };
   }
   return {
     route: "selector",
-    reason: isArtifactRequest(message) && !isSelectorWork(message) ? "artifact_request" : "explicit_work",
+    reason: unfinished ? "new_objective" : "work_request",
     objective,
     readOnly: false,
     workId: null,

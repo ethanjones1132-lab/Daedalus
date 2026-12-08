@@ -9,7 +9,7 @@ import { parsePythonUnittest, getHarnessCommand } from "./commands";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import {
-  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isAuditTurn, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
+  applyReport, batchCertifies, decideAuditCompletion, decideCompletion, isArtifactRequest, isAuditTurn, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
 } from "./selector-gate";
 import { runSelectorLoop, type AttachmentEvidence } from "./selector-loop";
 import { runChatHarnessSelector } from "./chat-selector";
@@ -69,6 +69,24 @@ test("a denied write ends the turn with the finding and does not ask again", asy
   expect(result.text).toContain("note.txt");
   expect(result.text).toContain("reorder.txt");
   expect(result.text).toContain("cannot prompt");
+});
+
+test("a write-shaped objective with no recorded write never ends success", async () => {
+  const request = "Build and deliver a polished, original falling-block puzzle called Night Shift that plays offline in the browser. Give it a distinctive arcade cabinet design, responsive controls, scoring, pause and restart, and satisfying visual feedback. Include everything it needs in this workspace and tell me how to play.";
+  const result = await runSelectorLoop({
+    request, readOnly: false, planning: false, gaps: [], requiredIds: ["tests"],
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => JSON.stringify({ choice: "worker" }),
+    runAttachment: async (harnessId): Promise<AttachmentEvidence> => ({
+      harnessId, run_id: "r", stop_reason: "passed", rounds: 1,
+      narrative: "Done D1: built the game",
+      sensors: { counter_vector: { tests: 0 }, sensors: [passed("tests")] },
+    }),
+  });
+  expect(result.subtype).toBe("partial");
+  expect(result.subtype).not.toBe("success");
+  expect(result.code).toBe("missing_deliverable");
+  expect(result.text).toContain("No workspace write was recorded for a requested deliverable.");
 });
 
 test("a saved finding survives the cap and the deadline", async () => {
@@ -154,6 +172,10 @@ test("a question and a bare path stay out of the selector", () => {
   expect(isSelectorWork("run the tests")).toBe(true);
   expect(isSelectorWork("Write `reorder.txt` for items at 5 or under.")).toBe(true);
   expect(isSelectorWork("Write a short poem.")).toBe(false);
+  expect(isSelectorWork("Run the checks.")).toBe(true);
+  expect(isArtifactRequest("The HTML and CSS are there but the game engine is missing. Write the JavaScript engine so the game actually runs.")).toBe(true);
+  expect(isArtifactRequest("Write `reorder.txt` for items at 5 or under.")).toBe(true);
+  expect(isArtifactRequest("How do I build this?")).toBe(false);
 });
 
 test("a Python audit runs discovered unittest and leads with the actual failing result", async () => {

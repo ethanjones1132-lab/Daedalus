@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { recordDispatchRoute, recoverUnfinishedWork } from "./selector-checkpoints";
 import { decideWorkspaceRoute } from "./selector-gate";
 
-const TETRIS = "Hey bud, I want you to try and build me a remake of tetris that is fully comprehensive and plays in the browser. Be sure to include everything needed for the game to run completely, style it out with colors, contrast, and animated effects from CSS, then deliver it please";
-const CONTINUE = "Continue through the build please";
-const ENGINE = "Continue through the build please, youre on the game engine";
+const TETRIS = "Hey bud, I want you to try and build me a remake of tetris that is fully comprehensive and plays in the browser. Be sure to include everything needed for the game to run completely, style it out with colors, contrast, and animated effects from CSS, then deliver it please. You were working on this previously and there may already be files for HTML and CSS, if not then please create them.";
+const NIGHT_SHIFT = "Build and deliver a polished, original falling-block puzzle called Night Shift that plays offline in the browser. Give it a distinctive arcade cabinet design, responsive controls, scoring, pause and restart, and satisfying visual feedback. Include everything it needs in this workspace and tell me how to play.";
+const CONTINUE = "continue";
+const ENGINE = "The HTML and CSS are there but the game engine is missing. Write the JavaScript engine so the game actually runs.";
 const WORKSPACE = "C:/work/home-base";
 
 const unfinished = {
@@ -22,16 +23,34 @@ const eligible = {
   workspace: WORKSPACE,
 };
 
-test("saved prompts and route controls choose selector or direct", () => {
+test("routes the December 6 prompts and controls", () => {
   const cases = [
     {
       name: "original tetris build",
       input: { ...eligible, message: TETRIS },
       route: "selector",
-      reason: "artifact_request",
+      reason: "work_request",
       objective: TETRIS,
       readOnly: false,
       workId: null,
+    },
+    {
+      name: "Night Shift build",
+      input: { ...eligible, message: NIGHT_SHIFT },
+      route: "selector",
+      reason: "work_request",
+      objective: NIGHT_SHIFT,
+      readOnly: false,
+      workId: null,
+    },
+    {
+      name: "engine continuation resumes the saved objective",
+      input: { ...eligible, message: ENGINE, unfinished },
+      route: "selector",
+      reason: "resume_unfinished",
+      objective: TETRIS,
+      readOnly: false,
+      workId: "work-tetris",
     },
     {
       name: "continue resumes the saved objective",
@@ -77,7 +96,7 @@ test("saved prompts and route controls choose selector or direct", () => {
         unfinished,
       },
       route: "selector",
-      reason: "read_only_work",
+      reason: "read_only",
       objective: 'Audit "D:/lab/stock.py" and say which changes to make later. Do not edit it.',
       readOnly: true,
       workId: null,
@@ -90,7 +109,7 @@ test("saved prompts and route controls choose selector or direct", () => {
         unfinished,
       },
       route: "selector",
-      reason: "explicit_work",
+      reason: "new_objective",
       objective: "Write `reorder.txt` for items at 5 or under.",
       readOnly: false,
       workId: null,
@@ -99,7 +118,7 @@ test("saved prompts and route controls choose selector or direct", () => {
       name: "continue without unfinished work stays direct",
       input: { ...eligible, message: "continue" },
       route: "direct",
-      reason: "continuation_without_work",
+      reason: "question",
       objective: null,
       readOnly: false,
       workId: null,
@@ -108,7 +127,7 @@ test("saved prompts and route controls choose selector or direct", () => {
       name: "continue in another workspace does not inherit",
       input: { ...eligible, message: CONTINUE, workspace: "C:/work/other", unfinished },
       route: "direct",
-      reason: "continuation_without_work",
+      reason: "question",
       objective: null,
       readOnly: false,
       workId: null,
@@ -117,7 +136,7 @@ test("saved prompts and route controls choose selector or direct", () => {
       name: "explicit direct mode wins",
       input: { ...eligible, message: TETRIS, explicitMode: "direct" as const },
       route: "direct",
-      reason: "explicit_direct_mode",
+      reason: "explicit_mode",
       objective: null,
       readOnly: false,
       workId: null,
@@ -126,7 +145,7 @@ test("saved prompts and route controls choose selector or direct", () => {
       name: "explicit read-only permission blocks writes",
       input: { ...eligible, message: TETRIS, readOnlyPermission: true },
       route: "selector",
-      reason: "permission_read_only",
+      reason: "read_only",
       objective: TETRIS,
       readOnly: true,
       workId: null,
@@ -135,7 +154,7 @@ test("saved prompts and route controls choose selector or direct", () => {
       name: "ineligible backend stays direct",
       input: { ...eligible, message: TETRIS, eligible: false },
       route: "direct",
-      reason: "not_eligible",
+      reason: "question",
       objective: null,
       readOnly: false,
       workId: null,

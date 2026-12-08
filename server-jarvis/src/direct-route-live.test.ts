@@ -261,7 +261,7 @@ test("the chat endpoint records the route before a scripted model failure and re
       frames.find((frame) => frame.type === "route_decision");
 
     const original = await framesOf(TETRIS, session);
-    expect(route(original.frames)).toMatchObject({ route: "selector", reason: "artifact_request", read_only: false });
+    expect(route(original.frames)).toMatchObject({ route: "selector", reason: "work_request", read_only: false });
     expect(original.calls[0]?.schema).toBe("harness_choice");
     expect(original.calls[0]?.user).toContain(TETRIS);
     expect(original.frames.some((frame) => frame.type === "route_decision")).toBe(true);
@@ -285,26 +285,26 @@ test("the chat endpoint records the route before a scripted model failure and re
     expect(engine.calls[0]?.user).toContain(TETRIS);
 
     const audit = await framesOf(AUDIT, session);
-    expect(route(audit.frames)).toMatchObject({ route: "selector", reason: "read_only_work", read_only: true });
+    expect(route(audit.frames)).toMatchObject({ route: "selector", reason: "read_only", read_only: true });
     expect(audit.calls[0]?.user).toContain("Do not edit it.");
     expect(audit.calls[0]?.user).not.toContain("remake of tetris");
     expect(audit.calls[0]?.user).toContain("Eligible choices:");
     expect(audit.calls[0]?.user).not.toContain("worker");
 
     const fresh = await framesOf("continue", crypto.randomUUID());
-    expect(route(fresh.frames)).toMatchObject({ route: "direct", reason: "continuation_without_work" });
+    expect(route(fresh.frames)).toMatchObject({ route: "direct", reason: "question" });
     expect(fresh.calls.some((call) => call.schema === "harness_choice")).toBe(false);
 
     const directMode = await framesOf(TETRIS, crypto.randomUUID(), {
       orchestrator: { ...(config.orchestrator as object), enabled: false },
     });
-    expect(route(directMode.frames)).toMatchObject({ route: "direct", reason: "explicit_direct_mode" });
+    expect(route(directMode.frames)).toMatchObject({ route: "direct", reason: "explicit_mode" });
     expect(directMode.calls.some((call) => call.schema === "harness_choice")).toBe(false);
 
     const locked = await framesOf(TETRIS, crypto.randomUUID(), {
       tools: { ...(config.tools as object), enabled: false },
     });
-    expect(route(locked.frames)).toMatchObject({ route: "selector", reason: "permission_read_only", read_only: true });
+    expect(route(locked.frames)).toMatchObject({ route: "selector", reason: "read_only", read_only: true });
     expect(locked.calls[0]?.user).not.toContain("worker");
   } finally {
     child.kill();
