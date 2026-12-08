@@ -19,6 +19,7 @@ import { createToolRuntime } from "./tool-runtime";
 import { registerStandardBundles } from "./bundles-registry";
 import { buildCapabilityIndex, buildCapabilityIndexFromRuntime } from "./tool-capabilities";
 import type { ToolDefinition } from "./tool-types";
+import { createRunCodeTool } from "./code-mode/run-code";
 
 // ── The legacy lists, transcribed verbatim from their pre-refactor sites ──
 const LEGACY = {
@@ -137,5 +138,24 @@ describe("buildCapabilityIndex", () => {
     for (const key of ["contentEvidence", "listingEvidence", "executionEvidence", "networkEvidence", "metadataEvidence"] as const) {
       expect(index[key].has("f")).toBe(false);
     }
+  });
+
+  test("run_code capability reflects whether its available methods can mutate", () => {
+    const common = {
+      invoke: async () => ({ ok: true, output: "" }),
+      wallDeadlineAt: () => Date.now() + 10_000,
+    };
+    const readCode = createRunCodeTool({ ...common, available: new Set(["read_file", "grep"]) }).definition;
+    const writeCode = createRunCodeTool({ ...common, available: new Set(["read_file", "write_file"]) }).definition;
+
+    const readIndex = buildCapabilityIndex([readCode]);
+    const writeIndex = buildCapabilityIndex([writeCode]);
+    expect(readIndex.readOnlyProfile.has("run_code")).toBe(true);
+    expect(readIndex.writeEffect.has("run_code")).toBe(false);
+    expect(writeIndex.readOnlyProfile.has("run_code")).toBe(false);
+    expect(writeIndex.writeEffect.has("run_code")).toBe(true);
+    const standard = standardRuntimeIndex();
+    expect(standard.runtime.listTools().map(({ function: fn }) => fn.name)).not.toContain("run_code");
+    expect(standard.index.unclassified.has("run_code")).toBe(false);
   });
 });

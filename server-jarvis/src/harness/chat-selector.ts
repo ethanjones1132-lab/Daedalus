@@ -262,6 +262,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         stateCard: () => renderLedgerCard("maker", makerCardBudget()),
         runMaker: (makerInput) => input.runMaker({
           ...makerInput,
+          codeMode: flags.codeMode,
           continueConversation: flags.continueConversation,
           conversation: makerConversation,
           chat_authority: true,

@@ -98,6 +98,8 @@ export interface HarnessMakerInput {
    * runs leave this unset and keep the pre-authorized maker gate.
    */
   chat_authority?: boolean;
+  /** Per-run rollout switch for the sandboxed code-mode wrapper. */
+  codeMode?: boolean;
   onModelOutput?: (snapshot: import("./inkling-maker").LocalModelOutput) => void | Promise<void>;
   onActivity?: (event: import("./inkling-maker").HarnessMakerActivityEvent) => void | Promise<void>;
   /** Browser-build feedback after a changed index.html settles, before the next maker request. */

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import type { JarvisConfig } from "../config";
+import { codeModeEnabled, type JarvisConfig } from "../config";
 import { readFilePageMetadata, registerFilesystemBundle } from "../filesystem-bundle";
 import { contentSha256 } from "../orchestration/content-fingerprint";
 import type { ContentFingerprint } from "../orchestration/content-fingerprint";
@@ -8,6 +8,8 @@ import { createToolRuntime, makeExecutionContext, toolResultModelText, type Exec
 import type { HarnessMakerInput, HarnessSensorBatch } from "./controller";
 import { MAKER_TOOL_OUTPUT_MAX_CHARS, type HarnessMakerFileReadRange, type HarnessMakerReadRange, type HarnessMakerTool } from "./inkling-maker";
 import { resumeWorkWrite } from "./selector-checkpoints";
+import { createRunCodeTool } from "../code-mode/run-code";
+import { CODE_MODE_TOOLS } from "../code-mode/ws-api";
 
 const PROJECT_TOOLS = new Set(["read_file", "list_directory", "glob", "grep", "edit_file", "write_file"]);
 /** Everything that can change the workspace through the scoped filesystem tools. */
@@ -34,6 +36,10 @@ export interface HarnessMakerToolOptions {
   config: JarvisConfig;
   projectRoot: string;
   signal: AbortSignal;
+  /** Per-run selector override; absent harness-page runs use config/env. */
+  codeMode?: boolean;
+  /** The owning loop's live deadline, including any approval pause. */
+  wallDeadlineAt?: () => number;
   runSensors: () => Promise<HarnessSensorBatch>;
   /**
    * Read-only workspace authority, declared by the attached harness module.
@@ -64,6 +70,7 @@ export interface HarnessMakerToolOptions {
 export function createHarnessMakerTools(input: HarnessMakerToolOptions): HarnessMakerTool[] {
   const { config, projectRoot, signal } = input;
   const readOnly = input.read_only === true;
+  const codeMode = input.codeMode ?? codeModeEnabled(config);
   const chatApproval = input.chat_authority === true || input.requestApproval !== undefined;
   if (!config.tools.enabled) return [];
   const allowed = readOnly ? READ_ONLY_PROJECT_TOOLS
@@ -130,7 +137,8 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
         const writeEffects = ctx.write_effects?.slice(previousEffects) ?? [];
         for (const effect of writeEffects) {
           if (effect.changed) {
-            input.onMutation?.(path.relative(projectRoot, effect.path).replace(/\\/g, "/"));
+            const written = path.relative(projectRoot, effect.path).replace(/\\/g, "/");
+            input.onMutation?.(written);
             input.onFileEvidence?.("write", effect.after);
           }
         }
@@ -161,6 +169,49 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
         // A nonzero counter is useful evidence and does not mean dispatch failed.
         return { ok: batch.sensors.every(({ status }) => status !== "failed" && status !== "unapproved"),
           output: JSON.stringify(batch) };
+      },
+    });
+  }
+
+  if (codeMode) {
+    const wrappedByName = new Map(tools.map((tool) => [tool.definition.name, tool]));
+    const available = new Set(CODE_MODE_TOOLS.filter((name) => wrappedByName.has(name)));
+    let mutationAttempted = false;
+    let mutationChanged = false;
+    let mutationPath: string | undefined;
+    let mutationErrorCode: string | undefined;
+    const runCode = createRunCodeTool({
+      available,
+      wallDeadlineAt: input.wallDeadlineAt ?? (() => Number.MAX_SAFE_INTEGER),
+      invoke: async (name, args) => {
+        const wrapped = wrappedByName.get(name);
+        if (!wrapped) return { ok: false, output: `${name} is not available to this maker.` };
+        const result = await wrapped.execute(args);
+        if (MUTATING_PROJECT_TOOLS.has(name) || name === "run_sensors") {
+          mutationAttempted = true;
+          mutationChanged ||= result.changed === true;
+          if (result.path) mutationPath = result.path;
+          if (result.errorCode) mutationErrorCode = result.errorCode;
+        }
+        return { ok: result.ok, output: result.output };
+      },
+    });
+    tools.push({
+      definition: runCode.definition.function,
+      capability: runCode.definition.capability,
+      execute: async (args) => {
+        mutationAttempted = false;
+        mutationChanged = false;
+        mutationPath = undefined;
+        mutationErrorCode = undefined;
+        const result = await runCode.execute(args);
+        return {
+          ok: result.ok,
+          output: result.output,
+          ...(mutationAttempted ? { changed: mutationChanged } : {}),
+          ...(mutationPath ? { path: mutationPath } : {}),
+          ...(mutationErrorCode ? { errorCode: mutationErrorCode } : {}),
+        };
       },
     });
   }

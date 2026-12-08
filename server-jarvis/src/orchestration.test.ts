@@ -1625,6 +1625,7 @@ describe("Orchestration & Routing Tests", () => {
       "web_search", "web_fetch",
       "agent", "run_background_command",
       "mcp_list_tools", "mcp_call_tool", "mcp_read_resource",
+      "run_code",
     ]);
   });
 });

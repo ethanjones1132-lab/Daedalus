@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { InvalidConfigError, defaultConfig, invalidateConfigCache, loadConfig, llamaCppSetupIssues, llamaCppStartRefusal, normalizeConfig, normalizeSettingMutation, saveConfig, validateConfig, ensureWorkspaceDirectory } from "./config";
+import { InvalidConfigError, codeModeEnabled, defaultConfig, invalidateConfigCache, loadConfig, llamaCppSetupIssues, llamaCppStartRefusal, normalizeConfig, normalizeSettingMutation, saveConfig, validateConfig, ensureWorkspaceDirectory } from "./config";
 import { resolveWorkSessionLimits } from "./harness/work-session-limits";
 import { hasStageRouteOverride, resolveStageRoute, validateStageRouteConfig } from "./orchestration/stage-route-policy";
 import { isolatedTestStateRoot } from "./state-root";
@@ -140,6 +140,19 @@ describe("work-session limits", () => {
       invalidateConfigCache();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("code mode configuration", () => {
+  test("defaults off and normalizes blank or invalid settings to off", () => {
+    expect(defaultConfig().tools.code_mode).toBe("off");
+    expect(normalizeConfig({ tools: { code_mode: "" } }).tools.code_mode).toBe("off");
+    expect(normalizeConfig({ tools: { code_mode: "enabled" } }).tools.code_mode).toBe("off");
+    expect(normalizeConfig({ tools: { code_mode: "on" } }).tools.code_mode).toBe("on");
+    const config = normalizeConfig({ tools: { code_mode: "on" } });
+    expect(codeModeEnabled(config, "0")).toBe(false);
+    expect(codeModeEnabled(config, "1")).toBe(true);
+    expect(codeModeEnabled(normalizeConfig({ tools: { code_mode: "off" } }), "invalid")).toBe(false);
   });
 });
 

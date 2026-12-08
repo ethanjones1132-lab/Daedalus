@@ -838,7 +838,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
 
   const runMaker: HarnessControllerInput["runMaker"] = async ({
     manifest, round, signal, briefValues, instructions, stateCard, continueConversation, conversation,
-    read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled,
+    read_only, audit, budget_left, requestApproval, chat_authority, codeMode, onFileEvidence, onWriteIntent, onWriteSettled,
     resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle,
     workDeadlineAt, lastConfirmedEffect, alreadySeen, openRequirements,
   }) => {
@@ -879,6 +879,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
         ...(workDeadlineAt !== undefined ? { workDeadlineAt } : {}),
         tools: createHarnessMakerTools({
           config, projectRoot: manifest.project_root, signal, read_only: readOnly,
+          ...(codeMode !== undefined ? { codeMode } : {}),
           ...(requestApproval ? { requestApproval } : {}),
           ...(chat_authority ? { chat_authority } : {}),
           ...(onFileEvidence ? { onFileEvidence } : {}),
@@ -887,6 +888,9 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
           ...(resumeWork ? { resumeWork } : {}),
           ...(onResumeWriteConflict ? { onResumeWriteConflict } : {}),
           ...(readBundle ? { readBundle: true } : {}),
+          ...(workDeadlineAt !== undefined ? {
+            wallDeadlineAt: () => typeof workDeadlineAt === "function" ? workDeadlineAt() : workDeadlineAt,
+          } : {}),
           onMutation: (written) => { writtenPaths.push(written); },
           runSensors: () => runSensorBatch({ manifest, signal, store: deps.store, spawn, now: deps.now }),
         }),

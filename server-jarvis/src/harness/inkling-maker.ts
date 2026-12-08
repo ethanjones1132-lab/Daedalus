@@ -242,7 +242,19 @@ const AUDIT_FINDING = closedObject(Object.fromEntries(
 ));
 const AUDIT_FINISH = 'Finish with {"action":"finish","summary":"coverage and limits only","findings":[{"location":"file and symbol or line","defect":"concrete observed behavior and impact","change":"exact later correction"}]}. Include one finding per observed defect. Use an empty findings array only when you found no defects.';
 
-function responseFormat(tools: readonly HarnessMakerTool[], audit = false) {
+function mutatingToolNames(tools: readonly HarnessMakerTool[]): Set<string> {
+  const names = new Set(MUTATING_TOOLS);
+  if (tools.some((tool) => tool.definition.name === "run_code" && tool.capability?.class === "write")) {
+    names.add("run_code");
+  }
+  return names;
+}
+
+function responseFormat(
+  tools: readonly HarnessMakerTool[],
+  audit = false,
+  mutatingTools: ReadonlySet<string> = MUTATING_TOOLS,
+) {
   return {
     type: "json_schema",
     json_schema: { name: "harness_maker_action", strict: true, schema: {
@@ -253,7 +265,7 @@ function responseFormat(tools: readonly HarnessMakerTool[], audit = false) {
           ...(audit ? { findings: { type: "array", maxItems: AUDIT_FINDING_LIMIT, items: AUDIT_FINDING } } : {}),
         }),
         ...tools.map(({ definition }) => {
-          const mutating = MUTATING_TOOLS.has(definition.name);
+          const mutating = mutatingTools.has(definition.name);
           const properties = definition.name === "multi_edit"
             ? { ...definition.parameters.properties, edits: { type: "array", minItems: 1, maxItems: MAX_BATCH_HUNKS, items: BATCH_HUNK } }
             : definition.parameters.properties;
@@ -608,6 +620,7 @@ function toolActivitySummary(
   name: string,
   result: { ok: boolean; output: string; errorCode?: string; changed?: boolean },
   target: string | undefined,
+  mutatingTools: ReadonlySet<string>,
   refusalReason?: RefusalReason,
 ): string {
   if (refusalReason) return `Tool call refused (${refusalReason}).`;
@@ -615,7 +628,7 @@ function toolActivitySummary(
     const invalidHunks = result.output.match(/Hunks ([0-9, ]+) need a unique exact match/i);
     if (invalidHunks && name === "multi_edit") return `No changes. Hunks ${invalidHunks[1]} need a unique exact match in the current file.`;
     if (/has not been read yet/i.test(result.output)) return "The current file must be read before editing.";
-    const detail = /not found|no match|does not match/i.test(result.output) && MUTATING_TOOLS.has(name)
+    const detail = /not found|no match|does not match/i.test(result.output) && mutatingTools.has(name)
       ? "The edit could not match the current file." : /multiple matches|not unique|ambiguous/i.test(result.output)
       ? "The edit matched more than one location." : undefined;
     return detail ?? ("Tool failed" + (result.errorCode ? " (" + boundedActivityText(result.errorCode, 100) + ")" : "") + ".");
@@ -625,8 +638,8 @@ function toolActivitySummary(
     if (count) return Number(count) === 0 ? "Directory is empty." : "Listed " + count + " items.";
   }
 
-  if (MUTATING_TOOLS.has(name) && result.changed === true) return `Changed ${target ?? "a project file"}.`;
-  if (MUTATING_TOOLS.has(name) && result.changed === false) return `No change was made${target ? ` to ${target}` : ""}.`;
+  if (mutatingTools.has(name) && result.changed === true) return `Changed ${target ?? "a project file"}.`;
+  if (mutatingTools.has(name) && result.changed === false) return `No change was made${target ? ` to ${target}` : ""}.`;
   return name === "read_file" ? (target ? "Read " + target + "." : "File read completed.") : "Tool completed successfully.";
 }
 
@@ -788,6 +801,7 @@ const REFUSAL_TEXT: Record<RefusalReason, string> = {
 
 export async function runInklingMaker(input: InklingMakerInput): Promise<InklingMakerResult> {
   const { backend, round, signal, tools, recordEvent, request = fetch } = input;
+  const mutatingTools = mutatingToolNames(tools);
   const emitActivity: HarnessMakerActivityCallback = async (event) => {
     try { await input.onActivity?.(event); }
     catch { /* Activity delivery must not change the maker's execution result. */ }
@@ -906,7 +920,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
     const sampling = input.browserWriteFeedback
       ? { temperature: 0.4, top_p: 0.95, top_k: 40, min_p: 0 }
       : { temperature: 1, top_p: 1, top_k: 0, min_p: 0 };
-    const normalFormat = responseFormat(tools, input.audit);
+    const normalFormat = responseFormat(tools, input.audit, mutatingTools);
     let inspectionsAfterBrowserFailure: number | undefined;
     const initialMessages: Message[] = [
       { role: "system", content: [
@@ -989,7 +1003,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       // for a repair or an honest finish before the local budget expires.
       const repairDue = inspectionsAfterBrowserFailure !== undefined && inspectionsAfterBrowserFailure >= 2;
       const format = repairDue
-        ? responseFormat(tools.filter(tool => MUTATING_TOOLS.has(tool.definition.name)), input.audit)
+        ? responseFormat(tools.filter(tool => mutatingTools.has(tool.definition.name)), input.audit, mutatingTools)
         : normalFormat;
       if (repairDue) requestNotes.push("Act on the browser failure using the evidence already collected. Make a focused repair now, or finish with the exact blocker.");
       const noteCharacters = requestNotes.reduce((total, note) => total + note.length + 2, 0);
@@ -1303,7 +1317,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       });
       const extra = Object.keys(action).filter((key) => key !== "action" && key !== "tool" && key !== "arguments");
       const findingsOk = extra.length === 0 || (
-        extra.length === 1 && extra[0] === "findings" && typeof action.findings === "string" && MUTATING_TOOLS.has(name)
+        extra.length === 1 && extra[0] === "findings" && typeof action.findings === "string" && mutatingTools.has(name)
       );
       let result: Awaited<ReturnType<HarnessMakerTool["execute"]>>;
       let toolRefusal: RefusalReason | undefined;
@@ -1315,7 +1329,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         evidence.valid_tool_calls++;
         if (typeof action.findings === "string" && action.findings.trim()) {
           findings = action.findings.trim().slice(0, 1_500);
-          if (MUTATING_TOOLS.has(name)) await emitActivity({
+          if (mutatingTools.has(name)) await emitActivity({
             type: "message", round, request: activityRequest.request, role: "assistant",
             content: boundedActivityText(findings), final: true,
           });
@@ -1336,15 +1350,15 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             throw error;
           }
           if (!result.ok) guard.failures.set(name, (guard.failures.get(name) ?? 0) + 1);
-          else if (MUTATING_TOOLS.has(name)) wroteThisRound = true;
+          else if (mutatingTools.has(name)) wroteThisRound = true;
         }
       }
       if (inspectionsAfterBrowserFailure !== undefined) {
-        if (MUTATING_TOOLS.has(name)) inspectionsAfterBrowserFailure = undefined;
+        if (mutatingTools.has(name)) inspectionsAfterBrowserFailure = undefined;
         else inspectionsAfterBrowserFailure++;
       }
       const resultTarget = safeActivityTarget(result.path) ?? requestedTarget;
-      if (MUTATING_TOOLS.has(name) && result.ok && result.changed === true &&
+      if (mutatingTools.has(name) && result.ok && result.changed === true &&
         resultTarget && /(?:^|\/)index\.html$/i.test(resultTarget) && input.browserWriteFeedback) {
         const clock = input.now ?? Date.now;
         const workDeadline = typeof input.workDeadlineAt === "function" ? input.workDeadlineAt() : input.workDeadlineAt;
@@ -1400,11 +1414,11 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
         ...(resultTarget ? { target: resultTarget } : {}),
         ...(result.range ? { range: result.range } : {}),
         ...(result.ranges ? { ranges: result.ranges } : {}),
-        summary: boundedActivityText(toolActivitySummary(name, result, resultTarget, toolRefusal), 500),
+        summary: boundedActivityText(toolActivitySummary(name, result, resultTarget, mutatingTools, toolRefusal), 500),
       });
       signal.throwIfAborted();
       const resultMessage: Message = { role: "user", content: serializeResult(modelToolOutput) };
-      if (input.stopOnWriteDenial && !result.ok && result.errorCode && WRITE_DENIALS.has(result.errorCode) && MUTATING_TOOLS.has(name)) {
+      if (input.stopOnWriteDenial && !result.ok && result.errorCode && WRITE_DENIALS.has(result.errorCode) && mutatingTools.has(name)) {
         if (continuationEnabled) messages.push(actionMessage, resultMessage);
         const block: WriteBlock = {
           code: result.errorCode as WriteBlock["code"],

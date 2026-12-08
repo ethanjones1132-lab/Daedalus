@@ -44,6 +44,11 @@ export interface CapabilityIndex {
   unclassified: Set<string>;
 }
 
+/** Read per-registration capability metadata, including loop-scoped tools such as run_code. */
+export function isReadOnlyProfileTool(def: Pick<ToolDefinition, "capability">): boolean {
+  return def.capability?.read_only_profile === true;
+}
+
 const CLASSES: ToolCapabilityClass[] = [
   "read",
   "list",
@@ -105,7 +110,7 @@ export function buildCapabilityIndex(defs: readonly ToolDefinition[]): Capabilit
     index.byClass[cap.class].add(name);
 
     if (cap.class === "write") index.writeEffect.add(name);
-    if (cap.read_only_profile) index.readOnlyProfile.add(name);
+    if (isReadOnlyProfileTool(def)) index.readOnlyProfile.add(name);
     if (cap.parallel_safe) index.parallelSafe.add(name);
     if (cap.cacheable) index.cacheable.add(name);
 

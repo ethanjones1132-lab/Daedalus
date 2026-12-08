@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "../tool-types";
 import type { ExecutionProfile } from "./route-normalization";
+import { isReadOnlyProfileTool } from "../tool-capabilities";
 import { defaultCapabilityIndex } from "../tool-capabilities-default";
 
 /**
@@ -53,6 +54,7 @@ export const BUILTIN_MODES: Record<string, AgentMode> = {
       // MCP discovery/resource reads are safe for the executor; tool calls
       // remain approval-gated by the MCP client bundle's capability metadata.
       "mcp_list_tools", "mcp_call_tool", "mcp_read_resource",
+      "run_code",
     ],
     temperature: 0.3,
     max_tokens: 4096,
@@ -138,7 +140,8 @@ export function getToolsForMode(
   // least-authority intersection: a mode can never gain a tool it lacks, and the
   // read-only cap can only remove mutating tools it would otherwise have.
   if (profile === "read_only") {
-    selected = selected.filter((t) => READ_ONLY_TOOLS.includes(t.function.name));
+    selected = selected.filter((tool) =>
+      READ_ONLY_TOOLS.includes(tool.function.name) || isReadOnlyProfileTool(tool));
   }
   return selected;
 }

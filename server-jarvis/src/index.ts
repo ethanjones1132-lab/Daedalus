@@ -191,6 +191,7 @@ import {
 import type { ToolRuntime, ExecutionContext, ToolResult } from "./tool-runtime";
 import { resolveWorkspacePathIdentity } from "./orchestration/path-identity";
 import { registerStandardBundles } from "./bundles-registry";
+import { registerChatRunCode } from "./code-mode/runtime-registration";
 import { deprecatedSessionsPostResponse } from "./session-authority";
 import { searchWeb } from "./web-bundle";
 import { getSessionState, clearSessionState } from "./interactive-bundle";
@@ -557,6 +558,7 @@ function buildChatRuntime(
   workspacePath = cfg.jarvis_path,
   signal?: AbortSignal,
   surface: "chat" | "cron" = "chat",
+  wallDeadlineAt?: () => number,
 ): {
   runtime: ToolRuntime;
   ctx: ExecutionContext;
@@ -568,6 +570,7 @@ function buildChatRuntime(
     workspace_path: workspacePath,
     signal,
   });
+  registerChatRunCode(runtime, ctx, wallDeadlineAt);
 
   return { runtime, ctx };
 }
@@ -2446,6 +2449,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         activeWorkspacePath,
         streamAbort.signal,
         surface === "cron" ? "cron" : "chat",
+        () => Date.now() + turnBudget.remainingMs(),
       );
       // Patch the execution context with the active session ID so
       // interactive tools (ask_user_question) can scope state per-session.
@@ -2598,6 +2602,26 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             }
             let lastChangedAt = 0;
             let browserRepairExtensionGranted = false;
+            let approvalWaits = 0;
+            let approvalWaitStartedAt: number | undefined;
+            let approvalWaitMs = 0;
+            const liveDeadlineAt = (): number => Math.min(
+              deadlineAt + approvalWaitMs + (approvalWaitStartedAt === undefined ? 0 : Date.now() - approvalWaitStartedAt),
+              Date.now() + segmentBudget.remainingMs(),
+            );
+            const requestSegmentApproval = async (request: Parameters<NonNullable<typeof ctx.requestApproval>>[0]): Promise<boolean> => {
+              const resumeSegmentDeadline = segmentBudget.pauseForApproval();
+              if (approvalWaits++ === 0) approvalWaitStartedAt = Date.now();
+              try { return await ctx.requestApproval!(request); }
+              finally {
+                resumeSegmentDeadline();
+                approvalWaits = Math.max(0, approvalWaits - 1);
+                if (approvalWaits === 0 && approvalWaitStartedAt !== undefined) {
+                  approvalWaitMs += Date.now() - approvalWaitStartedAt;
+                  approvalWaitStartedAt = undefined;
+                }
+              }
+            };
             completionGate = undefined;
             const result = await runChatHarnessSelector({
               workspace: activeWorkspacePath,
@@ -2616,7 +2640,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               model: cfg.llama_cpp.model,
               signal,
               deadlineAt: segmentBudget.deadlineAt,
-              liveDeadlineAt: () => Math.min(deadlineAt, Date.now() + segmentBudget.remainingMs()),
+              liveDeadlineAt,
               finalizationReserveMs: segmentBudget.finalization_reserve_ms,
               sessionId,
               turnId: `${sessionId}:${turnBudget.startedAt}:segment-${segment}`,
@@ -2626,10 +2650,11 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 readBundle: envSelectorFlag("JARVIS_SELECTOR_READ_BUNDLE", true),
                 fusedFirstAction: envSelectorFlag("JARVIS_SELECTOR_FUSED_ACTION", false),
                 continueConversation: envSelectorFlag("JARVIS_MAKER_CONTINUE_CONVERSATION", false),
+                codeMode: envSelectorFlag("JARVIS_CODE_MODE", cfg.tools.code_mode === "on"),
               },
               sensors: execution.sensors,
               runMaker: execution.runMaker,
-              ...(ctx.requestApproval ? { requestApproval: ctx.requestApproval } : {}),
+              ...(ctx.requestApproval ? { requestApproval: requestSegmentApproval } : {}),
               onProgress: transcript.progress,
               onModelOutput: transcript.modelOutput,
               onCheck: transcript.check,

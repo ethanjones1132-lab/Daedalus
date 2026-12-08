@@ -429,6 +429,7 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
           ...(policy.instructions && !input.audit ? { instructions: policy.instructions } : {}),
           ...(readOnly ? { read_only: true } : {}),
           ...(readOnly && input.audit ? { audit: true } : {}),
+          workDeadlineAt: currentDeadline,
         }));
       } catch (error) {
         // A timeout or cancellation is the boundary's own verdict and keeps its

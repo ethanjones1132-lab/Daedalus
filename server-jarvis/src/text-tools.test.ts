@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   extractTextToolCalls,
   createStageStreamSanitizer,
+  buildTextToolInstructions,
   hasExplicitWebSearchIntent,
   textToolParseSignals,
   textToolResultsPrompt,
@@ -11,6 +12,7 @@ import {
 } from "./text-tools";
 import { toApiTools } from "./tool-runtime";
 import type { ToolDefinition, ToolResult } from "./tool-types";
+import { createRunCodeTool } from "./code-mode/run-code";
 
 const tools: ToolDefinition[] = [
   {
@@ -84,6 +86,18 @@ const tools: ToolDefinition[] = [
     dangerous: false,
   },
 ];
+
+test("the text-tool protocol instructions describe run_code for local models", () => {
+  const runCode = createRunCodeTool({
+    available: new Set(["read_file", "write_file"]),
+    invoke: async () => ({ ok: true, output: "" }),
+    wallDeadlineAt: () => Date.now() + 10_000,
+  });
+  const instructions = buildTextToolInstructions([runCode.definition]);
+  expect(instructions).toContain("- run_code:");
+  expect(instructions).toContain("ws.read(path, { offset?, limit? }?)");
+  expect(instructions).toContain("ws.write(path, content)");
+});
 
 // DD-087: a write_file-shaped example needs a real write_file in the offered
 // list, otherwise the name filter alone would mask the fence bug.

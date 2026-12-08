@@ -291,6 +291,8 @@ export interface ClaudeDelegateConfig {
 
 export interface ToolConfig {
   enabled: boolean;
+  /** Register the sandboxed run_code tool on supported agent loops. Off by default. */
+  code_mode: "off" | "on";
   /** Tools that require user approval before execution */
   require_approval: string[];
   /**
@@ -892,6 +894,7 @@ export function defaultConfig(home: string = isolatedTestStateRoot() ?? homedir(
     },
     tools: {
       enabled: true,
+      code_mode: "off",
       require_approval: [
         "Write",
         "Edit",
@@ -1240,6 +1243,7 @@ function applyLegacyLlamaCppFields(stored: unknown, merged: LlamaCppConfig): voi
 export function normalizeConfig(raw: any, options: NormalizeConfigOptions = {}): JarvisConfig {
   const home = options.home ?? isolatedTestStateRoot() ?? homedir();
   const merged = deepMerge(defaultConfig(home), raw);
+  merged.tools.code_mode = merged.tools.code_mode === "on" ? "on" : "off";
   applyLegacyLlamaCppFields(raw?.llama_cpp, merged.llama_cpp);
   if (merged.active_backend === "llama_cpp") merged.max_tokens = normalizeLlamaOutputTokens(merged.max_tokens);
   // deepMerge treats null/undefined as non-overriding for ordinary config.
@@ -1310,6 +1314,16 @@ export function normalizeConfig(raw: any, options: NormalizeConfigOptions = {}):
     }
   }
   return merged;
+}
+
+/** Resolve the default-off code-mode setting with its per-process override. */
+export function codeModeEnabled(
+  config: Pick<JarvisConfig, "tools">,
+  environmentValue: string | undefined = process.env.JARVIS_CODE_MODE,
+): boolean {
+  if (environmentValue === "1") return true;
+  if (environmentValue === "0") return false;
+  return config.tools.code_mode === "on";
 }
 
 // ── Load / Save ──
