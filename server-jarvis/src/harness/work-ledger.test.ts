@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  formatWorkMetrics,
+  recordRunCodeCall,
+  workMetrics,
   applyMakerReport,
   boundaryLabel,
   createLedger,
@@ -67,7 +70,7 @@ test("creates a version 2 ledger and labels its current boundary", () => {
     segment: 1,
     attachment: 1,
     round: 1,
-    usage: { requests: 0, toolCalls: 0, promptTokens: null, completionTokens: null },
+    usage: { requests: 0, toolCalls: 0, promptTokens: null, completionTokens: null, reads: 0, rereads: 0, writes: 0, checkRuns: 0, runCodeCalls: 0 },
   });
   expect(boundaryLabel(ledger)).toBe("s1·a1·r1");
 });
@@ -476,4 +479,38 @@ test("renderStateCard caps objective, report, evidence and failure excerpts", ()
   expect(card).toContain(`PASS (${"E".repeat(159)}…)`);
   expect(card).toContain(`R2 fail ${"F".repeat(199)}…`);
   expect(card).toContain(`Last report (yours, s1·a1·r1): "${"R".repeat(799)}…"`);
+});
+
+test("rereads count only same-hash overlapping ranges read again at a different boundary", () => {
+  let ledger = makeLedger();
+  ledger = recordRead(ledger, { path: "game.js", sha256: "h1", from: 1, to: 80 });
+  // Same round, same range: a conversation-local repeat, not a cross-boundary reread.
+  ledger = recordRead(ledger, { path: "game.js", sha256: "h1", from: 1, to: 80 });
+  expect(workMetrics(ledger)).toMatchObject({ reads: 2, rereads: 0 });
+  ledger = { ...ledger, round: ledger.round + 1 };
+  ledger = recordRead(ledger, { path: "game.js", sha256: "h1", from: 60, to: 120 }); // overlaps 1-80
+  ledger = recordRead(ledger, { path: "game.js", sha256: "h1", from: 200, to: 260 }); // no overlap
+  ledger = recordRead(ledger, { path: "game.js", sha256: "h2", from: 1, to: 80 }); // different hash
+  ledger = recordRead(ledger, { path: "other.js", sha256: "h1", from: 1, to: 80 }); // different path
+  expect(workMetrics(ledger)).toMatchObject({ reads: 6, rereads: 1 });
+});
+
+test("writes count only hash-changing writes, and checks and run_code calls are counted", () => {
+  let ledger = makeLedger();
+  ledger = recordWrite(ledger, { path: "a.txt", text: "one" });
+  ledger = recordWrite(ledger, { path: "a.txt", text: "one" }); // identical content
+  ledger = recordWrite(ledger, { path: "a.txt", text: "two" });
+  ledger = recordCheck(ledger, { id: "browser_entry", outcome: "pass", excerpt: "", fingerprint: null });
+  ledger = recordCheck(ledger, { id: "browser_interaction", outcome: "fail", excerpt: "x", fingerprint: null });
+  ledger = recordRunCodeCall(recordRunCodeCall(ledger));
+  ledger = { ...ledger, usage: { ...ledger.usage, requests: 3, toolCalls: 7 } };
+  expect(workMetrics(ledger)).toEqual({ reads: 0, rereads: 0, writes: 2, checkRuns: 2, runCodeCalls: 2, toolCallsPerRequest: 2.33 });
+  expect(formatWorkMetrics(workMetrics(ledger))).toBe("Metrics: reads 0 (rereads 0) · writes 2 · checks 2 · run_code 2 · tools/request 2.33");
+});
+
+test("ledgers saved before the counters existed read them as zero", () => {
+  const ledger = makeLedger();
+  const legacy = { ...ledger, usage: { requests: 0, toolCalls: 0, promptTokens: null, completionTokens: null } };
+  expect(workMetrics(legacy)).toEqual({ reads: 0, rereads: 0, writes: 0, checkRuns: 0, runCodeCalls: 0, toolCallsPerRequest: 0 });
+  expect(workMetrics(recordRead(legacy, { path: "a", sha256: "h", from: 1, to: 2 })).reads).toBe(1);
 });

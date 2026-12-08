@@ -1,5 +1,5 @@
 import type { HarnessMakerActivityEvent, LocalModelOutput } from "./inkling-maker";
-import type { WorkSegmentFrame } from "./work-session";
+import type { WorkSessionFrame } from "./work-session";
 
 export function createSelectorTranscript(options: {
   sessionId: string;
@@ -32,7 +32,7 @@ export function createSelectorTranscript(options: {
     },
     modelOutput: (output: LocalModelOutput) => send({ type: "selector_model_output", request_id: output.requestId,
       channel: output.channel, text: output.text, model }),
-    workSegment: (frame: WorkSegmentFrame) => send({ ...frame }),
+    workSegment: (frame: WorkSessionFrame) => send({ ...frame }),
     artifact: (entry: string) => status("artifact", entry),
     check: (text: string) => status("check", text),
     progress: (text: string) => status("role", text),

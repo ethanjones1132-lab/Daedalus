@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createLedger, recordBlocker, recordRead, recordWrite, renderStateCard, setSuggestion } from "./work-ledger";
 import { USER_BLOCKING_STOPS } from "./selector-loop";
-import { runWorkSession, type WorkSegmentFrame, type WorkSessionInput } from "./work-session";
+import { runWorkSession, type WorkSegmentFrame, type WorkSessionFrame, type WorkSessionInput } from "./work-session";
 
 function limits(overrides: Partial<WorkSessionInput["limits"]> = {}): WorkSessionInput["limits"] {
   return {
@@ -197,7 +197,7 @@ describe("runWorkSession", () => {
       audience: "review",
       budget: { segmentsLeft: 0, segmentMsLeft: 30_000, sessionMsLeft: 120_000 },
     });
-    expect(capResult.text).toBe(`One segment.\n\n${card}\n\nStop: session_budget`);
+    expect(capResult.text).toBe(`One segment.\n\n${card}\n\nMetrics: reads 1 (rereads 0) · writes 0 · checks 0 · run_code 0 · tools/request 0\n\nStop: session_budget`);
   });
 
   test("exceeding the token limit ends session_budget", async () => {
@@ -479,7 +479,7 @@ describe("runWorkSession", () => {
         ledger: recordBlocker(ledger, { kind: "approval_denied", detail: "The current approval was denied" }),
       }),
       review: async () => JSON.stringify({ decision: "blocked", kind: "approval", needs_user: "Approve the action." }),
-      onFrame: (frame) => frames.push(frame),
+      onFrame: (frame) => { if (frame.type === "work_segment") frames.push(frame); },
       saveLedger: (ledger) => saved.push(ledger),
     }));
     expect(result).toMatchObject({ subtype: "partial", code: "user_blocked" });
@@ -587,7 +587,7 @@ describe("runWorkSession", () => {
     const frames: WorkSegmentFrame[] = [];
     const result = done(await runWorkSession(makeInput({
       limits: limits({ maxSegments: 1 }),
-      onFrame: (frame) => frames.push(frame),
+      onFrame: (frame) => { if (frame.type === "work_segment") frames.push(frame); },
     })));
     expect(result.code).toBe("session_budget");
     expect(frames.map((frame) => frame.phase)).toEqual(["start", "review", "end"]);
@@ -607,5 +607,38 @@ describe("runWorkSession", () => {
     }));
     expect(result).toEqual({ kind: "direct" });
     expect(reviews).toBe(0);
+  });
+});
+
+describe("work metrics", () => {
+  test("one work_metrics frame precedes the end frame and carries the session counters", async () => {
+    const frames: WorkSessionFrame[] = [];
+    const result = done(await runWorkSession(makeInput({
+      limits: limits({ maxSegments: 1 }),
+      runSegment: async ({ ledger }) => ({
+        result: { kind: "done", subtype: "partial", code: "segment_budget", text: "One segment." },
+        ledger: recordRead(recordRead(ledger, { path: "a.js", sha256: "h", from: 1, to: 9 }), { path: "a.js", sha256: "h", from: 10, to: 20 }),
+      }),
+      onFrame: (frame) => { frames.push(frame); },
+    })));
+    expect(result.code).toBe("session_budget");
+    const metricsFrames = frames.filter((frame) => frame.type === "work_metrics");
+    expect(metricsFrames).toHaveLength(1);
+    expect(metricsFrames[0]).toMatchObject({ type: "work_metrics", reads: 2, rereads: 0, writes: 0, segments: 1, code: "session_budget" });
+    const types = frames.map((frame) => frame.type === "work_segment" ? frame.phase : frame.type);
+    expect(types.slice(-2)).toEqual(["work_metrics", "end"]);
+    expect(result.text).toContain("Metrics: reads 2 (rereads 0)");
+  });
+
+  test("a successful session emits metrics but adds no metrics line to the answer", async () => {
+    const frames: WorkSessionFrame[] = [];
+    const result = done(await runWorkSession(makeInput({
+      runSegment: async ({ ledger }) => ({ result: { kind: "done", subtype: "success", text: "Finished." }, ledger }),
+      gate: async () => ({ ok: true }),
+      onFrame: (frame) => { frames.push(frame); },
+    })));
+    expect(result.code).toBe("gate_passed");
+    expect(frames.some((frame) => frame.type === "work_metrics")).toBe(true);
+    expect(result.text).not.toContain("Metrics:");
   });
 });

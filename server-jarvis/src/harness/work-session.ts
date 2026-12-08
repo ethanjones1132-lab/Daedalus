@@ -6,12 +6,15 @@ import {
 } from "./segment-review";
 import { USER_BLOCKING_STOPS, type SelectorLoopResult } from "./selector-loop";
 import {
+  formatWorkMetrics,
   ledgerProgress,
   recordBlocker,
   renderStateCard,
   setRefusal,
   type StateCardBudget,
   type WorkLedger,
+  type WorkMetrics,
+  workMetrics,
 } from "./work-ledger";
 import type { WorkSessionLimits } from "./work-session-limits";
 
@@ -26,6 +29,15 @@ export interface WorkSegmentFrame {
   session_ms_left: number;
 }
 
+/** Emitted once per work session, before the final `end` frame. */
+export interface WorkMetricsFrame extends WorkMetrics {
+  type: "work_metrics";
+  segments: number;
+  code: WorkSessionCode;
+}
+
+export type WorkSessionFrame = WorkSegmentFrame | WorkMetricsFrame;
+
 export interface WorkSessionInput {
   ledger: WorkLedger;
   limits: WorkSessionLimits;
@@ -35,7 +47,7 @@ export interface WorkSessionInput {
   review(input: { card: string; gate: string; segment: number; deadlineAt: number; signal: AbortSignal }): Promise<string>;
   gate(ledger: WorkLedger): Promise<ReviewGate>;
   saveLedger(ledger: WorkLedger): void;
-  onFrame?(frame: WorkSegmentFrame): Promise<void> | void;
+  onFrame?(frame: WorkSessionFrame): Promise<void> | void;
   superseded?(): boolean;
 }
 
@@ -113,7 +125,10 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
     saveSegment(subtype);
     const budget = sessionBudget(input, segmentsRun, sessionMsLeft());
     const card = subtype === "partial" ? renderStateCard(ledger, { audience: "review", budget }) : "";
-    const text = [lastText, card, `Stop: ${code}`].filter((part) => part.length > 0).join("\n\n");
+    const metrics = workMetrics(ledger);
+    const metricsLine = subtype === "partial" ? formatWorkMetrics(metrics) : "";
+    const text = [lastText, card, metricsLine, `Stop: ${code}`].filter((part) => part.length > 0).join("\n\n");
+    await input.onFrame?.({ type: "work_metrics", ...metrics, segments: segmentsRun, code });
     await input.onFrame?.({ type: "work_segment", segment: currentSegment, phase: "end", reason: code, session_ms_left: sessionMsLeft() });
     return { kind: "done", subtype, code, text, ledger };
   };

@@ -77,7 +77,31 @@ export interface WorkLedger {
   segment: number;
   attachment: number;
   round: number;
-  usage: { requests: number; toolCalls: number; promptTokens: number | null; completionTokens: number | null };
+  usage: LedgerUsage;
+}
+
+/** Counters persist with the ledger. The optional ones are absent on ledgers saved before they existed; read them as 0. */
+export interface LedgerUsage {
+  requests: number;
+  toolCalls: number;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  reads?: number;
+  /** Reads of an already-seen range at the same hash, made at a different boundary. */
+  rereads?: number;
+  /** Writes that changed the file's hash. */
+  writes?: number;
+  checkRuns?: number;
+  runCodeCalls?: number;
+}
+
+export interface WorkMetrics {
+  reads: number;
+  rereads: number;
+  writes: number;
+  checkRuns: number;
+  runCodeCalls: number;
+  toolCallsPerRequest: number;
 }
 
 export interface StateCardBudget {
@@ -182,7 +206,7 @@ export function createLedger(input: { workId: string; sessionId: string; objecti
     segment: 1,
     attachment: 1,
     round: 1,
-    usage: { requests: 0, toolCalls: 0, promptTokens: null, completionTokens: null },
+    usage: { requests: 0, toolCalls: 0, promptTokens: null, completionTokens: null, reads: 0, rereads: 0, writes: 0, checkRuns: 0, runCodeCalls: 0 },
   };
 }
 
@@ -208,6 +232,10 @@ export function recordRead(ledger: WorkLedger, input: { path: string; sha256: st
   const next = cloneLedger(ledger);
   const file = ensureFile(next, input.path, input.sha256);
   const range = { from: input.from, to: input.to, sha256: input.sha256, boundary: boundaryLabel(ledger) };
+  const reread = file.seen.some((seen) => seen.sha256 === range.sha256 && seen.boundary !== range.boundary
+    && seen.from <= range.to && range.from <= seen.to);
+  next.usage.reads = (next.usage.reads ?? 0) + 1;
+  if (reread) next.usage.rereads = (next.usage.rereads ?? 0) + 1;
   const duplicate = file.seen.findIndex((seen) => seen.from === range.from && seen.to === range.to && seen.sha256 === range.sha256);
   if (duplicate >= 0) file.seen[duplicate] = range;
   else file.seen.push(range);
@@ -217,7 +245,9 @@ export function recordRead(ledger: WorkLedger, input: { path: string; sha256: st
 export function recordWrite(ledger: WorkLedger, input: LedgerFileInput): WorkLedger {
   const next = cloneLedger(ledger);
   const { text, hash } = describeFile(input);
+  const known = next.files.some((candidate) => candidate.path === input.path);
   const file = ensureFile(next, input.path, hash);
+  if (!known || file.sha256 !== hash) next.usage.writes = (next.usage.writes ?? 0) + 1;
   if (file.sha256 !== hash) file.seen = file.seen.filter((range) => range.sha256 === hash);
   file.lines = editorLineCount(text);
   file.sha256 = hash;
@@ -243,7 +273,30 @@ export function recordFailedAttempt(ledger: WorkLedger, input: Omit<FailedAttemp
 export function recordCheck(ledger: WorkLedger, check: Omit<LedgerCheck, "boundary">): WorkLedger {
   const next = cloneLedger(ledger);
   next.checks.push({ ...check, boundary: boundaryLabel(ledger) });
+  next.usage.checkRuns = (next.usage.checkRuns ?? 0) + 1;
   return next;
+}
+
+export function recordRunCodeCall(ledger: WorkLedger): WorkLedger {
+  const next = cloneLedger(ledger);
+  next.usage.runCodeCalls = (next.usage.runCodeCalls ?? 0) + 1;
+  return next;
+}
+
+export function workMetrics(ledger: WorkLedger): WorkMetrics {
+  const usage = ledger.usage;
+  return {
+    reads: usage.reads ?? 0,
+    rereads: usage.rereads ?? 0,
+    writes: usage.writes ?? 0,
+    checkRuns: usage.checkRuns ?? 0,
+    runCodeCalls: usage.runCodeCalls ?? 0,
+    toolCallsPerRequest: Math.round((usage.toolCalls / Math.max(1, usage.requests)) * 100) / 100,
+  };
+}
+
+export function formatWorkMetrics(metrics: WorkMetrics): string {
+  return `Metrics: reads ${metrics.reads} (rereads ${metrics.rereads}) · writes ${metrics.writes} · checks ${metrics.checkRuns} · run_code ${metrics.runCodeCalls} · tools/request ${metrics.toolCallsPerRequest}`;
 }
 
 export function recordBlocker(ledger: WorkLedger, blocker: Omit<LedgerBlocker, "boundary">): WorkLedger {
