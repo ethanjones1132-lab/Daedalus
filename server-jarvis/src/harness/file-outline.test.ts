@@ -650,6 +650,48 @@ test("round 2 Ruby keeps return guards and shift assignments as modifiers", () =
   expect(outlineFile("guard.rb", source).map(({ label }) => label)).toEqual(["class A", "A.foo", "class B", "B.bar"]);
 });
 
+test.each([
+  "x = if a then 1 else 2 end",
+  "if a then 1 else 2 end",
+  "items.each do |x| p x end",
+  "items.each do |x| p x; end",
+])("round 3 Ruby closes an inline block in a method: %s", (statement) => {
+  const source = [
+    "class A", "  def foo", "    " + statement, "  end", "  def baz", "  end", "end",
+    "class B", "  def bar", "  end", "end",
+  ].join("\n");
+  expect(outlineFile("inline.rb", source).map(({ label }) => label)).toEqual([
+    "class A", "A.foo", "A.baz", "class B", "B.bar",
+  ]);
+});
+
+test("round 3 Ruby counts the semicolon before an inline method's end once", () => {
+  const source = [
+    "class A", "  def f; 1; end", "  def baz", "  end", "end",
+    "class B", "  def bar", "  end", "end",
+  ].join("\n");
+  expect(outlineFile("methods.rb", source).map(({ label }) => label)).toEqual([
+    "class A", "A.f", "A.baz", "class B", "B.bar",
+  ]);
+});
+
+test.each(["class", "module"])("round 3 Ruby closes an inline %s before the next class", (keyword) => {
+  const source = [keyword + " A; end", "  preload", "class B", "  def bar", "  end", "end"].join("\n");
+  expect(outlineFile("containers.rb", source).map(({ label }) => label)).toEqual([keyword + " A", "class B", "B.bar"]);
+});
+
+test("round 3 Ruby leaves strings, comments, symbols and method names outside the end count", () => {
+  const source = [
+    "class A", "  def foo",
+    '    if a then p("end", \'end\', \x60echo end\x60, :end, item.end) # end',
+    "    end", "  end", "  def baz", "  end", "end",
+    "class B", "  def bar", "  end", "end",
+  ].join("\n");
+  expect(outlineFile("inline.rb", source).map(({ label }) => label)).toEqual([
+    "class A", "A.foo", "A.baz", "class B", "B.bar",
+  ]);
+});
+
 test("round 2 JS recovers from a backtick in a regular expression", () => {
   const source = ["const re = /\x60/;", "function first() {}", "export function second() {}"].join("\n");
   expect(outlineFile("regex.ts", source)).toEqual([

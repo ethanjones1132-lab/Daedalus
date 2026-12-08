@@ -756,12 +756,22 @@ function cFunctionAnchor(code: ScannedLine[], index: number): OutlineAnchor | un
   return { label: owner ? owner + "." + name : "function " + name, from };
 }
 
+function rubyBlockCode(line: string): string {
+  return line.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60/g, '""');
+}
+
+function rubyInlineEndCount(line: string): number {
+  // Symbols and method calls can use the same spelling as the keyword.
+  return line.match(/(?<![\w.:@$])end\b(?![:!?=])/g)?.length ?? 0;
+}
+
 function rubyAnchors(lines: string[]): OutlineAnchor[] {
   const code = scanCode(lines, "hash");
-  const blockStart = /^\s*(?:class|module|def|if|unless|case|while|until|begin|for)\b|\bdo(?:\s*\|[^|]*\|)?\s*$/;
+  const blockStart = /^\s*(?:class|module|def|if|unless|case|while|until|begin|for)\b/;
   // Comparisons and shifts do not start an assignment expression.
   const blockExpression = /(?:(?<![=!<>])=(?!=|>)|\()\s*(?:if|unless|case|while|until|begin)\b/;
   const returnedBlock = /(?<![\w.:@$])return\s+(if|unless|while|until|case|begin)\b/;
+  const doBlock = /(?<![\w.:@$])do(?=[\s|;]|$)/;
   const anchors: OutlineAnchor[] = [];
   const containers: Array<{ name: string; index: number; end: number; memberIndent?: number }> = [];
 
@@ -771,6 +781,8 @@ function rubyAnchors(lines: string[]): OutlineAnchor[] {
     const containerMatch = line.match(/^(class|module)\s+([A-Za-z_][\w:]*)/);
     const methodMatch = line.match(/^def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)/);
     if (containerMatch) {
+      anchors.push({ label: containerMatch[1] + " " + containerMatch[2], from: index + 1 });
+      if (rubyInlineEndCount(rubyBlockCode(line.slice(containerMatch[0].length))) > 0) continue;
       let end = code.length;
       let depth = 1;
       let memberIndent: number | undefined;
@@ -778,31 +790,38 @@ function rubyAnchors(lines: string[]): OutlineAnchor[] {
         if (!code[body].code.trim()) continue;
         const bodyIndent = code[body].indent;
         if (depth === 1 && bodyIndent > indent) memberIndent = memberIndent === undefined ? bodyIndent : Math.min(memberIndent, bodyIndent);
-        const line = code[body].code.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
-        let starts = blockStart.test(line) || blockExpression.test(line);
-        if (!starts) {
+        const line = rubyBlockCode(code[body].code);
+        let opener = line.match(blockStart) ?? line.match(blockExpression);
+        if (!opener) {
           const returned = line.match(returnedBlock);
           if (returned) {
             // A bare return can also have a trailing modifier. Check for a body.
             const next = nextCodeIndex(code, body);
             const following = next === undefined ? undefined : code[next];
-            starts = returned[1] === "case" || returned[1] === "begin" || (
+            const tail = line.slice((returned.index ?? 0) + returned[0].length);
+            const hasBody = returned[1] === "case" || returned[1] === "begin" || rubyInlineEndCount(tail) > 0 || (
               following !== undefined && (
                 following.indent > bodyIndent
                 || (following.indent === bodyIndent && /^\s*(?:else|elsif|end)\b/.test(following.code))
               )
             );
+            if (hasBody) opener = returned;
           }
         }
-        const ends = [...line.matchAll(/(?:^|;)\s*end\b/g)].length;
-        depth += (starts ? 1 : 0) - ends;
+        opener ??= line.match(doBlock);
+        if (opener) {
+          const afterOpener = (opener.index ?? 0) + opener[0].length;
+          const earlierEnds = line.slice(0, afterOpener).match(/(?:^|;)\s*end\b/g)?.length ?? 0;
+          depth += 1 - earlierEnds - rubyInlineEndCount(line.slice(afterOpener));
+        } else {
+          depth -= line.match(/(?:^|;)\s*end\b/g)?.length ?? 0;
+        }
         if (depth <= 0) {
           end = body + 1;
           break;
         }
       }
       containers.push({ name: containerMatch[2].split("::").at(-1)!, index, end, memberIndent });
-      anchors.push({ label: `${containerMatch[1]} ${containerMatch[2]}`, from: index + 1 });
     } else if (methodMatch) {
       anchors.push({ label: `def ${methodMatch[1]}`, from: index + 1 });
     }
