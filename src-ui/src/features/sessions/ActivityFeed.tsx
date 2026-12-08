@@ -226,6 +226,7 @@ function ActivityRow({ item, isStreaming }: { item: Exclude<ActivityItem, { kind
       : item.phase === 'review'
         ? item.next ? `Next (model): ${item.next}` : `Model accepted: ${item.reason ?? 'continue'}`
         : item.reason === 'gate_passed' ? 'Done' : `Stopped: ${item.reason ?? 'unknown'}`;
+    const needsUser = item.needsUser ? `Needs you (model's words): ${item.needsUser}` : undefined;
     return (
       <div
         data-activity-item="true"
@@ -239,6 +240,7 @@ function ActivityRow({ item, isStreaming }: { item: Exclude<ActivityItem, { kind
       >
         {item.phase === 'start' && <span aria-hidden="true" className="h-px flex-1 bg-line" />}
         <span>{text}</span>
+        {needsUser && <span>{needsUser}</span>}
         {item.phase === 'start' && <span aria-hidden="true" className="h-px flex-1 bg-line" />}
         {time && <span className="shrink-0 text-[9px] text-ink-4">{time}</span>}
       </div>

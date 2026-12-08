@@ -183,14 +183,20 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
     let mutationChanged = false;
     let mutationPath: string | undefined;
     let mutationErrorCode: string | undefined;
+    let nestedReadRanges: HarnessMakerFileReadRange[] = [];
     const runCode = createRunCodeTool({
       available,
-      helpers: input.helperLibrary?.(projectRoot),
+      helpers: readOnly ? undefined : input.helperLibrary?.(projectRoot),
       wallDeadlineAt: input.wallDeadlineAt,
       invoke: async (name, args) => {
         const wrapped = wrappedByName.get(name);
         if (!wrapped) return { ok: false, output: `${name} is not available to this maker.` };
         const result = await wrapped.execute(args);
+        if (result.ok && name === "read_file" && result.path && result.range) {
+          nestedReadRanges.push({ path: result.path, ...result.range });
+        } else if (result.ok && name === "read_bundle" && result.ranges) {
+          nestedReadRanges.push(...result.ranges);
+        }
         if (MUTATING_PROJECT_TOOLS.has(name) || name === "run_sensors") {
           mutationAttempted = true;
           mutationChanged ||= result.changed === true;
@@ -212,6 +218,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
         mutationChanged = false;
         mutationPath = undefined;
         mutationErrorCode = undefined;
+        nestedReadRanges = [];
         const result = await runCode.execute(args);
         return {
           ok: result.ok,
@@ -219,6 +226,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
           ...(mutationAttempted ? { changed: mutationChanged } : {}),
           ...(mutationPath ? { path: mutationPath } : {}),
           ...(!result.ok && mutationErrorCode ? { errorCode: mutationErrorCode } : {}),
+          ...(nestedReadRanges.length > 0 ? { ranges: nestedReadRanges } : {}),
         };
       },
     });

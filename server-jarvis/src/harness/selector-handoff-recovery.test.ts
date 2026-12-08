@@ -524,6 +524,7 @@ test("a resumed turn starts from the ledger, not from a concatenated message", a
   let ledger = createLedger({ workId: "work-context", sessionId: "session-context", objective, workspace });
   ledger = recordWrite(ledger, { path: "index.html", text: content });
   let snapshot = "";
+  const stop = new AbortController();
 
   await runChatHarnessSelector({
     workspace,
@@ -532,7 +533,7 @@ test("a resumed turn starts from the ledger, not from a concatenated message", a
     baseUrl: "http://127.0.0.1:1/v1",
     model: "fixture",
     deadlineAt: Date.now() + 600_000,
-    signal: new AbortController().signal,
+    signal: stop.signal,
     files: {
       has: (relativePath) => relativePath === "index.html",
       read: (relativePath) => relativePath === "index.html" ? content : undefined,
@@ -541,9 +542,10 @@ test("a resumed turn starts from the ledger, not from a concatenated message", a
     ledger,
     fetch: (async (_url, init) => {
       snapshot = JSON.parse(String(init?.body)).messages.at(-1).content;
-      return Response.json({ choices: [{ message: { content: '{"choice":"answer"}' } }] });
+      stop.abort();
+      return Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] });
     }) as typeof fetch,
-    runMaker: async () => { throw new Error("answer choice should not start a maker"); },
+    runMaker: async () => { throw new Error("the snapshot is captured before any maker starts"); },
     sensors: async () => ({ sensors: [], counter_vector: {} }),
     handoff: { workId: "work-context", objective, model: "fixture", startedAt: new Date().toISOString(), dbPath: dbPath() },
   });
@@ -553,6 +555,9 @@ test("a resumed turn starts from the ledger, not from a concatenated message", a
   expect(snapshot).toContain("Resume note: continue");
   expect(snapshot).not.toContain("Continue the unfinished objective");
   expect(snapshot).not.toContain("Resume note: Build a browser");
+  // A resumed ledger never offers a direct answer: the session must not fall out into the Direct loop.
+  expect(snapshot).toMatch(/Eligible choices: [^\n]*request_complete/u);
+  expect(snapshot).not.toMatch(/Eligible choices: [^\n]*\banswer\b/u);
 });
 
 test("long resume notes stay on one line inside both state card limits", async () => {

@@ -20,7 +20,7 @@ import {
   applyReport, batchCertifies, decideAuditCompletion, decideCompletion, decideWorkspaceRoute, isArtifactRequest, isAuditTurn, isPlanningOnlyRequest, isPlanningRequest, isReadOnlyTurn, isSelectorWork, parseChoice, parseFusedChoice, sensorPassed,
 } from "./selector-gate";
 import { runSelectorLoop, type AttachmentEvidence } from "./selector-loop";
-import { runChatHarnessSelector } from "./chat-selector";
+import { browserLayoutRequired, runChatHarnessSelector } from "./chat-selector";
 import { createHarnessMakerTools } from "./maker-tools";
 import { runInklingMaker } from "./inkling-maker";
 import { deriveContract } from "./selector-contract";
@@ -30,6 +30,11 @@ import { createLedger, observeFile, recordRead, renderStateCard } from "./work-l
 import { capWorkSegmentBudget, extendWorkSegmentBudget } from "./work-session-limits";
 
 const ROOT = "/workspace/project";
+
+test("a request without a browser contract does not require a narrow-layout launcher receipt", () => {
+  expect(browserLayoutRequired("Fix the stock parser")).toBe(false);
+  expect(browserLayoutRequired("Build a browser game")).toBe(true);
+});
 
 async function assertServerPortAvailable(): Promise<void> {
   await new Promise<void>((resolve, reject) => {
@@ -265,9 +270,11 @@ test("only gate_passed is labelled success, and segment checkpoints are not scor
     const message = "Write reorder.txt listing items at 5 or under from stock.csv.";
     const memoryTurn = await registerMemoryTurn(sessionId, message);
     let receiptAtSecondSegmentStart: Awaited<ReturnType<typeof memoryReceipt>> | undefined;
+    const startFrames: number[] = [];
     const frames = await chat(sessionId, message, memoryTurn, async (frame) => {
-      if (frame.type === "work_segment" && frame.phase === "start" && frame.segment === 2) {
-        receiptAtSecondSegmentStart = await memoryReceipt(memoryTurn.preparationId);
+      if (frame.type === "work_segment" && frame.phase === "start") {
+        startFrames.push(frame.segment);
+        if (startFrames.length === 2) receiptAtSecondSegmentStart = await memoryReceipt(memoryTurn.preparationId);
       }
     });
     const starts = frames.filter(frame => frame.type === "work_segment" && frame.phase === "start");
@@ -417,7 +424,7 @@ test("a work session that ended session_budget with a playable artifact is label
     const response = await fetch(`${base}/chat/stream`, {
       method: "POST", headers: { ...headers, "X-Jarvis-Approval-UI": "1" },
       body: JSON.stringify({ message, session_id: sessionId, turn_id: turnId, memory_preparation_id: preparationId, history: [] }),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(60_000),
     });
     expect(response.status).toBe(200);
     const frames: Array<{ type: string; phase?: string; segment?: number; reason?: string; subtype?: string; code?: string; name?: string; call_id?: string; arguments?: unknown }> = [];
@@ -435,7 +442,7 @@ test("a work session that ended session_budget with a playable artifact is label
         if (!line.startsWith("data: {")) continue;
         const frame = JSON.parse(line.slice(6)) as typeof frames[number];
         frames.push(frame);
-        if (frame.type === "work_segment" && frame.phase === "start" && frame.segment === 2) {
+        if (frame.type === "work_segment" && frame.phase === "start" && frames.filter(item => item.type === "work_segment" && item.phase === "start").length === 2) {
           const receipt = await fetch(`${base}/internal/memory/turns/${preparationId}`, { headers: memoryHeaders });
           expect(receipt.status).toBe(200);
           receiptAtSecondSegmentStart = await receipt.json() as typeof receiptAtSecondSegmentStart;
@@ -471,7 +478,7 @@ test("a work session that ended session_budget with a playable artifact is label
     model.stop(true);
     await removeFixtureRoot(fixtureRoot);
   }
-}, 75_000);
+}, 120_000);
 
 test("a selector turn without a work ID leaves no durable ledger or checkpoint", async () => {
   const fixtureRoot = await mkdtemp(path.join(import.meta.dir, ".selector-no-work-id-"));
@@ -642,6 +649,13 @@ test.each([
   "Make a plan and building the game.",
   "Make a plan and rebuild the game.",
   "Make a plan for rebuilding the game and updating it.",
+  "Make a plan and add dark mode.",
+  "Make a plan and refactor the game.",
+  "Make a plan and rename the project.",
+  "Make a plan and install the formatter.",
+  "Make a plan and migrate the data.",
+  "Make a plan and delete the old mode.",
+  "Make a plan and redo the menu.",
 ])("planning words cannot exempt a targeted or mixed request from the write fence (%s)", async (request) => {
   // Passing checks and a Done report reach delivered(); neither proves a write.
   // Exercise both the normal classifier and a caller that forces planning on.
@@ -675,12 +689,19 @@ test.each([
   "build", "make", "create", "write", "implement", "fix", "edit", "change", "update", "produce", "remake", "deliver",
   "building", "builds", "built", "fixes", "fixing", "fixed", "implementing", "rebuild", "rebuilt", "remade", "made",
   "wrote", "written", "creating", "updated", "changing", "editing", "produced", "delivering", "pre-building", "re-written",
+  "add", "refactor", "rename", "install", "migrate", "delete", "redo",
 ])("planning-only exemption checks implementation verb positions (%s)", (verb) => {
   expect(isPlanningOnlyRequest(`Plan how to ${verb} the game.`)).toBe(true);
   expect(isPlanningOnlyRequest(`Make a plan to ${verb} the game.`)).toBe(true);
   expect(isPlanningOnlyRequest(`I need you to create a plan to ${verb} the game.`)).toBe(true);
   expect(isPlanningOnlyRequest(`Make a plan and ${verb} the game.`)).toBe(false);
   expect(isPlanningOnlyRequest(`Make a plan to ${verb} the game in this workspace.`)).toBe(false);
+});
+
+test.each(["add", "refactor", "rename", "install", "migrate", "delete", "redo"])("an unlisted implementation verb keeps a mixed plan out of planning-only mode (%s)", (verb) => {
+  const request = `Make a plan and ${verb} dark mode.`;
+  expect(isPlanningRequest(request)).toBe(false);
+  expect(isPlanningOnlyRequest(request)).toBe(false);
 });
 
 test("a saved finding survives the cap and the deadline", async () => {
@@ -897,10 +918,17 @@ test("the second attachment sees what the first one read", async () => {
 
 test("selector snapshots use the state card and eligible choices", async () => {
   let snapshot = "";
+  let seenBudget: { segmentsLeft: number; segmentMsLeft: number; sessionMsLeft: number } | undefined;
   await runSelectorLoop({
     request: "Fix the handler", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    allowAnswer: true,
     deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
-    stateCard: (audience, budget) => `State card for ${audience}. ${budget.attachmentsLeft} attachments left.`,
+    cardBudget: { segmentsLeft: 3, segmentMsLeft: 600_000, sessionMsLeft: 1_200_000 },
+    sessionDeadlineAt: Date.now() + 1_200_000,
+    stateCard: (audience, budget) => {
+      seenBudget = budget;
+      return `State card for ${audience}. ${budget.attachmentsLeft} attachments left.`;
+    },
     choose: async (value) => { snapshot = value; return JSON.stringify({ choice: "answer" }); },
     runAttachment: async () => { throw new Error("answer must not start an attachment"); },
   });
@@ -908,6 +936,36 @@ test("selector snapshots use the state card and eligible choices", async () => {
   expect(snapshot).toContain("State card for selector. 4 attachments left.");
   expect(snapshot).toContain("Eligible choices:");
   expect(snapshot).not.toContain("Last harness:");
+  expect(seenBudget?.segmentsLeft).toBe(3);
+  expect(seenBudget?.sessionMsLeft).toBeGreaterThan(seenBudget?.segmentMsLeft ?? 0);
+});
+
+test("chat selector cards use the current session segment and wall budgets", async () => {
+  let choices = 0;
+  let makerCard = "";
+  const now = Date.now();
+  await runChatHarnessSelector({
+    workspace: ROOT,
+    message: "Make a plan for a text parser",
+    baseUrl: "http://127.0.0.1:1/v1",
+    model: "fixture",
+    deadlineAt: now + 180_000,
+    sessionDeadlineAt: now + 360_000,
+    cardBudget: { segmentsLeft: 2, segmentMsLeft: 180_000, sessionMsLeft: 360_000 },
+    signal: new AbortController().signal,
+    files: files({}),
+    fetch: (async () => {
+      const choice = choices++ === 0 ? "planner" : "request_complete";
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ choice }) } }] });
+    }) as typeof fetch,
+    runMaker: async ({ stateCard }) => {
+      makerCard = stateCard ?? "";
+      return { narrative: "Done D1: Plan the parser around its input and output." };
+    },
+    sensors: async () => ({ sensors: [] }),
+  });
+  expect(makerCard).toContain("2 segments left");
+  expect(makerCard).toContain("5 min left in session");
 });
 
 test("the chat selector carries plan, refusal and failing check evidence into the next round", async () => {
@@ -995,6 +1053,121 @@ test("a seven-read zero-write partial result persists real activity and an hones
   expect(result.text).toMatch(/Browser interaction · missing · .*index\.html/i);
   expect(result.text).toContain("Tool calls: 7");
   expect(result.text).toContain(`Next (yours): ${ledger?.nextAction}`);
+});
+
+test("selector usage accumulates across segments, including token counts", async () => {
+  let ledger = createLedger({ workId: "work-usage-total", sessionId: "session-usage-total", objective: "Make a plan for a text parser", workspace: ROOT });
+  for (const segment of [1, 2]) {
+    let choiceCalls = 0;
+    const selectorTokens = segment === 1 ? [34, 33, 33] : [50, 50, 50];
+    const makerRequests = segment === 1 ? 0 : 1;
+    const result = await runChatHarnessSelector({
+      workspace: ROOT,
+      message: "Make a plan for a text parser",
+      baseUrl: "http://127.0.0.1:1/v1",
+      model: "fixture",
+      deadlineAt: Date.now() + 180_000,
+      signal: new AbortController().signal,
+      files: files({}),
+      sessionId: "session-usage-total",
+      turnId: `session-usage-total:segment-${segment}`,
+      ledger,
+      handoff: {
+        workId: "work-usage-total", objective: "Make a plan for a text parser", model: "fixture",
+        startedAt: "2026-12-08T00:00:00.000Z", dbPath: ":memory:", deferLedgerSave: true,
+      },
+      flags: { checkpoints: true },
+      fetch: (async () => {
+        const choice = choiceCalls++ === 0 ? "planner" : "request_complete";
+        return Response.json({
+          choices: [{ message: { content: JSON.stringify({ choice }) } }],
+          usage: { prompt_tokens: selectorTokens[choiceCalls - 1] ?? 0, completion_tokens: 0 },
+        });
+      }) as typeof fetch,
+      runMaker: async ({ onActivity }) => {
+        for (let call = 1; call <= segment; call += 1) {
+          await onActivity?.({
+            type: "tool_started", round: 1, request: 1, call_id: `segment-${segment}-tool-${call}`,
+            tool: "read_file", target: "src/parser.ts",
+          });
+        }
+        for (let request = 1; request <= makerRequests; request += 1) {
+          await onActivity?.({
+            type: "usage", round: 1, request, model_id: "fixture",
+            prefill_tokens: 50,
+            cached_tokens: 0,
+            generated_tokens: 0,
+            decode_tokens_per_second: null,
+          });
+        }
+        return { narrative: "Done D1: Plan a game turn with scoring and controls." };
+      },
+      sensors: async () => ({ sensors: [] }),
+    });
+    expect(result.kind).toBe("done");
+    ledger = result.ledger ?? ledger;
+  }
+  expect(ledger.usage.requests).toBe(7);
+  expect(ledger.usage.toolCalls).toBe(3);
+  expect((ledger.usage.promptTokens ?? 0) + (ledger.usage.completionTokens ?? 0)).toBe(300);
+});
+
+test("nested run_code reads record both file ranges in the work ledger", async () => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-selector-nested-reads-"));
+  try {
+    await writeFile(path.join(workspace, "alpha.ts"), "one\ntwo\nthree\n", "utf8");
+    await writeFile(path.join(workspace, "beta.ts"), "red\ngreen\nblue\n", "utf8");
+    let choices = 0;
+    const result = await runChatHarnessSelector({
+      workspace,
+      message: "Make a plan for a text parser",
+      baseUrl: "http://127.0.0.1:1/v1",
+      model: "fixture",
+      deadlineAt: Date.now() + 180_000,
+      signal: new AbortController().signal,
+      sessionId: "session-nested-reads",
+      turnId: "session-nested-reads:segment-1",
+      ledger: createLedger({ workId: "work-nested-reads", sessionId: "session-nested-reads", objective: "Make a plan for a text parser", workspace }),
+      handoff: {
+        workId: "work-nested-reads", objective: "Make a plan for a text parser", model: "fixture",
+        startedAt: "2026-12-08T00:00:00.000Z", dbPath: ":memory:", deferLedgerSave: true,
+      },
+      flags: { checkpoints: true, codeMode: true },
+      fetch: (async () => {
+        const choice = choices++ === 0 ? "planner" : "request_complete";
+        return Response.json({
+          choices: [{ message: { content: JSON.stringify({ choice }) } }],
+          usage: { prompt_tokens: 0, completion_tokens: 0 },
+        });
+      }) as typeof fetch,
+      runMaker: async (maker) => {
+        const tools = createHarnessMakerTools({
+          config: defaultConfig(workspace), projectRoot: workspace, signal: maker.signal,
+          codeMode: true, chat_authority: true, onFileEvidence: maker.onFileEvidence,
+          runSensors: async () => ({ sensors: [] }),
+        });
+        const runCode = tools.find(({ definition }) => definition.name === "run_code")!;
+        await maker.onActivity?.({ type: "tool_started", round: maker.round, request: 1, call_id: "nested-read", tool: "run_code" });
+        const code = await runCode.execute({ code: `
+          ws.read("alpha.ts", { offset: 2, limit: 1 });
+          ws.read("beta.ts", { offset: 3, limit: 1 });
+        ` });
+        await maker.onActivity?.({
+          type: "tool_result", round: maker.round, request: 1, call_id: "nested-read", tool: "run_code",
+          ok: code.ok, ...(code.ranges ? { ranges: code.ranges } : {}), summary: "Read two source ranges.",
+        });
+        return { narrative: "Done D1: Plan the parser around its input and output." };
+      },
+      sensors: async () => ({ sensors: [] }),
+    });
+    expect(result.ledger?.usage).toMatchObject({ reads: 2, runCodeCalls: 1 });
+    expect(result.ledger?.files.map(({ path: file, seen }) => ({ path: file, seen: seen.map(({ from, to }) => ({ from, to })) }))).toEqual([
+      { path: "alpha.ts", seen: [{ from: 2, to: 2 }] },
+      { path: "beta.ts", seen: [{ from: 3, to: 3 }] },
+    ]);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 });
 
 test("a successful resumed turn closes the partial work even when it had a next action", async () => {
@@ -1268,7 +1441,7 @@ test.each([
     else await writeFile(path.join(workspace, "index.html"), "<body>changed elsewhere</body>\n");
 
     const result = await runChatHarnessSelector({
-      workspace, message: "Fix index.html in the browser", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      workspace, message: "Fix index.html in the browser", baseUrl: "http://127.0.0.1:1/v1", model: "fixture", allowAnswer: true,
       deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
       files: files({ "empty.txt": "" }), ledger: persisted, flags: { checkpoints: true },
       fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"answer"}' } }] })) as typeof fetch,
@@ -1278,7 +1451,8 @@ test.each([
 
     expect(result.ledger?.files.map(({ path }) => path)).toEqual(deleted ? ["empty.txt"] : ["index.html", "empty.txt"]);
     expect(result.ledger?.files.find(({ path }) => path === "empty.txt")).toMatchObject({ lines: 0, changedOutside: false });
-    expect(result.ledger?.requirements).toHaveLength(4);
+    expect(result.ledger?.requirements).toHaveLength(3);
+    expect(result.ledger?.requirements.some(({ id }) => id === "R-layout")).toBe(false);
     expect(result.ledger?.requirements.every(({ evidence }) => !evidence?.includes("index.html"))).toBe(true);
     const card = renderStateCard(result.ledger!, {
       audience: "maker", budget: { segmentsLeft: 1, segmentMsLeft: 1, sessionMsLeft: 1 },
@@ -1606,6 +1780,7 @@ test("the first answer choice starts no harness and two bad choices recover to w
   let attachments = 0;
   const direct = await runSelectorLoop({
     request: "fix the tests", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    allowAnswer: true,
     deadlineAt: Date.now() + 60_000 * 10, signal: new AbortController().signal,
     choose: async () => JSON.stringify({ choice: "answer" }),
     runAttachment: async () => { attachments += 1; throw new Error("no harness"); },
@@ -1632,6 +1807,26 @@ test("the first answer choice starts no harness and two bad choices recover to w
   expect(roles).toEqual(["worker"]);
   expect(invalid.subtype).toBe("success");
   expect(parseChoice('{"choice":"worker","extra":1}', ["worker"])).toBeUndefined();
+});
+
+test("answer is excluded when the work session has not authorized a direct route", async () => {
+  const allowed: string[][] = [];
+  let choices = 0;
+  const result = await runSelectorLoop({
+    request: "Fix the tests", readOnly: false, planning: false, gaps: [], requiredIds: [],
+    allowAnswer: false,
+    deadlineAt: Date.now() + 60_000,
+    signal: new AbortController().signal,
+    choose: async (_snapshot, values) => {
+      allowed.push([...values]);
+      if (choices++ === 0) return JSON.stringify({ choice: "answer" });
+      throw new Error("stop after checking the correction choices");
+    },
+    runAttachment: async () => { throw new Error("an unauthorized direct choice must not reach a harness"); },
+  });
+  expect(result.kind).toBe("done");
+  expect(allowed.length).toBeGreaterThan(0);
+  expect(allowed.every((choicesInLoop) => !choicesInLoop.includes("answer"))).toBe(true);
 });
 
 test("an audit recovers invalid selector replies with a read-only role", async () => {

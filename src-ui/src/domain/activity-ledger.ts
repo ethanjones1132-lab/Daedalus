@@ -45,7 +45,7 @@ type ActivityItemValue =
     }
   | { kind: 'directive'; id: string; stage?: string; directive: ConductorDirectiveView }
   | { kind: 'diagnostic'; id: string; text: string }
-  | { kind: 'work_segment'; id: string; segment: number; phase: 'start' | 'review' | 'end'; reason?: string; next?: string }
+  | { kind: 'work_segment'; id: string; segment: number; phase: 'start' | 'review' | 'end'; reason?: string; next?: string; needsUser?: string }
   | { kind: 'model_output'; id: string; requestId: string; channel: 'reasoning' | 'response'; text: string; model?: string }
   | { kind: 'terminal'; id: string; outcome: ActivityTerminalOutcome };
 
@@ -76,7 +76,7 @@ export type ActivityLedgerEvent =
     } & ActivityEventMetadata
   | ({ kind: 'directive'; key: string; directive: ConductorDirectiveView; stage?: string } & ActivityEventMetadata)
   | ({ kind: 'diagnostic'; text: unknown } & ActivityEventMetadata)
-  | ({ kind: 'work_segment'; segment: unknown; phase: unknown; reason?: unknown; next?: unknown } & ActivityEventMetadata)
+  | ({ kind: 'work_segment'; segment: unknown; phase: unknown; reason?: unknown; next?: unknown; needs_user?: unknown } & ActivityEventMetadata)
   | ({ kind: 'model_output'; requestId: unknown; channel: unknown; text: unknown; model?: unknown } & ActivityEventMetadata)
   | ({ kind: 'terminal'; outcome: ActivityTerminalOutcome } & ActivityEventMetadata);
 
@@ -444,6 +444,7 @@ export function reduceActivityLedger(
     const phase = event.phase as 'start' | 'review' | 'end';
     const reason = nonEmpty(event.reason) ? text(event.reason) : undefined;
     const next = nonEmpty(event.next) ? text(event.next) : undefined;
+    const needsUser = nonEmpty(event.needs_user) ? text(event.needs_user) : undefined;
     const id = metadata.eventId ? `event-${metadata.eventId}` : `work-segment-${segment}-${phase}-${base.items.length}`;
     if (base.items.some((item) => item.kind === 'work_segment' && item.id === id)) return base;
     return {
@@ -452,6 +453,7 @@ export function reduceActivityLedger(
         kind: 'work_segment', id, segment, phase,
         ...(reason ? { reason } : {}),
         ...(next ? { next } : {}),
+        ...(needsUser ? { needsUser } : {}),
         ...(metadata.occurredAt ? { occurredAt: metadata.occurredAt } : {}),
       }),
     };
@@ -635,6 +637,7 @@ export function decodeActivityEnvelope(value: unknown): ActivityLedgerState | nu
           phase: candidate.phase as 'start' | 'review' | 'end',
           ...(nonEmpty(candidate.reason) ? { reason: text(candidate.reason) } : {}),
           ...(nonEmpty(candidate.next) ? { next: text(candidate.next) } : {}),
+          ...(nonEmpty(candidate.needsUser) ? { needsUser: text(candidate.needsUser) } : {}),
           ...(occurredAt ? { occurredAt } : {}),
         });
       } else if (candidate.kind === 'model_output'

@@ -1,7 +1,59 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { defaultConfig } from "../config";
+import { fingerprintBytes } from "../orchestration/content-fingerprint";
 import type { WorkspaceFiles } from "./selector-checks";
 import type { BrowserRuntimeInput, BrowserRuntimeReceipts } from "./selector-verify";
 import { runChatHarnessSelector } from "./chat-selector";
+import { createHarnessMakerTools } from "./maker-tools";
+
+test("a completed browser build publishes its verified entry launcher", async () => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-selector-launcher-success-"));
+  const published: string[] = [];
+  const html = '<!doctype html><main><button id="start">Start</button><output>Idle</output></main>';
+  try {
+    const result = await runChatHarnessSelector({
+      workspace,
+      message: "Create a browser game with working controls",
+      baseUrl: "http://127.0.0.1:1/v1",
+      model: "fixture",
+      deadlineAt: Date.now() + 180_000,
+      signal: new AbortController().signal,
+      flags: { checkpoints: true },
+      onArtifact: (relativePath) => { published.push(relativePath); },
+      fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"request_complete"}' } }] })) as typeof fetch,
+      browserVerifier: async (request) => passingBrowserReceipts(request.fingerprint),
+      runMaker: async (maker) => {
+        const tools = createHarnessMakerTools({
+          config: defaultConfig(workspace), projectRoot: workspace, signal: maker.signal,
+          chat_authority: true, requestApproval: async () => true,
+          onFileEvidence: maker.onFileEvidence,
+          onWriteIntent: maker.onWriteIntent,
+          onWriteSettled: maker.onWriteSettled,
+          runSensors: async () => ({ sensors: [] }),
+        });
+        const write = tools.find(({ definition }) => definition.name === "write_file");
+        expect(write).toBeDefined();
+        const written = await write!.execute({ path: "index.html", content: html });
+        expect(written.ok).toBe(true);
+        const proof = fingerprintBytes(html, path.join(workspace, "index.html"));
+        maker.onFileEvidence?.("read", proof);
+        const feedback = await maker.browserWriteFeedback?.("index.html", 20_000);
+        expect(feedback?.text).toContain("Interaction: pass");
+        return { narrative: "Done D1: created the playable browser game.", written_paths: ["index.html"] };
+      },
+      sensors: async () => ({ sensors: [] }),
+    });
+
+    expect(result.subtype).toBe("success");
+    expect(result.text).toContain("Open in browser: index.html");
+    expect(published).toEqual(["index.html"]);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
 
 test("a current browser-tested entry keeps its launcher when the turn stops partial", async () => {
   const { result, published } = await runPartialBrowserTurn(false);

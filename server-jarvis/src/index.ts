@@ -2589,7 +2589,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           superseded: () => classifyAbortReason(streamAbort.signal.reason) === "superseded",
           saveLedger: saveWorkLedger,
           onFrame: transcript.workSegment,
-          runSegment: async ({ ledger, segment, deadlineAt, signal }) => {
+          runSegment: async ({ ledger, segment, deadlineAt, signal, allowAnswer, cardBudget, sessionDeadlineAt }) => {
             const segmentStartedAt = Date.now();
             const segmentBudget = createTurnBudget(
               effectiveRequirement,
@@ -2608,8 +2608,11 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             completionGate = undefined;
             const result = await runChatHarnessSelector({
               workspace: activeWorkspacePath,
-              ...(codeMode ? { helpers: openHelperLibrary(activeWorkspacePath) } : {}),
+              ...(codeMode && !decision.readOnly ? { helpers: openHelperLibrary(activeWorkspacePath) } : {}),
               message: resumeObjective ?? message,
+              allowAnswer,
+              cardBudget,
+              sessionDeadlineAt,
               ...(resumeObjective ? { resumeNote: message } : {}),
               ledger,
               ...(decision.readOnly ? { readOnly: true } : {}),

@@ -67,7 +67,7 @@ test("creates a version 2 ledger and labels its current boundary", () => {
     lastReport: null,
     nextAction: null,
     ambiguousClaims: 0,
-    segment: 1,
+    segment: 0,
     attachment: 1,
     round: 1,
     usage: { requests: 0, toolCalls: 0, promptTokens: null, completionTokens: null, reads: 0, rereads: 0, writes: 0, checkRuns: 0, runCodeCalls: 0 },
@@ -275,6 +275,14 @@ Blocked by: approval_denied: Needs approval
 Last report (yours, s2·a1·r3): "typecheck still needs repair"
 Next (yours): Fix the type mismatch
 Budget: segment 2 · 4 segments left · 3 min left in segment · 12 min left in session · 2 attachments left`);
+});
+
+test("renderStateCard uses singular grammar for one remaining segment", () => {
+  const card = renderStateCard(makeLedger(), {
+    audience: "selector",
+    budget: { ...budget(), segmentsLeft: 1 },
+  });
+  expect(card).toContain("1 segment left");
 });
 
 test("renderStateCard stays under cap for 500 files and long reports", () => {

@@ -2440,6 +2440,7 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
           phase: frame.phase,
           reason: frame.reason,
           next: frame.next,
+          needs_user: frame.needs_user,
           eventId: frame.event_id,
           occurredAt: frame.occurred_at,
         });

@@ -247,8 +247,11 @@ const MOBILE_WORDING = /\b(?:mobile|phones?|touch|responsive|tablet)\b/i;
  * The narrow-layout requirement is dropped only when the user explicitly asked for desktop-only.
  */
 export function deriveBrowserContract(request: string): TaskContract | undefined {
-  if (!BROWSER_ARTIFACT.test(request) && !BROWSER_REPAIR.test(request)) return undefined;
+  const isNewBuild = BROWSER_ARTIFACT.test(request);
+  const isRepair = BROWSER_REPAIR.test(request);
+  if (!isNewBuild && !isRepair) return undefined;
   const desktopOnly = DESKTOP_ONLY.test(request) && !MOBILE_WORDING.test(request.replace(new RegExp(DESKTOP_ONLY.source, "gi"), ""));
+  const requiresLayout = !desktopOnly && (isNewBuild || MOBILE_WORDING.test(request));
   return {
     revision: 1,
     request,
@@ -256,9 +259,9 @@ export function deriveBrowserContract(request: string): TaskContract | undefined
       { id: "R-entry", text: "Load index.html in the browser", source: "request", mode: "artifact", verifierIds: ["browser_entry"] },
       { id: "R-deps", text: "Resolve local browser dependencies", source: "request", mode: "artifact", verifierIds: ["browser_dependencies"] },
       { id: "R-interaction", text: "Respond to browser input with a visible change", source: "request", mode: "artifact", verifierIds: ["browser_interaction"] },
-      ...(desktopOnly ? [] : [
+      ...(requiresLayout ? [
         { id: "R-layout", text: "Fit a 390-pixel-wide screen without sideways scrolling", source: "request" as const, mode: "artifact" as const, verifierIds: ["browser_layout"] },
-      ]),
+      ] : []),
     ],
   };
 }

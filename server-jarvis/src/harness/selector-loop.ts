@@ -64,6 +64,11 @@ export interface SelectorLoopInput {
   finalizationReserveMs?: number;
   /** When set, the role reply may include one read path. Invalid replies use the normal correction. */
   fusedFirstAction?: boolean;
+  /** The work session only authorizes a direct answer on its first fresh segment. */
+  allowAnswer?: boolean;
+  /** Session-wide budget provided by the work-session owner. */
+  cardBudget?: StateCardBudget;
+  sessionDeadlineAt?: number;
   readFile?(filePath: string): Promise<string>;
 }
 
@@ -134,14 +139,16 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       const entries = selectableHarnesses({ modules: catalogue(), readOnly: input.readOnly, actionableFailure: actionable });
       const allowed = [
         ...entries.map((entry) => entry.id),
-        ...(attachments === 0 ? ["answer"] : ["request_complete"]),
+        ...(attachments === 0 && input.allowAnswer === true ? ["answer"] : ["request_complete"]),
       ];
       const automaticRecovery = recoveryDirective;
       const millisecondsLeft = Math.max(0, deadline() - now());
       const cardBudget: StateCardBudget = {
-        segmentsLeft: 1,
+        segmentsLeft: input.cardBudget?.segmentsLeft ?? 1,
         segmentMsLeft: millisecondsLeft,
-        sessionMsLeft: millisecondsLeft,
+        sessionMsLeft: input.sessionDeadlineAt !== undefined
+          ? Math.max(0, input.sessionDeadlineAt - now())
+          : input.cardBudget?.sessionMsLeft ?? millisecondsLeft,
         attachmentsLeft: MAX_ATTACHMENTS - attachments,
       };
       let stateCard: string;

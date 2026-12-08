@@ -209,3 +209,12 @@ test("an explicit desktop-only browser request has no narrow-layout requirement"
   expect(ids("Build a desktop-only browser game that also works on phones")).toContain("R-layout");
   expect(ids("Create a browser game with working controls")).toContain("R-layout");
 });
+
+test("browser repairs require narrow layout only when the request calls for it", () => {
+  const ids = (request: string) => deriveBrowserContract(request)?.requirements.map((requirement) => requirement.id) ?? [];
+  expect(ids("Fix the browser game controls")).not.toContain("R-layout");
+  expect(ids("Polish the browser puzzle for responsive screens")).toContain("R-layout");
+  expect(ids("Repair the browser game for touch input")).toContain("R-layout");
+  expect(ids("Build a browser puzzle" )).toContain("R-layout");
+  expect(ids("Fix the desktop-only browser game")).not.toContain("R-layout");
+});

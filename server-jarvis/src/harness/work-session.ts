@@ -26,6 +26,7 @@ export interface WorkSegmentFrame {
   phase: "start" | "review" | "end";
   reason?: string;
   next?: string;
+  needs_user?: string;
   session_ms_left: number;
 }
 
@@ -43,7 +44,15 @@ export interface WorkSessionInput {
   limits: WorkSessionLimits;
   signal: AbortSignal;
   now?: () => number;
-  runSegment(input: { ledger: WorkLedger; segment: number; deadlineAt: number; signal: AbortSignal }): Promise<{ result: SelectorLoopResult; ledger: WorkLedger }>;
+  runSegment(input: {
+    ledger: WorkLedger;
+    segment: number;
+    deadlineAt: number;
+    signal: AbortSignal;
+    allowAnswer: boolean;
+    cardBudget: StateCardBudget;
+    sessionDeadlineAt: number;
+  }): Promise<{ result: SelectorLoopResult; ledger: WorkLedger }>;
   review(input: { card: string; gate: string; segment: number; deadlineAt: number; signal: AbortSignal }): Promise<string>;
   gate(ledger: WorkLedger): Promise<ReviewGate>;
   saveLedger(ledger: WorkLedger): void;
@@ -81,19 +90,22 @@ async function requestReview(
   input: WorkSessionInput,
   request: Parameters<WorkSessionInput["review"]>[0],
   now: () => number,
-): Promise<SegmentReview | undefined> {
+): Promise<{ review: SegmentReview | undefined; requests: number }> {
   const { deadlineAt, gate } = request;
+  let requests = 0;
   try {
+    requests += 1;
     const raw = await input.review(request);
-    if (isCancelled(input) || now() >= deadlineAt) return undefined;
+    if (isCancelled(input) || now() >= deadlineAt) return { review: undefined, requests };
     const parsed = parseSegmentReview(raw);
-    if (parsed) return parsed;
+    if (parsed) return { review: parsed, requests };
 
     const correction = `${gate}\n\nYour previous reply was not valid JSON for the schema.`;
+    requests += 1;
     const corrected = await input.review({ ...request, gate: correction });
-    return now() >= deadlineAt ? undefined : parseSegmentReview(corrected);
+    return { review: now() >= deadlineAt ? undefined : parseSegmentReview(corrected), requests };
   } catch {
-    return undefined;
+    return { review: undefined, requests };
   }
 }
 
@@ -109,6 +121,7 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
   let consecutiveOutages = 0;
   let currentSegment = ledger.segment;
   let segmentPending = false;
+  let modelNeedsUser: string | undefined;
 
   const saveSegment = (subtype: "success" | "partial"): void => {
     if (!segmentPending) return;
@@ -127,9 +140,13 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
     const card = subtype === "partial" ? renderStateCard(ledger, { audience: "review", budget }) : "";
     const metrics = workMetrics(ledger);
     const metricsLine = subtype === "partial" ? formatWorkMetrics(metrics) : "";
-    const text = [lastText, card, metricsLine, `Stop: ${code}`].filter((part) => part.length > 0).join("\n\n");
+    const needsUserLine = modelNeedsUser ? `Needs you (model's words): ${modelNeedsUser}` : "";
+    const text = [lastText, card, metricsLine, needsUserLine, `Stop: ${code}`].filter((part) => part.length > 0).join("\n\n");
     await input.onFrame?.({ type: "work_metrics", ...metrics, segments: segmentsRun, code });
-    await input.onFrame?.({ type: "work_segment", segment: currentSegment, phase: "end", reason: code, session_ms_left: sessionMsLeft() });
+    await input.onFrame?.({
+      type: "work_segment", segment: currentSegment, phase: "end", reason: code, session_ms_left: sessionMsLeft(),
+      ...(modelNeedsUser ? { needs_user: modelNeedsUser } : {}),
+    });
     return { kind: "done", subtype, code, text, ledger };
   };
 
@@ -149,13 +166,26 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
 
     let segmentResult: Awaited<ReturnType<WorkSessionInput["runSegment"]>>;
     try {
-      segmentResult = await input.runSegment({ ledger, segment: currentSegment, deadlineAt: segmentDeadline, signal: input.signal });
+      segmentResult = await input.runSegment({
+        ledger,
+        segment: currentSegment,
+        deadlineAt: segmentDeadline,
+        signal: input.signal,
+        allowAnswer: currentSegment === 1 && before.segment === 0,
+        cardBudget: sessionBudget(input, segmentsRun, sessionMsLeft()),
+        sessionDeadlineAt: sessionDeadline,
+      });
     } catch (error) {
       if (isCancelled(input)) return await end("cancelled", "partial");
       throw error;
     }
     const { result, ledger: afterSegment } = segmentResult;
-    if (result.kind === "direct" && !isCancelled(input)) return { kind: "direct" };
+    if (result.kind === "direct" && !isCancelled(input)) {
+      if (currentSegment === 1 && before.segment === 0) return { kind: "direct" };
+      ledger = afterSegment;
+      segmentsRun += 1;
+      return await end("no_progress", "partial");
+    }
     ledger = afterSegment;
     segmentsRun += 1;
     lastText = result.text;
@@ -197,9 +227,16 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
     const budget = sessionBudget(input, segmentsRun, sessionMsLeft());
     const card = renderStateCard(ledger, { audience: "review", budget });
     const reviewDeadline = Math.min(now() + 60_000, sessionDeadline);
-    const parsed = await requestReview(input, {
+    const reviewResult = await requestReview(input, {
       card, gate: `Gate not passed: ${gate.refusal}`, segment: currentSegment, deadlineAt: reviewDeadline, signal: input.signal,
     }, now);
+    if (reviewResult.requests > 0) {
+      ledger = {
+        ...ledger,
+        usage: { ...ledger.usage, requests: ledger.usage.requests + reviewResult.requests },
+      };
+    }
+    const parsed = reviewResult.review;
     if (isCancelled(input)) return await end("cancelled", "partial");
 
     // A done claim gets a fresh gate verdict before it can be accepted.
@@ -221,6 +258,10 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
       session_ms_left: sessionMsLeft(),
     };
     if (decision.action === "continue") reviewFrame.next = decision.next;
+    if (decision.action === "stop_blocked") {
+      reviewFrame.needs_user = decision.needs_user;
+      modelNeedsUser = decision.needs_user;
+    }
     await input.onFrame?.(reviewFrame);
     if (isCancelled(input)) return await end("cancelled", "partial");
 

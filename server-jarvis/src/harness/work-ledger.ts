@@ -203,7 +203,7 @@ export function createLedger(input: { workId: string; sessionId: string; objecti
     lastReport: null,
     nextAction: null,
     ambiguousClaims: 0,
-    segment: 1,
+    segment: 0,
     attachment: 1,
     round: 1,
     usage: { requests: 0, toolCalls: 0, promptTokens: null, completionTokens: null, reads: 0, rereads: 0, writes: 0, checkRuns: 0, runCodeCalls: 0 },
@@ -211,7 +211,7 @@ export function createLedger(input: { workId: string; sessionId: string; objecti
 }
 
 export function boundaryLabel(ledger: WorkLedger): string {
-  return `s${ledger.segment}·a${ledger.attachment}·r${ledger.round}`;
+  return `s${Math.max(1, ledger.segment)}·a${ledger.attachment}·r${ledger.round}`;
 }
 
 export function observeFile(ledger: WorkLedger, input: LedgerFileInput): WorkLedger {
@@ -614,7 +614,8 @@ export function renderStateCard(ledger: WorkLedger, options: {
   const { audience, budget, resumeNote } = options;
   const cap = STATE_CARD_CAPS[audience];
   const attachmentBudget = budget.attachmentsLeft === undefined ? "" : ` · ${budget.attachmentsLeft} attachments left`;
-  const budgetLine = `Budget: segment ${ledger.segment} · ${budget.segmentsLeft} segments left · ${lineCountMinutes(budget.segmentMsLeft)} min left in segment · ${lineCountMinutes(budget.sessionMsLeft)} min left in session${attachmentBudget}`;
+  const segmentLabel = budget.segmentsLeft === 1 ? "segment" : "segments";
+  const budgetLine = `Budget: segment ${Math.max(1, ledger.segment)} · ${budget.segmentsLeft} ${segmentLabel} left · ${lineCountMinutes(budget.segmentMsLeft)} min left in segment · ${lineCountMinutes(budget.sessionMsLeft)} min left in session${attachmentBudget}`;
   const note = resumeNote ? oneLine(resumeNote) : "";
   const footer = note ? `${ellipsize(`Resume note: ${note}`, 600)}\n${budgetLine}` : budgetLine;
   const opts = {

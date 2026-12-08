@@ -47,9 +47,10 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe('Session work segments', () => {
   it.each([
-    { reason: 'gate_passed', label: 'Done', subtype: 'success', answer: 'Verified read-back: reorder.txt.' },
-    { reason: 'no_progress', label: 'Stopped: no_progress', subtype: 'partial', answer: 'The reorder list is incomplete.' },
-  ])("a work_segment frame renders a divider with the segment number and the model's next step, and the turn stays live across segments ($subtype)", async ({ reason, label, subtype, answer }) => {
+    { reason: 'gate_passed', label: 'Done', subtype: 'success', answer: 'Verified read-back: reorder.txt.', needsUser: undefined },
+    { reason: 'no_progress', label: 'Stopped: no_progress', subtype: 'partial', answer: 'The reorder list is incomplete.', needsUser: undefined },
+    { reason: 'user_blocked', label: 'Stopped: user_blocked', subtype: 'partial', answer: 'Waiting for approval.', needsUser: 'Approve the action.' },
+  ])("a work_segment frame renders a divider with the segment number and the model's next step, and the turn stays live across segments ($subtype)", async ({ reason, label, subtype, answer, needsUser }) => {
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
     vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, {
@@ -67,7 +68,7 @@ describe('Session work segments', () => {
       });
     };
     await emit({ type: 'work_segment', segment: 1, phase: 'start', session_ms_left: 1_200_000, event_id: 'segment-1-start' });
-    await emit({ type: 'work_segment', segment: 1, phase: 'review', next: 'Write reorder.txt now', reason: 'continue', session_ms_left: 1_100_000, event_id: 'segment-1-review' });
+    await emit({ type: 'work_segment', segment: 1, phase: 'review', next: 'Write reorder.txt now', reason: 'continue', needs_user: needsUser, session_ms_left: 1_100_000, event_id: 'segment-1-review' });
     await emit({ type: 'work_segment', segment: 2, phase: 'start', session_ms_left: 1_000_000, event_id: 'segment-2-start' });
 
     const activity = screen.getByLabelText('Turn activity');
@@ -80,8 +81,9 @@ describe('Session work segments', () => {
       command === 'append_message' && args?.role === 'assistant');
     expect(assistantAppends()).toHaveLength(0);
 
-    await emit({ type: 'work_segment', segment: 2, phase: 'end', reason, session_ms_left: 900_000, event_id: 'segment-2-end' });
+    await emit({ type: 'work_segment', segment: 2, phase: 'end', reason, needs_user: needsUser, session_ms_left: 900_000, event_id: 'segment-2-end' });
     expect(within(activity).getByText(label)).toBeInTheDocument();
+    if (needsUser) expect(within(activity).getAllByText("Needs you (model's words): Approve the action.")).toHaveLength(2);
     expect(screen.getByRole('status', { name: 'Session turn progress' })).toBeInTheDocument();
     await emit({ type: 'result', subtype, result: answer });
     await act(async () => { controller.close(); });
@@ -91,9 +93,9 @@ describe('Session work segments', () => {
     ]));
     expect(decodeActivityEnvelope(assistantAppends()[0]![1].toolCalls)?.items.filter(item => item.kind === 'work_segment')).toEqual([
       expect.objectContaining({ phase: 'start', segment: 1 }),
-      expect.objectContaining({ phase: 'review', segment: 1, next: 'Write reorder.txt now' }),
+      expect.objectContaining({ phase: 'review', segment: 1, next: 'Write reorder.txt now', ...(needsUser ? { needsUser } : {}) }),
       expect.objectContaining({ phase: 'start', segment: 2 }),
-      expect.objectContaining({ phase: 'end', segment: 2, reason }),
+      expect.objectContaining({ phase: 'end', segment: 2, reason, ...(needsUser ? { needsUser } : {}) }),
     ]);
   });
 });

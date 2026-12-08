@@ -182,16 +182,30 @@ function isPlanFileRequest(text: string): boolean {
 }
 
 const PLAN_CREATION_VERBS = "mak(?:e|es|ing)|made|creat(?:e|es|ed|ing)|writ(?:e|es|ing|ten)|wrote";
+const IMPLEMENTATION_ACTION_VERBS = [
+  "add(?:s|ed|ing)?", "refactor(?:s|ed|ing)?", "rename(?:s|d|ing)?", "install(?:s|ed|ing)?",
+  "migrate(?:s|d|ing)?", "delete(?:s|d|ing)?", "redo(?:es|ing|ne|did)?", "remove(?:s|d|ing)?",
+  "replace(?:s|d|ing)?", "modify(?:s|ied|ing)?", "configure(?:s|d|ing)?", "enable(?:s|d|ing)?",
+  "disable(?:s|d|ing)?", "upgrade(?:s|d|ing)?", "downgrade(?:s|d|ing)?", "convert(?:s|ed|ing)?",
+  "port(?:s|ed|ing)?", "deploy(?:s|ed|ing)?", "publish(?:es|ed|ing)?", "commit(?:s|ted|ting)?",
+  "test(?:s|ed|ing)?", "run(?:s|ning)?", "launch(?:es|ed|ing)?", "start(?:s|ed|ing)?",
+  "execute(?:s|d|ing)?", "generate(?:s|d|ing)?", "design(?:s|ed|ing)?", "develop(?:s|ed|ing)?",
+  "integrate(?:s|d|ing)?", "introduce(?:s|d|ing)?", "extend(?:s|ed|ing)?", "refine(?:s|d|ing)?",
+  "adjust(?:s|ed|ing)?", "restore(?:s|d|ing)?", "repair(?:s|ed|ing)?", "polish(?:es|ed|ing)?",
+  "improve(?:s|d|ing)?", "change(?:s|d|ing)?", "update(?:s|d|ing)?", "build(?:s|ing)?|built",
+  "(?:implement|edit|deliver)(?:s|ed|ing)?", "fix(?:es|ed|ing)?", "(?:chang|updat|produc)(?:e|es|ed|ing)",
+  "open(?:s|ed|ing)?", "close(?:s|d|ing)?", "read(?:s|ing|read)?", "save(?:s|d|ing)?",
+  "copy(?:s|ied|ing)?", "move(?:s|d|ing)?", "search(?:es|ed|ing)?", "find(?:s|ing|found)?",
+  "audit(?:s|ed|ing)?", "check(?:s|ed|ing)?", "verify(?:ies|ied|ing)?", "validate(?:s|d|ing)?",
+  "compile(?:s|d|ing)?", "package(?:s|d|ing)?", "uninstall(?:s|ed|ing)?", "typecheck(?:s|ed|ing)?",
+].join("|");
 // Match whole verb forms, including irregular forms and prefixes such as re- and pre-.
-const IMPLEMENTATION_VERB = `(?:re-?|pre-?)*(?:${[
-  PLAN_CREATION_VERBS,
-  "build(?:s|ing)?|built",
-  "(?:implement|edit|deliver)(?:s|ed|ing)?",
-  "fix(?:es|ed|ing)?",
-  "(?:chang|updat|produc)(?:e|es|ed|ing)",
-].join("|")})`;
-const IMPLEMENTATION_VERBS = new RegExp(`\\b${IMPLEMENTATION_VERB}\\b`, "gi");
-const PLAN_SUBJECT_PHRASE = new RegExp(`\\bplan\\s+(?:(?:for\\s+)?how\\s+to|to|for)\\s+${IMPLEMENTATION_VERB}\\b`, "gi");
+const IMPLEMENTATION_VERB = `(?:re-?|pre-?)*(?:${PLAN_CREATION_VERBS}|${IMPLEMENTATION_ACTION_VERBS})`;
+const PLANNING_COMMUNICATION_VERB = "plan(?:s|ned|ning)?|outline(?:s|d|ing)?|explain(?:s|ed|ing)?|describe(?:s|d|ing)?|list(?:s|ed|ing)?|summari[sz]e(?:s|d|ing)?|review(?:s|ed|ing)?|propose(?:s|d|ing)?|compare(?:s|d|ing)?|estimate(?:s|d|ing)?|think(?:s|ing|thought)|consider(?:s|ed|ing)?|show(?:s|ed|ing|n)|tell(?:s|ing|told)|document(?:s|ed|ing)?";
+const PLANNING_COMMUNICATION_VERBS = new RegExp(`\\b(?:${PLANNING_COMMUNICATION_VERB})\\b`, "gi");
+const VERB_FORM_CANDIDATE = /\b[a-z]{3,}(?:ing|ed|ize|ise|ate|ify)\b/gi;
+const VERB_CANDIDATES = new RegExp(`\\b(?:${IMPLEMENTATION_VERB}|${PLANNING_COMMUNICATION_VERB})\\b`, "gi");
+const PLAN_SUBJECT_PHRASE = new RegExp(`\\bplan\\s+(?:(?:for\\s+)?how\\s+to|to|for)\\s+(?:${IMPLEMENTATION_VERB}|${PLANNING_COMMUNICATION_VERB})\\b`, "gi");
 const PLAN_CREATION_PHRASE = new RegExp(`\\b(?:${PLAN_CREATION_VERBS}|draft(?:s|ed|ing)?|put(?:s|ting)?\\s+together)\\s+(?:(?:a|an|the|my)\\s+)?plan\\b`, "gi");
 
 /** A prose-only plan may close without writes. Classifier hints are not authority. */
@@ -209,20 +223,23 @@ export function isPlanningOnlyRequest(message: string): boolean {
 
   const planPhrases = [...text.matchAll(PLAN_SUBJECT_PHRASE), ...text.matchAll(PLAN_CREATION_PHRASE)];
 
-  // Inspect verb positions in the original text; never erase words and reparse.
-  return [...text.matchAll(IMPLEMENTATION_VERBS)].every((verb) =>
-    planPhrases.some((phrase) => verb.index >= phrase.index &&
-      verb.index + verb[0].length <= phrase.index + phrase[0].length));
+  // A no-write plan is safe only when every action outside the plan itself is
+  // planning or communication. Unknown verb forms fail closed to normal work.
+  const allowedOutsidePlan = [...text.matchAll(PLANNING_COMMUNICATION_VERBS)];
+  const verbs = [...text.matchAll(VERB_CANDIDATES), ...text.matchAll(VERB_FORM_CANDIDATE)];
+  return verbs.every((verb) => {
+    const insidePlan = planPhrases.some((phrase) => verb.index >= phrase.index &&
+      verb.index + verb[0].length <= phrase.index + phrase[0].length);
+    const allowed = allowedOutsidePlan.some((candidate) => candidate.index === verb.index && candidate[0].toLowerCase() === verb[0].toLowerCase());
+    return insidePlan || allowed;
+  });
 }
 
 /** A planning request can finish on the plan. An implementation request cannot. */
 export function isPlanningRequest(message: string): boolean {
   const text = message.trim();
   if (!/\bplan\b/i.test(text) || isPlanFileRequest(text)) return false;
-  // Remove the plan's opening verb and any implementation verb that introduces its subject.
-  const outsidePlan = text.replace(PLAN_CREATION, "plan")
-    .replace(/\bplan\s+(?:(?:for\s+)?how\s+)?to\s+(?:build|make|produce|remake|deliver)\b/gi, "plan");
-  return !/\b(?:fix|implement|edit|change|update|create|write|failing|failed|build|make|produce|remake|deliver)\b/i.test(outsidePlan);
+  return isPlanningOnlyRequest(text);
 }
 
 export function wantsChecks(message: string): boolean {

@@ -51,6 +51,9 @@ export interface ChatSelectorInput {
   sessionId?: string;
   turnId?: string;
   ledger?: WorkLedger;
+  allowAnswer?: boolean;
+  cardBudget?: StateCardBudget;
+  sessionDeadlineAt?: number;
   /** A user's brief continuation note, kept out of the original objective. */
   resumeNote?: string;
   finalizationReserveMs?: number;
@@ -67,6 +70,10 @@ export interface ChatSelectorInput {
     deferLedgerSave?: boolean;
   };
   helpers?: HelperLibrary;
+}
+
+export function browserLayoutRequired(request: string): boolean {
+  return deriveBrowserContract(request)?.requirements.some((requirement) => requirement.id === "R-layout") ?? false;
 }
 
 export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<SelectorLoopResult> {
@@ -197,6 +204,9 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     provenBasenames: () => [...proven],
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
+    allowAnswer: input.allowAnswer === true,
+    ...(input.cardBudget ? { cardBudget: input.cardBudget } : {}),
+    ...(input.sessionDeadlineAt !== undefined ? { sessionDeadlineAt: input.sessionDeadlineAt } : {}),
     stateCard: (audience, budget) => renderLedgerCard(audience, budget),
     onState: (update) => { ledger = update(ledger); },
     deadlineAt: input.deadlineAt,
@@ -243,9 +253,11 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         const currentDeadline = typeof liveDeadline === "number" && Number.isFinite(liveDeadline) ? liveDeadline : input.deadlineAt;
         const millisecondsLeft = Math.max(0, currentDeadline - (input.now ?? Date.now)());
         return {
-          segmentsLeft: 1,
+          segmentsLeft: input.cardBudget?.segmentsLeft ?? 1,
           segmentMsLeft: millisecondsLeft,
-          sessionMsLeft: millisecondsLeft,
+          sessionMsLeft: input.sessionDeadlineAt !== undefined
+            ? Math.max(0, input.sessionDeadlineAt - (input.now ?? Date.now)())
+            : input.cardBudget?.sessionMsLeft ?? millisecondsLeft,
           attachmentsLeft: MAX_ATTACHMENTS - attachment + 1,
         };
       };
@@ -352,6 +364,10 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             if (event.type === "tool_result" && event.ok && event.tool === "read_file" && event.range && event.target) {
               recordFileRead(event.target, event.range);
             } else if (event.type === "tool_result" && event.ok && event.tool === "read_bundle" && event.ranges) {
+              for (const { path, ...range } of event.ranges) {
+                recordFileRead(path, range);
+              }
+            } else if (event.type === "tool_result" && event.tool === "run_code" && event.ranges) {
               for (const { path, ...range } of event.ranges) {
                 recordFileRead(path, range);
               }
@@ -481,8 +497,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     const currentBrowserFiles = browserFiles?.();
     const currentBrowserFingerprint = currentBrowserFiles ? fingerprintTextFiles(currentBrowserFiles) : undefined;
     const browserProof = latestBrowserVerification;
-    // A desktop-only request has no R-layout requirement, so the launcher does not wait on the narrow-layout pass.
-    const layoutRequired = deriveBrowserContract(input.message)?.requirements.some((requirement) => requirement.id === "R-layout") ?? true;
+    // Layout is required only when a browser contract explicitly asks for it.
+    const layoutRequired = browserLayoutRequired(input.message);
     const browserProofCurrent = browserProof !== undefined && browserProof.fingerprint === currentBrowserFingerprint &&
       browserProof.dependencies.verifierId === "browser_dependencies" &&
       browserProof.dependencies.requirementIds.includes("R-deps") &&
@@ -558,10 +574,14 @@ async function finalizeSelectorLedger(
     ...ledger,
     usage: {
       ...ledger.usage,
-      requests: Math.max(ledger.usage.requests, activity.requests),
-      toolCalls: Math.max(ledger.usage.toolCalls, activity.toolCalls),
-      promptTokens: activity.promptTokens ?? ledger.usage.promptTokens,
-      completionTokens: activity.completionTokens ?? ledger.usage.completionTokens,
+      requests: ledger.usage.requests + activity.requests,
+      toolCalls: ledger.usage.toolCalls + activity.toolCalls,
+      promptTokens: activity.promptTokens === null
+        ? ledger.usage.promptTokens
+        : (ledger.usage.promptTokens ?? 0) + activity.promptTokens,
+      completionTokens: activity.completionTokens === null
+        ? ledger.usage.completionTokens
+        : (ledger.usage.completionTokens ?? 0) + activity.completionTokens,
     },
   } : ledger;
   const unresolved = withUsage.requirements.find((requirement) => requirement.state !== "verified");

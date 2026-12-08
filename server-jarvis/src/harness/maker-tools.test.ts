@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../config";
@@ -66,6 +66,44 @@ test("the maker response schema admits run_code with findings only when it can m
       required: ["action", "tool", "arguments"],
     });
     expect(Object.hasOwn(option!.properties, "findings")).toBe(!read_only);
+  }
+});
+
+test("read-only maker code mode does not expose ws.define or load the helper library", async () => {
+  let helperLibraryLoads = 0;
+  const tools = makerTools(import.meta.dir, {
+    read_only: true,
+    helperLibrary: () => {
+      helperLibraryLoads += 1;
+      throw new Error("read-only turns must not load writable helpers");
+    },
+  });
+  const runCode = tools.find(({ definition }) => definition.name === "run_code");
+  expect(runCode).toBeDefined();
+  const result = await runCode!.execute({ code: "typeof ws.define" });
+  expect(result.output).toContain('"undefined"');
+  expect(helperLibraryLoads).toBe(0);
+});
+
+test("run_code returns the ranges read by nested read_file calls", async () => {
+  const projectRoot = await mkdtemp(path.join(tmpdir(), "jarvis-maker-nested-reads-"));
+  try {
+    await writeFile(path.join(projectRoot, "alpha.ts"), "one\ntwo\nthree\n", "utf8");
+    await writeFile(path.join(projectRoot, "beta.ts"), "red\ngreen\nblue\n", "utf8");
+    const tools = makerTools(projectRoot);
+    const runCode = tools.find(({ definition }) => definition.name === "run_code");
+    expect(runCode).toBeDefined();
+    const result = await runCode!.execute({ code: `
+      ws.read("alpha.ts", { offset: 2, limit: 1 });
+      ws.read("beta.ts", { offset: 3, limit: 1 });
+    ` });
+    expect(result.ok).toBe(true);
+    expect(result.ranges).toEqual([
+      expect.objectContaining({ path: "alpha.ts", from: 2, to: 2, sha256: expect.any(String) }),
+      expect.objectContaining({ path: "beta.ts", from: 3, to: 3, sha256: expect.any(String) }),
+    ]);
+  } finally {
+    await rm(projectRoot, { recursive: true, force: true });
   }
 });
 
