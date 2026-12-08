@@ -338,7 +338,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
   }
 
   function delivered(): SelectorLoopResult {
-    if (!input.readOnly && !input.planning && !input.audit && paths.length === 0 && isArtifactRequest(input.request)) {
+    if (!input.readOnly && !input.audit && paths.length === 0 && isArtifactRequest(input.request)) {
       const refusal = "No workspace write was recorded for a requested deliverable.";
       return finish("partial", finalText(input, deliverables, paths, sensors, refusal, "missing_deliverable", lastReport), "missing_deliverable");
     }

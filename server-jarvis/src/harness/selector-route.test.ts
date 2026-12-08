@@ -11,6 +11,7 @@ const CONTINUE = "continue";
 const ENGINE = "The HTML and CSS are there but the game engine is missing. Write the JavaScript engine so the game actually runs.";
 const POLITE_BUILD = "Can you build me a game in this workspace?";
 const BUILD_WITH_QUESTION = "Build me a game in this workspace. Can it run offline?";
+const QUESTION_WITH_FIX = "Is the build failing? Fix it.";
 const LOADER_AUDIT = "audit src/loader.py";
 const WORKSPACE_POEM = "Write a poem about the game in poem.txt.";
 const WORKSPACE = "C:/work/home-base";
@@ -95,6 +96,24 @@ test("routes the December 6 prompts and controls", () => {
     {
       name: "a question about choosing a language stays direct",
       input: { ...eligible, message: "Should I build the game in Rust?" },
+      route: "direct",
+      reason: "question",
+      objective: null,
+      readOnly: false,
+      workId: null,
+    },
+    {
+      name: "an imperative fix after a question starts work",
+      input: { ...eligible, message: QUESTION_WITH_FIX },
+      route: "selector",
+      reason: "work_request",
+      objective: QUESTION_WITH_FIX,
+      readOnly: false,
+      workId: null,
+    },
+    {
+      name: "a follow-up question about a fix stays direct",
+      input: { ...eligible, message: "Is the build failing? Should I fix it?" },
       route: "direct",
       reason: "question",
       objective: null,

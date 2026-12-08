@@ -105,6 +105,31 @@ test("a planner report delivers a requested plan without writing files", async (
   expect(result.text).toContain("Plan the playfield, controls, and scoring tests.");
 });
 
+test.each([false, true])("a mixed plan and build needs a recorded write (force planning: %s)", async (forcePlanning) => {
+  const request = "Make a plan and build the game in this workspace.";
+  const planning = isPlanningRequest(request);
+  const result = await runSelectorLoop({
+    request, readOnly: false, planning: forcePlanning || planning, gaps: [], requiredIds: ["tests"],
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => JSON.stringify({ choice: "worker" }),
+    runAttachment: async (harnessId): Promise<AttachmentEvidence> => ({
+      harnessId, run_id: "r", stop_reason: "passed", rounds: 1,
+      narrative: "Done D1: made the plan and built the game.",
+      sensors: { counter_vector: { tests: 0 }, sensors: [passed("tests")] },
+    }),
+  });
+  expect(result.subtype).toBe("partial");
+  expect(result.code).toBe("missing_deliverable");
+  expect(result.text).toContain("No workspace write was recorded for a requested deliverable.");
+  expect(planning).toBe(false);
+});
+
+test("writing a plan to a named file is an artifact request", () => {
+  const request = "Write a plan in plan.md.";
+  expect(isPlanningRequest(request)).toBe(false);
+  expect(isArtifactRequest(request)).toBe(true);
+});
+
 test("a saved finding survives the cap and the deadline", async () => {
   const evidence = (): AttachmentEvidence => ({
     harnessId: "worker", run_id: "r", stop_reason: "harness_stop", rounds: 1,

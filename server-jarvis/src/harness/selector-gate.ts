@@ -3,6 +3,7 @@ import type { HarnessModule } from "./module";
 
 const QUESTION_START = /^(?:(?:what|why|how|when|where|who|which|whose|whom|explain|describe|summarize|am|is|are|was|were|can|could|would|will|should|shall|may|might|must|does|did|has|had)\b|(?:do|have)\s+(?:i|you|we|they)\b)/i;
 const POLITE_REQUEST = /^(?:can|could|would|will)\s+you\b|\bplease\b/i;
+const IMPERATIVE_WORK_START = /^(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:audit|build|change|create|deliver|edit|fix|implement|make|plan|produce|refactor|remake|run|typecheck|update|write)\b/i;
 const EXPLICIT_WORK = /\b(fix|implement|audit|refactor|edit|create|change|update|broken|failing|failed)\b|\brun\s+the\s+tests\b/i;
 const FILE_REFERENCE = /\b[\w-]+\.[a-z][\w-]*\b|\b(?:file|workspace|project|repo)\b/i;
 const CREATIVE_TEXT_REQUEST = /^(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:write|create|make|produce|compose|draft|generate)\s+(?:[\w-]+\s+)*(?:poems?|haiku|lyrics|songs?|jokes?|stor(?:y|ies)|riddles?)\b/i;
@@ -18,13 +19,26 @@ const CONTEXT_NOISE = new Set([
   "to", "under", "up", "update", "was", "were", "what", "when", "with", "write", "workspace", "you", "your",
 ]);
 
-function isDirectConversation(text: string): boolean {
-  const [opening = ""] = text.split(/(?<=[.!?])\s+|\r?\n/, 1);
-  if ((QUESTION_START.test(opening) || opening.endsWith("?")) && !POLITE_REQUEST.test(text)) return true;
+function isQuestionSentence(text: string): boolean {
+  return (QUESTION_START.test(text) || text.endsWith("?")) && !POLITE_REQUEST.test(text);
+}
 
+function requestsCreativeText(text: string): boolean {
   // The topic of a creative request can mention software without asking us to make it.
-  const [request = ""] = opening.split(/\b(?:about|for|in|on|with|inspired by)\b/i, 1);
-  return CREATIVE_TEXT_REQUEST.test(request) && !FILE_REFERENCE.test(text);
+  const [request = ""] = text.split(/\b(?:about|for|in|on|with|inspired by)\b/i, 1);
+  return CREATIVE_TEXT_REQUEST.test(request);
+}
+
+function isDirectConversation(text: string): boolean {
+  const [opening = "", ...following] = text.split(/(?<=[.!?])\s+|\r?\n/);
+  const conversationalOpening = isQuestionSentence(opening) || (requestsCreativeText(opening) && !FILE_REFERENCE.test(text));
+  if (!conversationalOpening) return false;
+
+  return !following.some((sentence) => {
+    const request = sentence.trim();
+    return IMPERATIVE_WORK_START.test(request) && !isQuestionSentence(request)
+      && (!requestsCreativeText(request) || FILE_REFERENCE.test(request));
+  });
 }
 
 /** A conservative work cue. A path, or the word "test" alone, does not qualify. */
@@ -36,7 +50,7 @@ export function isSelectorWork(message: string): boolean {
     || RUN_CHECK_REQUEST.test(text);
 }
 
-const ARTIFACT_REQUEST = /\b(?:build|remake|make|create)\b[\s\S]{0,160}\b(?:game|app|application|page|site|browser)\b|\bdeliver\b[\s\S]{0,80}\b(?:it|game|app|page)\b/i;
+const ARTIFACT_REQUEST = /\b(?:build|remake|make|create|produce)\b[\s\S]{0,160}\b(?:game|app|application|page|site|browser)\b|\bdeliver\b[\s\S]{0,80}\b(?:it|game|app|page)\b/i;
 const CONTINUATION = /^(?:please\s+)?(?:continue|resume|keep going|carry on)\b/i;
 
 export interface UnfinishedWork {
@@ -64,7 +78,8 @@ export interface RouteDecision {
 
 export function isArtifactRequest(message: string): boolean {
   const text = message.trim();
-  return Boolean(text) && !isDirectConversation(text) && (ARTIFACT_REQUEST.test(text) || CODE_ARTIFACT_REQUEST.test(text));
+  return Boolean(text) && !isDirectConversation(text)
+    && (ARTIFACT_REQUEST.test(text) || CODE_ARTIFACT_REQUEST.test(text)) && !isPlanningRequest(text);
 }
 
 function scopedUnfinished(input: RouteDecisionInput): UnfinishedWork | undefined {
@@ -160,8 +175,10 @@ export function requestedScope(message: string): string[] {
 
 /** A planning request can finish on the plan. An implementation request cannot. */
 export function isPlanningRequest(message: string): boolean {
-  return /\bplan\b/i.test(message)
-    && !/\b(fix|implement|edit|change|update|create|write|failing|failed)\b/i.test(message);
+  if (!/\bplan\b/i.test(message)) return false;
+  // In "plan how to build", building is the subject of the plan.
+  const outsidePlan = message.replace(/\bplan\s+(?:(?:for\s+)?how\s+)?to\s+(?:build|make|produce|remake|deliver)\b/gi, "plan");
+  return !/\b(?:fix|implement|edit|change|update|create|write|failing|failed|build|make|produce|remake|deliver)\b/i.test(outsidePlan);
 }
 
 export function wantsChecks(message: string): boolean {
