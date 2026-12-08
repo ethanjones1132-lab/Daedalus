@@ -399,7 +399,7 @@ function failureLines(batch: HarnessSensorBatch, manifest: HarnessManifest): str
     });
 }
 
-function makerPrompt(
+export function makerPrompt(
   manifest: HarnessManifest,
   round: number,
   failures: readonly string[],
@@ -417,7 +417,9 @@ function makerPrompt(
   });
   const status = failures.length > 0
     ? `Latest sensor failures:\n${failures.map((line) => `- ${line}`).join("\n")}`
-    : "No sensor results yet: this is the first round, so make the brief true.";
+    : round === 1
+    ? "No sensor results yet: this is the first round, so make the brief true."
+    : `No failing checks were reported after round ${round - 1}.`;
   const policy = instructions?.trim() ? [`[Harness round policy]\n${instructions.trim()}`] : [];
   return [guides.text, ...policy, `Harness round ${round} of ${manifest.loop.max_rounds}.`, status].join("\n\n");
 }

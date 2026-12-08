@@ -1,6 +1,6 @@
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import { runHarness } from "./controller";
-import { createCheckerModelCall, createDelegateMakerTurn, createHarnessExecution, makerTurnFromDelegateResult, type HarnessAgentRef, type HarnessExecutionDeps, type HarnessMakerTurn, type HarnessModelCall } from "./execution";
+import { createCheckerModelCall, createDelegateMakerTurn, createHarnessExecution, makerPrompt, makerTurnFromDelegateResult, type HarnessAgentRef, type HarnessExecutionDeps, type HarnessMakerTurn, type HarnessModelCall } from "./execution";
 import { defaultConfig, type JarvisConfig } from "../config";
 import { cascadeCanReachPaidProvider, clearOpenRouterCache } from "../openrouter";
 import { modelFamily } from "./agents";
@@ -65,6 +65,18 @@ function fixtureManifest(overrides: Partial<HarnessManifest> = {}): HarnessManif
     ...overrides,
   };
 }
+
+test("makerPrompt never calls a later round the first round", () => {
+  const fixture = fixtureManifest();
+  const defaults = {};
+
+  const laterRoundPrompt = makerPrompt(fixture, 2, [], defaults);
+  expect(laterRoundPrompt).not.toContain("this is the first round");
+  expect(laterRoundPrompt).toContain("No failing checks were reported after round 1.");
+
+  const firstRoundPrompt = makerPrompt(fixture, 1, [], defaults);
+  expect(firstRoundPrompt).toContain("No sensor results yet: this is the first round, so make the brief true.");
+});
 
 interface HarnessFixtureOptions {
   manifest: HarnessManifest;
