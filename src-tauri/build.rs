@@ -16,6 +16,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../server-jarvis/dist/index.js");
     println!("cargo:rerun-if-changed=../server-jarvis/dist/tokenizer.cjs");
     println!("cargo:rerun-if-changed=../server-jarvis/dist/mcp-stdio-server.js");
+    println!("cargo:rerun-if-changed=../server-jarvis/dist/sandbox-worker.ts");
+    println!("cargo:rerun-if-changed=../server-jarvis/dist/quickjs.wasm");
     println!("cargo:rerun-if-changed=../src-ui/dist/index.html");
     println!("cargo:rerun-if-changed=../scripts/claude_cli_proxy.py");
     println!("cargo:rerun-if-changed=../scripts/opencode_go_openai_models.json");
@@ -58,6 +60,8 @@ fn ensure_frontend_resources() {
         "server-jarvis/dist/index.js",
         "server-jarvis/dist/tokenizer.cjs",
         "server-jarvis/dist/mcp-stdio-server.js",
+        "server-jarvis/dist/sandbox-worker.ts",
+        "server-jarvis/dist/quickjs.wasm",
         "src-ui/dist/index.html",
     ];
     let ready = || outputs.iter().all(|path| {

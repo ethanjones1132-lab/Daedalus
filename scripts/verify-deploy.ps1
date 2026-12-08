@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Verifies that the deployed Jarvis runtime matches the repo HEAD.
-    Checks git SHA, index.js/tokenizer/proxy hashes, prompts/ directory, manifest existence,
+    Checks git SHA, server bundle and sidecar hashes, prompts/ directory, manifest existence,
     the NSIS installer hash when an installer is present (skipped cleanly when
     absent), and (if a server is actually listening) that the RUNNING process is
     serving that same build — not just that the files on disk look right.
@@ -87,6 +87,19 @@ if (-not (Test-Path $tokenizerPath) -or
     exit 1
 } else {
     Write-Host "tokenizer.cjs hash matches manifest." -ForegroundColor Green
+}
+
+foreach ($artifact in @(
+    @{ name = 'sandbox-worker.ts'; sha256 = $manifest.sandbox_worker_sha256 }
+    @{ name = 'quickjs.wasm'; sha256 = $manifest.quickjs_wasm_sha256 }
+)) {
+    $artifactPath = Join-Path $deployDir $artifact.name
+    if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash -ne $artifact.sha256) {
+        Write-Error "DEPLOY INCOMPLETE: $($artifact.name) is missing or its hash differs from the manifest."
+        exit 1
+    }
+    Write-Host "$($artifact.name) hash matches manifest." -ForegroundColor Green
 }
 
 if ([bool]$manifest.git_dirty -ne $gitDirty) {

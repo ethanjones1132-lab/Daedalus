@@ -3,9 +3,10 @@ import { MessageChannel, type MessagePort } from "node:worker_threads";
 const DEFAULT_CPU_MS = 2_000;
 const DEFAULT_MEMORY_MB = 64;
 const BYTES_PER_MB = 1024 * 1024;
-const WORKER_STARTUP_MS = 10_000;
-const WALL_POLL_MS = 10;
+export const WORKER_STARTUP_MS = 10_000;
+const BUDGET_POLL_MS = 10;
 const WALL_WAIT_SETTLE_MS = 25;
+const INTERRUPT_SETTLE_MS = 25;
 const MAX_TIMER_MS = 2_147_483_647;
 
 export type HostDispatch = (method: string, args: unknown[]) => Promise<unknown>;
@@ -38,11 +39,12 @@ export async function runSandboxedScript(
   code: string,
   dispatch: HostDispatch,
   caps: ScriptCaps,
+  onStarted?: () => void,
 ): Promise<ScriptResult> {
   const cpuMs = caps.cpu_ms ?? DEFAULT_CPU_MS;
   const memoryMb = caps.mem_mb ?? DEFAULT_MEMORY_MB;
   const memoryBytes = Math.floor(memoryMb * BYTES_PER_MB);
-  if (!Number.isFinite(cpuMs) || cpuMs <= 0 || cpuMs > MAX_TIMER_MS - WALL_WAIT_SETTLE_MS) {
+  if (!Number.isFinite(cpuMs) || cpuMs <= 0 || cpuMs > MAX_TIMER_MS - INTERRUPT_SETTLE_MS) {
     return { ok: false, error: "CPU cap must be positive and fit the watchdog timer" };
   }
   if (!Number.isSafeInteger(memoryBytes) || memoryBytes <= 0 || memoryBytes > 0xffff_ffff) {
@@ -66,6 +68,9 @@ export async function runSandboxedScript(
 
   return new Promise((resolve) => {
     let currentWallDeadline = initialWallDeadline;
+    let startedAt: number | undefined;
+    let dispatchStartedAt: number | undefined;
+    let dispatchTimeMs = 0;
     let stopped = false;
     let startupTimer: ReturnType<typeof setTimeout> | undefined;
     let wallTimer: ReturnType<typeof setTimeout> | undefined;
@@ -111,6 +116,17 @@ export async function runSandboxedScript(
       if (next !== currentWallDeadline) armWallTimer();
     };
 
+    const pollBudgets = () => {
+      refreshWallDeadline();
+      if (stopped || startedAt === undefined) return;
+      const now = performance.now();
+      const pendingDispatchTime = dispatchStartedAt === undefined ? 0 : now - dispatchStartedAt;
+      // The worker enforces the precise CPU budget. This also bounds native WASM stalls.
+      if (now - startedAt - dispatchTimeMs - pendingDispatchTime > cpuMs + INTERRUPT_SETTLE_MS) {
+        finish({ ok: false, error: `Harness script hit the CPU time cap (${cpuMs} ms) or stalled at the memory cap (${memoryMb} MB)` });
+      }
+    };
+
     const answerCall = async (method: string, serializedArgs: string) => {
       if (stopped) return;
       refreshWallDeadline();
@@ -124,16 +140,15 @@ export async function runSandboxedScript(
       try {
         const args: unknown = JSON.parse(serializedArgs);
         if (!Array.isArray(args)) throw new Error("Host call arguments must be an array");
-        const value = await dispatch(method, args);
-        refreshWallDeadline();
-        if (stopped) return;
-        if (Date.now() >= currentWallDeadline) {
-          finish({ ok: false, error: "Script exceeded the wall deadline" });
-          return;
+        let value: unknown;
+        dispatchStartedAt = performance.now();
+        try { value = await dispatch(method, args); }
+        finally {
+          dispatchTimeMs += performance.now() - dispatchStartedAt;
+          dispatchStartedAt = undefined;
         }
-        const serializedReply = JSON.stringify({ ok: true, value });
-        if (typeof serializedReply !== "string") throw new Error("Host call result could not be serialized");
-        reply = serializedReply;
+        if (stopped) return;
+        reply = JSON.stringify({ ok: true, value });
       } catch (error) {
         reply = JSON.stringify({ ok: false, error: errorMessage(error) });
       }
@@ -157,7 +172,9 @@ export async function runSandboxedScript(
       if (stopped) return;
       switch (data.kind) {
         case "started":
+          startedAt = performance.now();
           if (startupTimer) clearTimeout(startupTimer);
+          onStarted?.();
           refreshWallDeadline();
           break;
         case "call":
@@ -169,7 +186,11 @@ export async function runSandboxedScript(
 
     startupTimer = setTimeout(() => finish({ ok: false, error: "Sandbox worker startup timed out" }), WORKER_STARTUP_MS);
     armWallTimer();
-    wallPoll = setInterval(refreshWallDeadline, WALL_POLL_MS);
+    if (stopped) {
+      port2.close();
+      return;
+    }
+    wallPoll = setInterval(pollBudgets, BUDGET_POLL_MS);
     const job: SandboxJob = { code, prelude: caps.prelude, cpuMs, memoryMb, memoryBytes, port: port2, signal, wallDeadline };
     try { worker.postMessage(job, [port2]); }
     catch {

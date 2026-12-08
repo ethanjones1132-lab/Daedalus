@@ -131,15 +131,28 @@ test("the bundled server includes the worker and the wasm", async () => {
     });
     const worker = await Bun.build({
       entrypoints: [path.resolve(import.meta.dir, "../code-mode/sandbox-worker.ts")],
-      outfile: path.join(outputDir, "sandbox-worker.ts"),
+      outdir: outputDir,
+      naming: { entry: "sandbox-worker.ts", asset: "[name].[ext]" },
       target: "bun",
     });
 
     expect(main.success).toBe(true);
     expect(worker.success).toBe(true);
-    expect(worker.outputs.some(({ path: outputPath }) => outputPath.includes("sandbox-worker"))).toBe(true);
-    expect(worker.outputs.some(({ path: outputPath }) => outputPath.includes("quickjs-") && outputPath.endsWith(".wasm"))).toBe(true);
+    const serverEntry = main.outputs.find(({ path: outputPath }) => path.basename(outputPath) === "sandbox.js");
+    expect(await serverEntry?.text()).toMatch(/new URL\(["']\.\/sandbox-worker\.ts["'],\s*import\.meta\.url\)/);
+    expect(worker.outputs.map(({ path: outputPath }) => path.basename(outputPath))).toContain("quickjs.wasm");
+    const workerEntry = worker.outputs.find(({ path: outputPath }) => path.basename(outputPath) === "sandbox-worker.ts");
+    expect(await workerEntry?.text()).toMatch(/["']\.\/quickjs\.wasm["']/);
   } finally {
     await rm(outputDir, { recursive: true, force: true });
   }
+});
+
+test("Tauri ships the sandbox worker and wasm beside the server bundle", async () => {
+  const config = await Bun.file(path.resolve(import.meta.dir, "../../../src-tauri/tauri.conf.json")).json();
+  expect(config.bundle.resources).toMatchObject({
+    "../server-jarvis/dist/index.js": "index.js",
+    "../server-jarvis/dist/sandbox-worker.ts": "sandbox-worker.ts",
+    "../server-jarvis/dist/quickjs.wasm": "quickjs.wasm",
+  });
 });

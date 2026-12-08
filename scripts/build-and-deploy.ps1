@@ -147,6 +147,10 @@ $distMcp = Join-Path $serverDir 'dist\mcp-stdio-server.js'
 if (-not (Test-Path $distMcp)) { Die "mcp-stdio-server bundle not produced at $distMcp" }
 $distTokenizer = Join-Path $serverDir 'dist\tokenizer.cjs'
 if (-not (Test-Path $distTokenizer)) { Die "tokenizer bundle not produced at $distTokenizer" }
+$distSandboxWorker = Join-Path $serverDir 'dist\sandbox-worker.ts'
+if (-not (Test-Path $distSandboxWorker)) { Die "sandbox worker not produced at $distSandboxWorker" }
+$distQuickjsWasm = Join-Path $serverDir 'dist\quickjs.wasm'
+if (-not (Test-Path $distQuickjsWasm)) { Die "QuickJS WASM not produced at $distQuickjsWasm" }
 # The bake must have folded the identity in. A bundle that still reads the
 # environment at runtime reports git_sha "dev" and /health can no longer
 # tell which build is answering - so this is checked, not assumed.
@@ -216,6 +220,8 @@ Deploy-File $exeOut 'Jarvis.exe'
 Deploy-File $exeOut 'home-base.exe'
 Deploy-File $distJs 'index.js'
 Deploy-File $distTokenizer 'tokenizer.cjs'
+Deploy-File $distSandboxWorker 'sandbox-worker.ts'
+Deploy-File $distQuickjsWasm 'quickjs.wasm'
 $distMcpJs = Join-Path $serverDir 'dist\mcp-stdio-server.js'
 Deploy-File $distMcpJs 'mcp-stdio-server.js'
 Deploy-File $metricsScript 'automate_inference_metrics.py'
@@ -268,6 +274,8 @@ $manifest = @{
     source_tree_sha256 = $sourceTreeSha256
     index_js_sha256 = (Get-FileHash "$desktop\index.js" -Algorithm SHA256).Hash
     tokenizer_js_sha256 = (Get-FileHash "$desktop\tokenizer.cjs" -Algorithm SHA256).Hash
+    sandbox_worker_sha256 = (Get-FileHash "$desktop\sandbox-worker.ts" -Algorithm SHA256).Hash
+    quickjs_wasm_sha256 = (Get-FileHash "$desktop\quickjs.wasm" -Algorithm SHA256).Hash
     inference_metrics_sha256 = (Get-FileHash "$desktop\automate_inference_metrics.py" -Algorithm SHA256).Hash
     claude_proxy_sha256 = (Get-FileHash "$desktop\resources\claude_cli_proxy.py" -Algorithm SHA256).Hash
     opencode_go_models_sha256 = (Get-FileHash "$desktop\resources\opencode_go_openai_models.json" -Algorithm SHA256).Hash

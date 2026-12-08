@@ -1,4 +1,4 @@
-import { runSandboxedScript, type ScriptResult } from "../code-mode/sandbox";
+import { runSandboxedScript, WORKER_STARTUP_MS, type ScriptResult } from "../code-mode/sandbox";
 import type { HarnessScriptApi } from "./script-api";
 
 const DEFAULT_CPU_MS = 2_000;
@@ -24,14 +24,18 @@ function callApi(api: HarnessScriptApi, method: string, args: unknown[]): unknow
   }
 }
 
-const harnessPrelude = `globalThis.harness = Object.freeze({
-  list: (...args) => host.call("list", ...args),
-  describe: (...args) => host.call("describe", ...args),
-  state: (...args) => host.call("state", ...args),
-  attach: (...args) => host.call("attach", ...args),
-  switch: (...args) => host.call("switch", ...args),
-  spawn: (...args) => host.call("spawn", ...args),
-  request: (...args) => host.call("request", ...args),
+const harnessPrelude = `Object.defineProperty(globalThis, "harness", {
+  value: Object.freeze({
+    list: (...args) => host.call("list", ...args),
+    describe: (...args) => host.call("describe", ...args),
+    state: (...args) => host.call("state", ...args),
+    attach: (...args) => host.call("attach", ...args),
+    switch: (...args) => host.call("switch", ...args),
+    spawn: (...args) => host.call("spawn", ...args),
+    request: (...args) => host.call("request", ...args),
+  }),
+  writable: false,
+  configurable: false,
 });`;
 
 export async function runScript(
@@ -41,13 +45,13 @@ export async function runScript(
 ): Promise<ScriptResult> {
   const cpuMs = caps?.cpu_ms ?? DEFAULT_CPU_MS;
   const memoryMb = caps?.mem_mb ?? 64;
-  const wallDeadlineAt = Date.now() + cpuMs + ADAPTER_WALL_GRACE_MS;
+  let wallDeadlineAt = Date.now() + WORKER_STARTUP_MS;
   const result = await runSandboxedScript(code, async (method, args) => callApi(api, method, args), {
     cpu_ms: caps?.cpu_ms,
     mem_mb: caps?.mem_mb,
     wall_deadline_at: () => wallDeadlineAt,
     prelude: harnessPrelude,
-  });
+  }, () => { wallDeadlineAt = Date.now() + cpuMs + ADAPTER_WALL_GRACE_MS; });
   if (!result.ok && /wall deadline/i.test(result.error ?? "")) {
     return { ok: false, error: `Harness script hit the CPU time cap (${cpuMs} ms) or stalled at the memory cap (${memoryMb} MB)` };
   }

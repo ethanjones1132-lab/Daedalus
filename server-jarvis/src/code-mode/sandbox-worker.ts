@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
 import { receiveMessageOnPort } from "node:worker_threads";
 import { EvalFlags, JSException, QuickJS, type JSValueHandle } from "quickjs-wasi";
-import wasmPath from "quickjs-wasi/quickjs.wasm" with { type: "file" };
+// The file import resolves to the package asset in source runs and ./quickjs.wasm in the bundle.
+import quickjsWasmPath from "quickjs-wasi/quickjs.wasm" with { type: "file" };
 import type { SandboxJob, SandboxMessage, ScriptResult } from "./sandbox";
 
 declare const self: Worker;
@@ -70,7 +71,7 @@ async function run({ code, prelude, cpuMs, memoryMb, memoryBytes, port, signal, 
 
   try {
     using vm = await QuickJS.create({
-      wasm: await Bun.file(resolve(import.meta.dir, wasmPath)).arrayBuffer(),
+      wasm: await Bun.file(resolve(import.meta.dir, quickjsWasmPath)).arrayBuffer(),
       memoryLimit: memoryBytes,
       interruptHandler: timeExceeded,
       timezoneOffset: 0,

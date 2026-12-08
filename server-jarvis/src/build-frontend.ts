@@ -46,7 +46,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -156,8 +156,12 @@ function buildServerBundle(): void {
     [
       "build",
       "./src/code-mode/sandbox-worker.ts",
-      "--outfile",
-      "./dist/sandbox-worker.ts",
+      "--outdir",
+      "./dist",
+      "--entry-naming",
+      "sandbox-worker.ts",
+      "--asset-naming",
+      "[name].[ext]",
       "--target",
       "bun",
     ],
@@ -168,13 +172,12 @@ function buildServerBundle(): void {
   const tokenizerCjs = join(serverDir, "dist", "tokenizer.cjs");
   const mcpJs = join(serverDir, "dist", "mcp-stdio-server.js");
   const sandboxWorker = join(serverDir, "dist", "sandbox-worker.ts");
+  const quickjsWasm = join(serverDir, "dist", "quickjs.wasm");
   if (!existsSync(indexJs)) throw new Error("server bundle not produced at " + indexJs);
   if (!existsSync(tokenizerCjs)) throw new Error("tokenizer bundle not produced at " + tokenizerCjs);
   if (!existsSync(mcpJs)) throw new Error("mcp-stdio-server bundle not produced at " + mcpJs);
   if (!existsSync(sandboxWorker)) throw new Error("code-mode sandbox worker not produced at " + sandboxWorker);
-  if (!readdirSync(join(serverDir, "dist")).some((name) => name.startsWith("quickjs-") && name.endsWith(".wasm"))) {
-    throw new Error("code-mode QuickJS WASM asset not produced in " + join(serverDir, "dist"));
-  }
+  if (!existsSync(quickjsWasm)) throw new Error("code-mode QuickJS WASM asset not produced at " + quickjsWasm);
   const indexBytes = statSync(indexJs).size;
   // The harness selector and its checkpoint journal crossed the old 2MB tripwire.
   // 2.2MB still rejects an accidental large dependency.

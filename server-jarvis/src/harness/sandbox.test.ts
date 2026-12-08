@@ -20,6 +20,35 @@ test("an infinite loop is killed at the CPU cap", async () => {
   expect(await runScript("harness.list().length", api)).toEqual({ ok: true, value: 0 });
 });
 
+test("the harness wall budget starts after slow worker startup", async () => {
+  const NativeWorker = globalThis.Worker;
+  globalThis.Worker = class extends NativeWorker {
+    private sendTimer?: ReturnType<typeof setTimeout>;
+
+    override postMessage(job: unknown, transfer: Transferable[]): void {
+      this.sendTimer = setTimeout(() => super.postMessage(job, transfer), 450);
+    }
+
+    override terminate(): void {
+      clearTimeout(this.sendTimer);
+      super.terminate();
+    }
+  };
+  try {
+    expect(await runScript("return 7;", api, { cpu_ms: 100 })).toEqual({ ok: true, value: 7 });
+  } finally {
+    globalThis.Worker = NativeWorker;
+  }
+});
+
+test("guest code cannot replace or delete the harness global", async () => {
+  expect(await runScript(`
+    const assigned = Reflect.set(globalThis, "harness", {});
+    const removed = Reflect.deleteProperty(globalThis, "harness");
+    return { assigned, removed, frozen: Object.isFrozen(harness), list: harness.list() };
+  `, api)).toEqual({ ok: true, value: { assigned: false, removed: false, frozen: true, list: [] } });
+});
+
 test("unbounded allocation hits the memory cap before the CPU cap", async () => {
   const result = await runScript(`
     const growth = [];

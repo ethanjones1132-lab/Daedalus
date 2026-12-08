@@ -54,6 +54,45 @@ Describe 'verify-deploy installer provenance' {
     }
 }
 
+Describe 'verify-deploy sandbox artifacts' {
+    BeforeEach {
+        # Run the verifier's artifact loop against fixture files without touching the desktop.
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+        $loop = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.ForEachStatementAst] -and
+                $node.Condition.Extent.Text.Contains('quickjs_wasm_sha256')
+        }, $false)
+        $verifySandbox = [scriptblock]::Create($loop.Extent.Text)
+        $deployDir = $TestDrive
+        $worker = Join-Path $deployDir 'sandbox-worker.ts'
+        $wasm = Join-Path $deployDir 'quickjs.wasm'
+        Set-Content -LiteralPath $worker -Value 'worker fixture'
+        Set-Content -LiteralPath $wasm -Value 'wasm fixture'
+        $manifest = @{
+            sandbox_worker_sha256 = (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash
+            quickjs_wasm_sha256 = (Get-FileHash -LiteralPath $wasm -Algorithm SHA256).Hash
+        }
+        $ErrorActionPreference = 'Stop'
+    }
+
+    It 'accepts matching sandbox files' {
+        & $verifySandbox
+    }
+
+    It 'rejects a mismatched worker hash' {
+        Set-Content -LiteralPath $worker -Value 'changed worker'
+        { & $verifySandbox } | Should Throw 'sandbox-worker.ts'
+    }
+
+    It 'rejects a missing WASM file' {
+        Remove-Item -LiteralPath $wasm
+        { & $verifySandbox } | Should Throw 'quickjs.wasm'
+    }
+}
+
 Describe 'verify-deploy repoRoot default resolution' {
     It 'no longer hardcodes a repo root path (a copied verifier inspects its own tree)' {
         # Regression for the removed C:\Projects\home-base-recovered default.
