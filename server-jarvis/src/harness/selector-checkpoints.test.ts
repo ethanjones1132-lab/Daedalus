@@ -111,6 +111,6 @@ test("sessions, denials, and same basenames stay distinct across a restart", () 
 
   const db = new Database(dbPath);
   const meta = db.query("SELECT version FROM selector_journal_meta").get() as { version: number };
-  expect(meta.version).toBe(1);
+  expect(meta.version).toBe(2);
   db.close();
 });

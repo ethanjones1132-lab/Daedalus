@@ -836,7 +836,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     return batch;
   };
 
-  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, stateCard, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle, workDeadlineAt }) => {
+  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, stateCard, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle, workDeadlineAt }) => {
     const readOnly = read_only === true;
     const local = localMakerFor(manifest, signal);
     const batch = latestChecks.get(manifest);
@@ -871,6 +871,8 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
           ...(onFileEvidence ? { onFileEvidence } : {}),
           ...(onWriteIntent ? { onWriteIntent } : {}),
           ...(onWriteSettled ? { onWriteSettled } : {}),
+          ...(resumeWork ? { resumeWork } : {}),
+          ...(onResumeWriteConflict ? { onResumeWriteConflict } : {}),
           ...(readBundle ? { readBundle: true } : {}),
           onMutation: (written) => { writtenPaths.push(written); },
           runSensors: () => runSensorBatch({ manifest, signal, store: deps.store, spawn, now: deps.now }),

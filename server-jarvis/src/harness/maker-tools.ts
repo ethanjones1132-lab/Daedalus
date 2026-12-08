@@ -1,10 +1,13 @@
 import path from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import type { JarvisConfig } from "../config";
 import { registerFilesystemBundle } from "../filesystem-bundle";
+import { contentSha256 } from "../orchestration/content-fingerprint";
 import type { ContentFingerprint } from "../orchestration/content-fingerprint";
 import { createToolRuntime, makeExecutionContext, toolResultModelText, type ExecutionContext } from "../tool-runtime";
 import type { HarnessMakerInput, HarnessSensorBatch } from "./controller";
 import { MAKER_TOOL_OUTPUT_MAX_CHARS, type HarnessMakerFileReadRange, type HarnessMakerReadRange, type HarnessMakerTool } from "./inkling-maker";
+import { resumeWorkWrite } from "./selector-checkpoints";
 
 const PROJECT_TOOLS = new Set(["read_file", "list_directory", "glob", "grep", "edit_file", "write_file"]);
 /** Everything that can change the workspace through the scoped filesystem tools. */
@@ -50,6 +53,9 @@ export interface HarnessMakerToolOptions {
   /** Journal hook. The filesystem handler calls it when a write settles. */
   onWriteIntent?: ExecutionContext["onWriteIntent"];
   onWriteSettled?: ExecutionContext["onWriteSettled"];
+  /** Durable work identity for pre-approval duplicate-write suppression. */
+  resumeWork?: { workId: string; dbPath?: string };
+  onResumeWriteConflict?: (path: string) => void;
   /** One scoped read of several related files. Independent of the stable-cache flag. */
   readBundle?: boolean;
 }
@@ -91,6 +97,26 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
             ok: false,
             output: "Scratch probe files are not part of the project. Verify with run_sensors, then finish.",
           };
+        }
+        if (definition.name === "write_file" && input.resumeWork && typeof args.content === "string") {
+          const relative = strictWorkspaceRelative(projectRoot, args.path);
+          if (relative) {
+            let resumed: ReturnType<typeof resumeWorkWrite> | undefined;
+            try {
+              resumed = resumeWorkWrite({
+                workId: input.resumeWork.workId,
+                path: relative,
+                sha256: contentSha256(args.content),
+                ...(input.resumeWork.dbPath ? { dbPath: input.resumeWork.dbPath } : {}),
+              });
+            } catch {
+              // A checkpoint read failure falls through to normal approval and execution.
+            }
+            if (resumed?.reason === "different_work") input.onResumeWriteConflict?.(relative);
+            if (resumed?.reason === "already_applied" && await workspaceFileHasHash(projectRoot, relative, contentSha256(args.content))) {
+              return { ok: true, output: "already applied", path: relative, changed: false };
+            }
+          }
         }
         const previousEffects = ctx.write_effects?.length ?? 0;
         const id = callId ?? crypto.randomUUID();
@@ -138,6 +164,28 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
     });
   }
   return tools;
+}
+
+function strictWorkspaceRelative(root: string, value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const resolvedRoot = path.resolve(root);
+  const target = path.resolve(resolvedRoot, value);
+  const relative = path.relative(resolvedRoot, target);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
+  return relative.replace(/\\/g, "/");
+}
+
+async function workspaceFileHasHash(root: string, relative: string, expectedSha256: string): Promise<boolean> {
+  try {
+    const canonicalRoot = realpathSync(root);
+    const target = realpathSync(path.resolve(canonicalRoot, relative));
+    const resolved = path.relative(canonicalRoot, target);
+    if (!resolved || resolved === ".." || resolved.startsWith(`..${path.sep}`) || path.isAbsolute(resolved)) return false;
+    if (!statSync(target).isFile()) return false;
+    return contentSha256(readFileSync(target)) === expectedSha256;
+  } catch {
+    return false;
+  }
 }
 
 async function readMakerFile(

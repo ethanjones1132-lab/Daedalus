@@ -9,7 +9,7 @@ import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
 import { MAX_ATTACHMENTS, runSelectorLoop, type SelectorLoopResult } from "./selector-loop";
 import { renderSensorEvidence } from "./selector-handoff";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
-import { createTurnJournal, projectWorkHandoff, recordWorkHandoff, type TurnJournal } from "./selector-checkpoints";
+import { createTurnJournal, projectWorkHandoff, saveLedger, type TurnJournal } from "./selector-checkpoints";
 import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evaluateContract, missingBrowserDependencies, receiptsFromSensors, type CheckReceipt, type ReceiptOutcome } from "./selector-contract";
 import { fingerprintTextFiles, runBrowserInteractionVerifier, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-verify";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
@@ -50,6 +50,8 @@ export interface ChatSelectorInput {
   sessionId?: string;
   turnId?: string;
   ledger?: WorkLedger;
+  /** A user's brief continuation note, kept out of the original objective. */
+  resumeNote?: string;
   finalizationReserveMs?: number;
   /** Set when the route decision already locked read-only permission. */
   readOnly?: boolean;
@@ -87,6 +89,10 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     objective: input.handoff?.objective ?? input.message,
     workspace: input.workspace,
   });
+  const renderLedgerCard = (audience: "maker" | "selector", budget: StateCardBudget): string => {
+    const card = renderStateCard(ledger, { audience, budget });
+    return input.resumeNote ? `${card}\n\nResume note: ${input.resumeNote}` : card;
+  };
   const deletedPaths = new Set<string>();
   for (const file of ledger.files) {
     const bytes = readLedgerFile(input.workspace, file.path);
@@ -182,7 +188,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     provenBasenames: () => [...proven],
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
-    stateCard: (audience, budget) => renderStateCard(ledger, { audience, budget }),
+    stateCard: (audience, budget) => renderLedgerCard(audience, budget),
     onState: (update) => { ledger = update(ledger); },
     deadlineAt: input.deadlineAt,
     ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}),
@@ -250,7 +256,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           }
           return batch;
         },
-        stateCard: () => renderStateCard(ledger, { audience: "maker", budget: makerCardBudget() }),
+        stateCard: () => renderLedgerCard("maker", makerCardBudget()),
         runMaker: (makerInput) => input.runMaker({
           ...makerInput,
           chat_authority: true,
@@ -341,6 +347,19 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               },
             });
           },
+          ...(input.handoff ? {
+            resumeWork: {
+              workId: input.handoff.workId,
+              ...(input.handoff.dbPath ? { dbPath: input.handoff.dbPath } : {}),
+            },
+            onResumeWriteConflict: (filePath: string) => {
+              ledger = recordFailedAttempt(ledger, {
+                tool: "write_file",
+                path: filePath,
+                reason: "write path is recorded under another work",
+              });
+            },
+          } : {}),
           onWriteSettled: (effect) => {
             journal?.record({
               kind: "effect",
@@ -446,9 +465,9 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       text += "\nOpen in browser: " + verifiedEntry;
     }
     const persisted = input.handoff
-      ? persistSelectorHandoff(input, journal, selected, text, verifiedEntry)
-      : text;
-    return { ...selected, text: persisted, ledger };
+      ? persistSelectorLedger(input, journal, selected, text, ledger)
+      : { text, ledger };
+    return { ...selected, text: persisted.text, ledger: persisted.ledger };
   } finally {
     journal?.close();
   }
@@ -482,67 +501,40 @@ function openSelectorJournal(input: ChatSelectorInput): TurnJournal {
   }
 }
 
-function persistSelectorHandoff(
+function persistSelectorLedger(
   input: ChatSelectorInput,
   journal: TurnJournal | undefined,
   selected: SelectorLoopResult,
   text: string,
-  verifiedEntry?: string,
-): string {
+  ledger: WorkLedger,
+): { text: string; ledger: WorkLedger } {
   const handoff = input.handoff;
-  if (!handoff) return text;
-  const checkpoint = journal?.checkpoint();
-  // Keep the last effect for each file in the handoff. The journal retains each edit.
-  const latestEffects = new Map((checkpoint?.effects ?? []).map(effect => [
-    path.resolve(input.workspace, effect.path), effect,
-  ]));
-  const observed = [...latestEffects.values()].flatMap(effect =>
-    effect.afterSha256 ? [{ path: effect.path, sha256: effect.afterSha256 }] : []);
-  const unverified = selected.subtype === "partial" ? observed.filter(file =>
-    !verifiedEntry || path.relative(path.resolve(input.workspace, verifiedEntry), path.resolve(input.workspace, file.path)) !== "",
-  ).map(file => file.path) : [];
-  const explicitMissing = inputMissingFromText(selected.text);
-  if (selected.subtype === "partial" && !input.files && deriveBrowserContract(input.message)) {
-    const snapshot = diskBrowserFiles(input.workspace);
-    if (!snapshot.some(file => /(?:^|\/)index\.html$/i.test(file.path))) explicitMissing.push("index.html");
-    explicitMissing.push(...missingBrowserDependencies(snapshot));
-  }
-  const missing = selected.subtype === "partial"
-    ? explicitMissing.length > 0 ? [...new Set(explicitMissing)] : observed.length === 0 ? ["requested work"] : []
-    : [];
-  const metrics = checkpoint?.makerActivity;
-  const record = {
-    workId: handoff.workId,
-    sessionId: input.sessionId ?? "selector",
-    objective: handoff.objective,
-    workspace: input.workspace,
-    completed: selected.subtype === "success" ? observed.map((file) => file.path) : [],
-    observed,
-    lastCheck: [...(checkpoint?.checks ?? [])].reverse().map((check) => typeof check.summary === "string" ? check.summary : "").find(Boolean) ?? null,
-    nextAction: missing.length > 0
-      ? `Complete ${missing.join(", ")}, then verify the result.`
-      : selected.subtype === "partial" ? "Continue the unfinished objective, then verify it." : "Review the completed result.",
-    stopReason: selected.code ?? selected.subtype,
-    startedAt: handoff.startedAt,
-    endedAt: new Date().toISOString(),
-    ...(handoff.dbPath ? { dbPath: handoff.dbPath } : {}),
-    model: handoff.model,
-    toolCount: metrics?.toolCalls ?? 0,
-    modelRequestCount: metrics?.requests ?? 0,
-    tokenUsage: metrics && (metrics.promptTokens !== null || metrics.completionTokens !== null)
-      ? { prompt: metrics.promptTokens, completion: metrics.completionTokens }
-      : "unavailable" as const,
-    missing,
-    unverified,
-  };
+  if (!handoff) return { text, ledger };
+  const activity = journal?.checkpoint().makerActivity;
+  const withUsage = activity ? {
+    ...ledger,
+    usage: {
+      requests: Math.max(ledger.usage.requests, activity.requests),
+      toolCalls: Math.max(ledger.usage.toolCalls, activity.toolCalls),
+      promptTokens: activity.promptTokens ?? ledger.usage.promptTokens,
+      completionTokens: activity.completionTokens ?? ledger.usage.completionTokens,
+    },
+  } : ledger;
+  const unresolved = withUsage.requirements.find((requirement) => requirement.state !== "verified");
+  const nextAction = withUsage.nextAction?.trim()
+    ? withUsage.nextAction
+    : unresolved
+      ? `Resolve ${unresolved.id}: ${unresolved.text}`
+      : selected.subtype === "success" ? "Review the completed result." : null;
+  const persistedLedger = { ...withUsage, nextAction };
   try {
-    recordWorkHandoff(record);
+    saveLedger(persistedLedger, handoff.dbPath);
   } catch {
-    return text;
+    return { text, ledger };
   }
-  if (selected.subtype === "success") return text;
-  const rendered = projectWorkHandoff(record).rendered;
-  return text.includes(rendered) ? text : `${text}\n${rendered}`;
+  if (selected.subtype === "success") return { text, ledger: persistedLedger };
+  const rendered = projectWorkHandoff(persistedLedger).rendered;
+  return { text: text.includes(rendered) ? text : `${text}\n${rendered}`, ledger: persistedLedger };
 }
 
 function recordMakerActivity(journal: TurnJournal | undefined, event: HarnessMakerActivityEvent, attachment: number): void {
@@ -619,17 +611,6 @@ function readLedgerFile(workspace: string, filePath: string): Buffer | null | un
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
     return undefined;
   }
-}
-
-function inputMissingFromText(text: string): string[] {
-  const explicit = [...text.matchAll(/(?:Missing|Open):\s*([^\n.]+)/gi)]
-    .flatMap((match) => match[1]?.split(/[,;]/) ?? [])
-    .map((item) => item.trim())
-    .filter(Boolean);
-  const reported = [...text.matchAll(/([^\n.!?]{1,240}\b(?:is|are|was|were)\s+(?:not\s+implemented|missing|incomplete))\b/gi)]
-    .map((match) => match[1]?.trim())
-    .filter((item): item is string => Boolean(item));
-  return [...new Set([...explicit, ...reported])].slice(0, 10);
 }
 
 function renderBrowserWriteFeedback(

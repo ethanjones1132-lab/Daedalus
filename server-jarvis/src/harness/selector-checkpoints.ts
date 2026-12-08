@@ -1,10 +1,12 @@
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "fs";
-import { dirname } from "path";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, type Dirent } from "node:fs";
+import path, { dirname } from "node:path";
+import { contentSha256 } from "../orchestration/content-fingerprint";
 import type { RouteDecision, UnfinishedWork } from "./selector-gate";
 import { serverStateDbPath } from "./store";
+import { createLedger, observeFile, renderStateCard, type SeenRange, type WorkLedger } from "./work-ledger";
 
-const JOURNAL_VERSION = 1;
+const JOURNAL_VERSION = 2;
 const SUMMARY_LIMIT = 500;
 
 export type JournalKind = "intent" | "effect" | "check" | "finding" | "denial" | "conflict" | "maker_activity";
@@ -118,6 +120,20 @@ export function migrateSelectorJournal(db: Database): void {
       payload_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS selector_work_ledger (
+      work_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      workspace TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      payload_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS selector_work_files (
+      work_id TEXT NOT NULL,
+      path TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      PRIMARY KEY (work_id, path)
+    );
     CREATE TABLE IF NOT EXISTS selector_dispatch (
       session_id TEXT NOT NULL,
       seq INTEGER NOT NULL,
@@ -133,6 +149,9 @@ export function migrateSelectorJournal(db: Database): void {
   `);
   const version = db.query("SELECT version FROM selector_journal_meta").get() as { version: number } | null;
   if (!version) db.run("INSERT INTO selector_journal_meta (version) VALUES (?)", [JOURNAL_VERSION]);
+  else if (version.version < JOURNAL_VERSION) {
+    db.run("UPDATE selector_journal_meta SET version = ?", [JOURNAL_VERSION]);
+  }
 }
 
 /** Persist the route before a model call. A direct turn leaves the unfinished selector objective in place. */
@@ -181,9 +200,12 @@ export function recoverUnfinishedWork(sessionId: string, workspace: string, dbPa
        ORDER BY seq DESC LIMIT 1`,
     ).get(sessionId) as { work_id: string; objective: string; workspace: string } | null;
     if (!row || !sameWorkspace(row.workspace, workspace)) return undefined;
-    const saved = db.query("SELECT payload_json FROM selector_work_handoff WHERE work_id = ? AND session_id = ?")
+    const savedLedger = db.query("SELECT payload_json FROM selector_work_ledger WHERE work_id = ? AND session_id = ?")
       .get(row.work_id, sessionId) as { payload_json: string } | null;
-    if (saved && (JSON.parse(saved.payload_json) as WorkHandoff).stopReason === "success") return undefined;
+    if (savedLedger && (JSON.parse(savedLedger.payload_json) as WorkLedger).nextAction === "Review the completed result.") return undefined;
+    const savedHandoff = db.query("SELECT payload_json FROM selector_work_handoff WHERE work_id = ? AND session_id = ?")
+      .get(row.work_id, sessionId) as { payload_json: string } | null;
+    if (savedHandoff && (JSON.parse(savedHandoff.payload_json) as WorkHandoff).stopReason === "success") return undefined;
     return { workId: row.work_id, objective: row.objective, workspace: row.workspace };
   } finally {
     db.close();
@@ -213,6 +235,191 @@ export interface WorkHandoff {
   tokenUsage: { prompt: number | null; completion: number | null } | "unavailable";
   missing: string[];
   unverified: string[];
+}
+
+/** Convert the bounded v1 summary into the current durable work ledger shape. */
+export function ledgerFromHandoffV1(handoff: WorkHandoff): WorkLedger {
+  const ledger = createLedger({
+    workId: handoff.workId ?? "legacy-work",
+    sessionId: handoff.sessionId ?? "legacy-session",
+    objective: handoff.objective ?? "",
+    workspace: handoff.workspace,
+  });
+  const files = new Map<string, WorkLedger["files"][number]>();
+  for (const observed of handoff.observed) {
+    const filePath = observed.path.replace(/\\/g, "/");
+    files.set(filePath, {
+      path: filePath,
+      lines: 0,
+      sha256: observed.sha256,
+      outline: [],
+      seen: [],
+      written: true,
+      changedOutside: false,
+      writtenHashes: [observed.sha256],
+    });
+  }
+  ledger.files = [...files.values()];
+  ledger.deliverables = handoff.completed.map((text, index) => ({
+    id: /^D\d+$/i.test(text) ? text.toUpperCase() : `D${index + 1}`,
+    text,
+    status: "done",
+  }));
+  ledger.requirements = [
+    ...handoff.missing.map((text, index) => ({
+      id: `legacy-missing-${index + 1}`,
+      text,
+      state: "open" as const,
+      evidence: null,
+    })),
+    ...handoff.unverified.map((text, index) => ({
+      id: `legacy-unverified-${index + 1}`,
+      text,
+      state: "open" as const,
+      evidence: null,
+    })),
+  ];
+  ledger.nextAction = handoff.nextAction || null;
+  ledger.usage = {
+    requests: handoff.modelRequestCount ?? 0,
+    toolCalls: handoff.toolCount ?? 0,
+    promptTokens: handoff.tokenUsage === "unavailable" ? null : handoff.tokenUsage.prompt,
+    completionTokens: handoff.tokenUsage === "unavailable" ? null : handoff.tokenUsage.completion,
+  };
+  return ledger;
+}
+
+/** Merge same-hash read ranges before bounding persisted history. */
+export function compactLedger(ledger: WorkLedger): WorkLedger {
+  const files = ledger.files.map((file) => ({
+    ...file,
+    path: normalizeWorkspacePath(ledger.workspace, file.path),
+    outline: file.outline.map((entry) => ({ ...entry })),
+    seen: compactSeenRanges(file.seen),
+    writtenHashes: [...file.writtenHashes],
+  }));
+  return {
+    ...ledger,
+    requirements: ledger.requirements.map((requirement) => ({ ...requirement })),
+    deliverables: ledger.deliverables.map((deliverable) => ({ ...deliverable })),
+    ...(ledger.suggestion ? { suggestion: { ...ledger.suggestion } } : {}),
+    ...(ledger.gaps ? { gaps: [...ledger.gaps] } : {}),
+    files,
+    failedAttempts: ledger.failedAttempts.slice(-30).map((attempt) => ({ ...attempt })),
+    checks: ledger.checks.slice(-50).map((check) => ({ ...check })),
+    blockers: ledger.blockers.map((blocker) => ({ ...blocker })),
+    usage: { ...ledger.usage },
+  };
+}
+
+/** Persist only bounded ledger state and exact written-file ownership. */
+export function saveLedger(ledger: WorkLedger, dbPath = serverStateDbPath()): void {
+  const db = openJournalDb(dbPath);
+  try {
+    saveLedgerToDb(db, ledger);
+  } finally {
+    db.close();
+  }
+}
+
+/** Read a work ledger, lazily migrating its v1 handoff row when needed. */
+export function loadLedger(workId: string, dbPath = serverStateDbPath()): WorkLedger | undefined {
+  const db = openJournalDb(dbPath);
+  try {
+    const row = db.query(
+      "SELECT payload_json FROM selector_work_ledger WHERE work_id = ?",
+    ).get(workId) as { payload_json: string } | null;
+    let ledger: WorkLedger | undefined;
+    if (row) {
+      ledger = JSON.parse(row.payload_json) as WorkLedger;
+    } else {
+      const legacy = db.query(
+        "SELECT payload_json FROM selector_work_handoff WHERE work_id = ?",
+      ).get(workId) as { payload_json: string } | null;
+      if (!legacy) return undefined;
+      ledger = ledgerFromHandoffV1(JSON.parse(legacy.payload_json) as WorkHandoff);
+      ledger.workId = workId;
+      saveLedgerToDb(db, ledger);
+    }
+    return observeLedgerFiles(ledger);
+  } finally {
+    db.close();
+  }
+}
+
+function saveLedgerToDb(db: Database, value: WorkLedger): void {
+  const ledger = compactLedger(value);
+  const updatedAt = new Date().toISOString();
+  db.transaction(() => {
+    db.run(
+      `INSERT INTO selector_work_ledger (work_id, session_id, workspace, version, payload_json, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(work_id) DO UPDATE SET
+         session_id = excluded.session_id,
+         workspace = excluded.workspace,
+         version = excluded.version,
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [ledger.workId, ledger.sessionId, ledger.workspace, ledger.version, JSON.stringify(ledger), updatedAt],
+    );
+    db.run("DELETE FROM selector_work_files WHERE work_id = ?", [ledger.workId]);
+    for (const file of ledger.files) {
+      const writtenHash = file.writtenHashes.at(-1) ?? (file.written ? file.sha256 : "");
+      if (!file.written || !file.path || !writtenHash) continue;
+      db.run(
+        `INSERT INTO selector_work_files (work_id, path, sha256) VALUES (?, ?, ?)
+         ON CONFLICT(work_id, path) DO UPDATE SET sha256 = excluded.sha256`,
+        [ledger.workId, file.path, writtenHash],
+      );
+    }
+  })();
+}
+
+function compactSeenRanges(ranges: SeenRange[]): SeenRange[] {
+  const sorted = [...ranges].sort((left, right) => left.sha256.localeCompare(right.sha256)
+    || left.from - right.from || left.to - right.to);
+  const merged: SeenRange[] = [];
+  for (const range of sorted) {
+    const previous = merged.at(-1);
+    if (previous && previous.sha256 === range.sha256 && range.from <= previous.to + 1) {
+      previous.to = Math.max(previous.to, range.to);
+      previous.boundary = range.boundary;
+    } else merged.push({ ...range });
+  }
+  return merged.sort((left, right) => left.from - right.from || left.to - right.to).slice(-20);
+}
+
+function normalizeWorkspacePath(workspace: string, filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const root = path.resolve(workspace || ".");
+  const target = path.isAbsolute(filePath) ? path.resolve(filePath) : path.resolve(root, filePath);
+  const relative = path.relative(root, target);
+  if (relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+    return relative.replace(/\\/g, "/");
+  }
+  return normalized.replace(/^\.\//, "");
+}
+
+function observeLedgerFiles(ledger: WorkLedger): WorkLedger {
+  let observed = ledger;
+  for (const file of ledger.files) {
+    const bytes = readWorkspaceBytes(ledger.workspace, file.path);
+    if (bytes) observed = observeFile(observed, { path: file.path, bytes });
+  }
+  return observed;
+}
+
+function readWorkspaceBytes(workspace: string, filePath: string): Buffer | undefined {
+  try {
+    const root = realpathSync(workspace);
+    const target = realpathSync(path.resolve(root, normalizeWorkspacePath(workspace, filePath)));
+    const relative = path.relative(root, target);
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
+    if (!lstatSync(target).isFile()) return undefined;
+    return readFileSync(target);
+  } catch {
+    return undefined;
+  }
 }
 
 export function recordWorkHandoff(input: WorkHandoff & {
@@ -259,41 +466,48 @@ export function resumeWorkWrite(input: {
 }): { apply: boolean; reason: "already_applied" | "invalidated" | "different_work" | "new_write" } {
   const db = openJournalDb(input.dbPath ?? serverStateDbPath());
   try {
-    const owner = db.query(
-      "SELECT work_id, payload_json FROM selector_work_handoff WHERE payload_json LIKE ?",
-    ).all(`%${input.path}%`) as Array<{ work_id: string; payload_json: string }>;
-    const foreign = owner.find((row) => row.work_id !== input.workId);
+    const currentWork = db.query("SELECT workspace FROM selector_work_ledger WHERE work_id = ?")
+      .get(input.workId) as { workspace: string } | null;
+    const legacyWork = db.query("SELECT workspace FROM selector_work_handoff WHERE work_id = ?")
+      .get(input.workId) as { workspace: string } | null;
+    const workspace = currentWork?.workspace ?? legacyWork?.workspace ?? ".";
+    const exactPath = normalizeWorkspacePath(workspace, input.path);
+    const ownedRows = db.query("SELECT work_id, sha256 FROM selector_work_files WHERE path = ?")
+      .all(exactPath) as Array<{ work_id: string; sha256: string }>;
+    const legacyRows = db.query("SELECT work_id, workspace, payload_json FROM selector_work_handoff")
+      .all() as Array<{ work_id: string; workspace: string; payload_json: string }>;
+    const legacyOwners = legacyRows.flatMap((row) => {
+      const handoff = JSON.parse(row.payload_json) as WorkHandoff;
+      const file = handoff.observed.find((item) => normalizeWorkspacePath(row.workspace, item.path) === exactPath);
+      return file ? [{ work_id: row.work_id, sha256: file.sha256, handoff }] : [];
+    });
+    const foreign = ownedRows.find((row) => row.work_id !== input.workId)
+      ?? legacyOwners.find((row) => row.work_id !== input.workId);
     if (foreign) return { apply: false, reason: "different_work" };
-    const current = owner.find((row) => row.work_id === input.workId);
+    const current = ownedRows.find((row) => row.work_id === input.workId)
+      ?? legacyOwners.find((row) => row.work_id === input.workId);
     if (!current) return { apply: true, reason: "new_write" };
-    const handoff = JSON.parse(current.payload_json) as WorkHandoff;
-    const known = handoff.observed.find((file) => file.path === input.path);
-    if (!known) return { apply: true, reason: "new_write" };
-    if (known.sha256 === input.sha256) return { apply: false, reason: "already_applied" };
-    handoff.observed = handoff.observed.filter((file) => file.path !== input.path);
-    db.run("UPDATE selector_work_handoff SET payload_json = ? WHERE work_id = ?", [JSON.stringify(handoff), input.workId]);
+    if (current.sha256 === input.sha256) return { apply: false, reason: "already_applied" };
+    db.run("DELETE FROM selector_work_files WHERE work_id = ? AND path = ?", [input.workId, exactPath]);
+    const legacyCurrent = legacyOwners.find((row) => row.work_id === input.workId);
+    if (legacyCurrent) {
+      const handoff = legacyCurrent.handoff;
+      handoff.observed = handoff.observed.filter((file) => normalizeWorkspacePath(workspace, file.path) !== exactPath);
+      db.run("UPDATE selector_work_handoff SET payload_json = ? WHERE work_id = ?", [JSON.stringify(handoff), input.workId]);
+    }
     return { apply: false, reason: "invalidated" };
   } finally {
     db.close();
   }
 }
 
-export function projectWorkHandoff(handoff: WorkHandoff): { journal: string; nativeMessage: string; rendered: string } {
-  const usage = handoff.tokenUsage === "unavailable"
-    ? "Token usage: unavailable."
-    : `Token usage: prompt ${handoff.tokenUsage.prompt ?? "unavailable"}, completion ${handoff.tokenUsage.completion ?? "unavailable"}.`;
-  const rendered = [
-    `Stopped: ${handoff.stopReason}.`,
-    `Files observed on disk: ${handoff.observed.map((file) => file.path).join(", ") || "none"}.`,
-    handoff.missing.length > 0 ? `Missing: ${handoff.missing.join(", ")}.` : "",
-    handoff.unverified.length > 0 ? `Unverified: ${handoff.unverified.join(", ")}.` : "",
-    handoff.lastCheck ? `Last check: ${handoff.lastCheck.replace(/[.]$/, "")}.` : "",
-    `Model requests: ${handoff.modelRequestCount ?? 0}.`,
-    `Tool calls: ${handoff.toolCount ?? 0}.`,
-    `Next: ${handoff.nextAction}`,
-    usage,
-  ].filter(Boolean).join("\n");
-  return { journal: `${rendered}\nWork: ${handoff.workId ?? "none"}.`, nativeMessage: rendered, rendered };
+export function projectWorkHandoff(source: WorkHandoff | WorkLedger): { journal: string; nativeMessage: string; rendered: string } {
+  const ledger = isWorkLedger(source) ? source : ledgerFromHandoffV1(source);
+  const rendered = renderStateCard(ledger, {
+    audience: "selector",
+    budget: { segmentsLeft: 1, segmentMsLeft: 0, sessionMsLeft: 0 },
+  });
+  return { journal: `${rendered}\nWork: ${ledger.workId}.`, nativeMessage: rendered, rendered };
 }
 
 const SCRIPT_SRC = /<script[^>]+src=["']([^"']+)["']/gi;
@@ -301,11 +515,12 @@ const SCRIPT_SRC = /<script[^>]+src=["']([^"']+)["']/gi;
 /** No journal: claim only files that are present and references those files do not satisfy. */
 export function recoverLegacyWorkspace(input: {
   workspace: string;
-  files: Array<{ path: string; sha256: string; text?: string }>;
+  files?: Array<{ path: string; sha256: string; text?: string }>;
 }): WorkHandoff {
-  const present = new Set(input.files.map((file) => file.path.replace(/\\/g, "/")));
+  const files = input.files ?? inspectLegacyWorkspaceFiles(input.workspace);
+  const present = new Set(files.map((file) => file.path.replace(/\\/g, "/")));
   const missing = new Set<string>();
-  for (const file of input.files) {
+  for (const file of files) {
     const text = file.text ?? "";
     for (const match of text.matchAll(SCRIPT_SRC)) {
       const src = match[1]!;
@@ -318,14 +533,60 @@ export function recoverLegacyWorkspace(input: {
     workId: null,
     workspace: input.workspace,
     completed: [],
-    observed: input.files.map((file) => ({ path: file.path, sha256: file.sha256 })),
+    observed: files.map((file) => ({ path: file.path, sha256: file.sha256 })),
     lastCheck: null,
-    nextAction: missing.size > 0 ? `Inspect the missing referenced file ${[...missing].join(", ")}.` : "Inspect the files that are present.",
+    nextAction: missing.size > 0
+      ? `Resolve legacy-missing-1: ${[...missing][0]}`
+      : files.some((file) => file.path.endsWith(".html")) ? "Resolve legacy-unverified-1: browser behavior" : "",
     stopReason: "unjournaled",
     tokenUsage: "unavailable",
     missing: [...missing],
-    unverified: input.files.some((file) => file.path.endsWith(".html")) ? ["browser behavior"] : [],
+    unverified: files.some((file) => file.path.endsWith(".html")) ? ["browser behavior"] : [],
   };
+}
+
+function isWorkLedger(value: WorkHandoff | WorkLedger): value is WorkLedger {
+  return "version" in value && value.version === 2 && "requirements" in value;
+}
+
+function inspectLegacyWorkspaceFiles(workspace: string): Array<{ path: string; sha256: string; text?: string }> {
+  const files: Array<{ path: string; sha256: string; text?: string }> = [];
+  let bytesLeft = 4 * 1024 * 1024;
+  let root: string;
+  try { root = realpathSync(workspace); }
+  catch { return files; }
+  const visit = (directory: string): void => {
+    if (files.length >= 2_000 || bytesLeft <= 0) return;
+    let entries: Dirent[];
+    try { entries = readdirSync(directory, { withFileTypes: true }); }
+    catch { return; }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      if (entry.name === ".git" || entry.name === "node_modules" || entry.name === "target" || entry.name === "dist") continue;
+      const target = path.join(directory, entry.name);
+      try {
+        const info = lstatSync(target);
+        if (info.isSymbolicLink()) continue;
+        if (info.isDirectory()) visit(target);
+        else if (info.isFile() && info.size <= 200_000 && info.size <= bytesLeft) {
+          const canonical = realpathSync(target);
+          const relative = path.relative(root, canonical);
+          if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+          const bytes = readFileSync(canonical);
+          bytesLeft -= bytes.byteLength;
+          const item: { path: string; sha256: string; text?: string } = {
+            path: relative.replace(/\\/g, "/"),
+            sha256: contentSha256(bytes),
+          };
+          if (!bytes.includes(0)) item.text = bytes.toString("utf8");
+          files.push(item);
+        }
+      } catch { /* Ignore files that changed or disappeared during inspection. */ }
+      if (files.length >= 2_000 || bytesLeft <= 0) break;
+    }
+  };
+  visit(root);
+  return files;
 }
 
 function sameWorkspace(left: string, right: string): boolean {

@@ -19,7 +19,7 @@ import { createHarnessMakerTools } from "./maker-tools";
 import { runInklingMaker } from "./inkling-maker";
 import { deriveContract } from "./selector-contract";
 import { HarnessStore } from "./store";
-import { readWorkHandoff } from "./selector-checkpoints";
+import { loadLedger } from "./selector-checkpoints";
 import { createLedger, observeFile, recordRead, renderStateCard } from "./work-ledger";
 
 const ROOT = "/workspace/project";
@@ -488,20 +488,18 @@ test("a seven-read zero-write partial result persists real activity and an hones
       },
       sensors: async () => ({ sensors: [] }),
   });
-  const handoff = readWorkHandoff("work-seven-reads", dbPath);
+  const ledger = loadLedger("work-seven-reads", dbPath);
   expect(result.subtype).toBe("partial");
-  expect(handoff).toMatchObject({
-    toolCount: 7,
-    tokenUsage: { prompt: 0, completion: 5482 },
-    observed: [],
-    completed: [],
-    missing: ["The requested game engine and interactive controls are not implemented"],
+  expect(ledger).toMatchObject({
+    usage: { toolCalls: 7, promptTokens: 0, completionTokens: 5482 },
+    files: [],
+    deliverables: [],
+    lastReport: expect.stringContaining("The requested game engine and interactive controls are not implemented"),
   });
-  expect(handoff?.modelRequestCount).toBeGreaterThan(0);
-  expect(handoff?.lastCheck).toMatch(/Browser interaction.*missing.*index\.html/i);
-  expect(handoff?.nextAction).toContain("Complete The requested game engine and interactive controls are not implemented");
-  expect(result.text).toContain("Tool calls: 7");
-  expect(result.text).toContain("Missing: The requested game engine and interactive controls are not implemented");
+  expect(ledger?.usage.requests).toBeGreaterThan(0);
+  expect(ledger?.requirements.some((requirement) => requirement.state !== "verified")).toBe(true);
+  expect(ledger?.nextAction).toMatch(/^Resolve /);
+  expect(result.text).toContain(`Next (yours): ${ledger?.nextAction}`);
 });
 
 test("a scripted segment fills the ledger from receipts", async () => {

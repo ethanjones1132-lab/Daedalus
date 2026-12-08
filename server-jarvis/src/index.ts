@@ -88,7 +88,9 @@ import { handleTuningProposalsRequest } from "./tuning-routes";
 import { createCheckerModelCall, createDelegateMakerTurn, createHarnessExecution } from "./harness/execution";
 import { runChatHarnessSelector } from "./harness/chat-selector";
 import { createSelectorTranscript } from "./harness/selector-transcript";
-import { readWorkHandoff, recoverUnfinishedWork, recordDispatchRoute } from "./harness/selector-checkpoints";
+import {
+  ledgerFromHandoffV1, loadLedger, recoverLegacyWorkspace, recoverUnfinishedWork, recordDispatchRoute, saveLedger,
+} from "./harness/selector-checkpoints";
 import { isArtifactRequest, decideWorkspaceRoute } from "./harness/selector-gate";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
 import { createKnownProjectRootResolver } from "./harness/project-roots";
@@ -2534,10 +2536,20 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         let lastChangedAt = 0;
         let browserRepairExtensionGranted = false;
         const execution = serverHarnessExecution();
-        const prior = decision.reason === "resume_unfinished" && recorded.workId ? readWorkHandoff(recorded.workId) : undefined;
-        const selectorMessage = decision.reason === "resume_unfinished" && decision.objective
-          ? [decision.objective, prior?.nextAction, ...(prior?.missing ?? []), "Resume note: " + message].filter(Boolean).join("\n\n")
-          : message;
+        const resumingWork = decision.reason === "resume_unfinished" && Boolean(recorded.workId && decision.objective);
+        let resumeLedger = resumingWork && recorded.workId ? loadLedger(recorded.workId) : undefined;
+        if (resumingWork && recorded.workId && decision.objective && !resumeLedger) {
+          const legacy = recoverLegacyWorkspace({ workspace: activeWorkspacePath });
+          resumeLedger = ledgerFromHandoffV1({
+            ...legacy,
+            workId: recorded.workId,
+            sessionId,
+            objective: decision.objective,
+            workspace: activeWorkspacePath,
+          });
+          saveLedger(resumeLedger);
+        }
+        const selectorMessage = resumingWork && decision.objective ? decision.objective : message;
         const transcript = createSelectorTranscript({
           sessionId, model: cfg.llama_cpp.model, startedAt: turnBudget.startedAt,
           write: async (frame) => { await streamWrite("data: " + JSON.stringify(frame) + "\n\n"); },
@@ -2552,6 +2564,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         const selected = await runChatHarnessSelector({
           workspace: activeWorkspacePath,
           message: selectorMessage,
+          ...(resumingWork && resumeLedger ? { ledger: resumeLedger, resumeNote: message } : {}),
           ...(decision.readOnly ? { readOnly: true } : {}),
           ...(recorded.workId ? {
             handoff: {

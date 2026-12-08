@@ -100,6 +100,10 @@ export interface HarnessMakerInput {
   onFileEvidence?: (kind: "read" | "write", file: ContentFingerprint) => void;
   onWriteIntent?: import("../tool-runtime").ExecutionContext["onWriteIntent"];
   onWriteSettled?: import("../tool-runtime").ExecutionContext["onWriteSettled"];
+  /** Durable work identity used to suppress a matching write after resume. */
+  resumeWork?: { workId: string; dbPath?: string };
+  /** Record a conflict when a write path is already owned by another work. */
+  onResumeWriteConflict?: (path: string) => void;
   /** Hold one effective template mode for this maker trajectory. */
   stableCache?: boolean;
   /** Offer the scoped multi-file read. */
