@@ -1,5 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { inferenceMetricsSnapshot } from "../inference-metrics";
+import { defaultTimeoutScheduler } from "../stream-liveness";
 import { LOCAL_HARNESS_PREFIX } from "./selector-model";
 import { parseSegmentReview, requestSegmentReview } from "./segment-review";
 
@@ -42,6 +43,24 @@ describe("segment review parsing", () => {
     }));
     expect(done).toEqual({ decision: "done", evidence: Array.from({ length: 12 }, () => "e".repeat(200)) });
   });
+
+  it("rejects a done review with no evidence lines", () => {
+    expect(parseSegmentReview('{"decision":"done","evidence":[]}')).toBeUndefined();
+  });
+
+  it("retains an emoji at each text field's truncation boundary", () => {
+    const action = `${"n".repeat(299)}😀`;
+    const explanation = `${"w".repeat(299)}😀`;
+    const evidence = `${"e".repeat(199)}😀`;
+    const question = `${"u".repeat(399)}😀`;
+
+    expect(parseSegmentReview(JSON.stringify({ decision: "continue", next: `${action}x`, why: `${explanation}x` })))
+      .toEqual({ decision: "continue", next: action, why: explanation });
+    expect(parseSegmentReview(JSON.stringify({ decision: "done", evidence: [`${evidence}x`] })))
+      .toEqual({ decision: "done", evidence: [evidence] });
+    expect(parseSegmentReview(JSON.stringify({ decision: "blocked", kind: "external", needs_user: `${question}x` })))
+      .toEqual({ decision: "blocked", kind: "external", needs_user: question });
+  });
 });
 
 describe("segment review request", () => {
@@ -49,6 +68,7 @@ describe("segment review request", () => {
     let requestBody: Record<string, any> | undefined;
     let usage: { prompt: number | null; completion: number | null } | undefined;
     const model = "segment-review-request-contract";
+    const completion = '{"decision":"done","evidence":["Checks passed"]}';
     const result = await requestSegmentReview({
       url: "http://127.0.0.1:8080/v1/chat/completions",
       model,
@@ -61,13 +81,13 @@ describe("segment review request", () => {
       fetch: async (_url, init) => {
         requestBody = JSON.parse(String(init?.body));
         return Response.json({
-          choices: [{ finish_reason: "stop", message: { content: '{"decision":"done","evidence":[]}' } }],
+          choices: [{ finish_reason: "stop", message: { content: completion } }],
           usage: { prompt_tokens: 21, completion_tokens: 8 },
         });
       },
     });
 
-    expect(result).toBe('{"decision":"done","evidence":[]}');
+    expect(result).toBe(completion);
     expect(requestBody?.messages).toEqual([
       {
         role: "system",
@@ -87,7 +107,7 @@ describe("segment review request", () => {
     ]);
     expect(branches[0].properties.next.maxLength).toBe(300);
     expect(branches[0].properties.why.maxLength).toBe(300);
-    expect(branches[1].properties.evidence.maxItems).toBe(12);
+    expect(branches[1].properties.evidence).toMatchObject({ minItems: 1, maxItems: 12 });
     expect(branches[1].properties.evidence.items.maxLength).toBe(200);
     expect(branches[2].properties.needs_user.maxLength).toBe(400);
     expect(usage).toEqual({ prompt: 21, completion: 8 });
@@ -102,6 +122,52 @@ describe("segment review request", () => {
       provider: "llama_cpp",
       outcome: "success",
     });
+  });
+
+  it("stops a pending segment review at the shared segment budget cutoff", async () => {
+    const timers = new Map<unknown, { at: number; callback: () => void }>();
+    const schedule = spyOn(defaultTimeoutScheduler, "setTimeout").mockImplementation((callback, delayMs) => {
+      const timer = { at: Date.now() + delayMs, callback };
+      timers.set(timer, timer);
+      return timer;
+    });
+    const clear = spyOn(defaultTimeoutScheduler, "clearTimeout").mockImplementation((timer) => { timers.delete(timer); });
+    const advanceTo = (at: number) => {
+      setSystemTime(at);
+      for (const [handle, timer] of timers) {
+        if (timer.at > at) continue;
+        timers.delete(handle);
+        timer.callback();
+      }
+    };
+
+    try {
+      setSystemTime(10_000);
+      await expect(requestSegmentReview({
+        deadlineAt: 13_000,
+        url: "http://127.0.0.1:8080/v1/chat/completions",
+        model: "segment-review-deadline",
+        card: "card",
+        gate: "gate",
+        signal: new AbortController().signal,
+        fetch: async (_url, { signal }) => {
+          const response = Response.json({ choices: [{ message: { content: '{"decision":"done","evidence":["Checked"]}' } }] });
+          const readJson = response.json.bind(response);
+          response.json = async () => {
+            advanceTo(11_999);
+            expect(signal?.aborted).toBe(false);
+            advanceTo(12_000);
+            if (signal?.aborted) throw new Error("review response aborted");
+            return readJson();
+          };
+          return response;
+        },
+      })).rejects.toMatchObject({ stopCause: "segment_budget" });
+    } finally {
+      clear.mockRestore();
+      schedule.mockRestore();
+      setSystemTime();
+    }
   });
 
   it("returns an empty string for a length-limited completion that parses as undefined", async () => {

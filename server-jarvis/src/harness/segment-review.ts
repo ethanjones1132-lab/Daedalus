@@ -22,6 +22,7 @@ export interface SegmentReviewRequest {
   session_id?: string;
   run_id?: string;
   onUsage?: ChoiceRequest["onUsage"];
+  deadlineAt?: number;
 }
 
 const SEGMENT_REVIEW_SCHEMA = {
@@ -42,6 +43,7 @@ const SEGMENT_REVIEW_SCHEMA = {
         decision: { const: "done" },
         evidence: {
           type: "array",
+          minItems: 1,
           maxItems: 12,
           items: { type: "string", minLength: 1, maxLength: 200 },
         },
@@ -73,7 +75,7 @@ export async function requestSegmentReview(input: SegmentReviewRequest): Promise
   });
   let deadlines: ReturnType<typeof createHarnessRequestSignal> | undefined;
   try {
-    deadlines = createHarnessRequestSignal({}, input.signal);
+    deadlines = createHarnessRequestSignal(input, input.signal);
     const initialCause = deadlines.cause();
     if (initialCause) throw new StopCauseError(initialCause);
     const response = await fetchImpl(input.url, {
@@ -155,6 +157,10 @@ export async function requestSegmentReview(input: SegmentReviewRequest): Promise
   }
 }
 
+function truncateCodePoints(text: string, limit: number): string {
+  return Array.from(text).slice(0, limit).join("");
+}
+
 export function parseSegmentReview(raw: string): SegmentReview | undefined {
   try {
     let json = raw.trim();
@@ -174,16 +180,16 @@ export function parseSegmentReview(raw: string): SegmentReview | undefined {
 
     if (record.decision === "continue" && hasKeys("decision", "next", "why")
       && nonEmpty(record.next) && nonEmpty(record.why)) {
-      return { decision: "continue", next: record.next.slice(0, 300), why: record.why.slice(0, 300) };
+      return { decision: "continue", next: truncateCodePoints(record.next, 300), why: truncateCodePoints(record.why, 300) };
     }
     if (record.decision === "done" && hasKeys("decision", "evidence")
-      && Array.isArray(record.evidence) && record.evidence.every(nonEmpty)) {
-      return { decision: "done", evidence: record.evidence.slice(0, 12).map((line) => line.slice(0, 200)) };
+      && Array.isArray(record.evidence) && record.evidence.length > 0 && record.evidence.every(nonEmpty)) {
+      return { decision: "done", evidence: record.evidence.slice(0, 12).map((line) => truncateCodePoints(line, 200)) };
     }
     if (record.decision === "blocked" && hasKeys("decision", "kind", "needs_user")
       && (record.kind === "approval" || record.kind === "missing_tool" || record.kind === "ambiguous_request" || record.kind === "external")
       && nonEmpty(record.needs_user)) {
-      return { decision: "blocked", kind: record.kind, needs_user: record.needs_user.slice(0, 400) };
+      return { decision: "blocked", kind: record.kind, needs_user: truncateCodePoints(record.needs_user, 400) };
     }
     return undefined;
   } catch {
