@@ -23,3 +23,18 @@ test("a seven-read partial turn retains its measured usage and call receipts wit
   expect(frames.filter(f => f.type === "tool_result")).toHaveLength(7);
   expect(frames.some(f => f.type === "stream_event")).toBe(false);
 });
+
+test("work segment frames receive transcript event ids and timestamps", async () => {
+  const frames: Array<Record<string, unknown>> = [];
+  const transcript = createSelectorTranscript({
+    sessionId: "test", startedAt: Date.now(), model: "local", write: async frame => { frames.push(frame); },
+  });
+  await transcript.workSegment({
+    type: "work_segment", segment: 2, phase: "review", next: "Run the browser check", reason: "continue", session_ms_left: 900_000,
+  });
+
+  expect(frames).toEqual([expect.objectContaining({
+    type: "work_segment", segment: 2, phase: "review", next: "Run the browser check", reason: "continue",
+    session_id: "test", source: "selector_runtime", event_id: expect.any(String), occurred_at: expect.any(String),
+  })]);
+});

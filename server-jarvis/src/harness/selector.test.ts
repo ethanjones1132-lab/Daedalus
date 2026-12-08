@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../config";
 import { fingerprintBytes } from "../orchestration/content-fingerprint";
-import { StopCauseError } from "../orchestration/turn-budget";
+import { createTurnBudget, StopCauseError } from "../orchestration/turn-budget";
 import type { HarnessSensorBatch } from "./controller";
 import { runEngine, type EngineInput } from "./engine";
 import { parsePythonUnittest, getHarnessCommand } from "./commands";
@@ -22,8 +22,22 @@ import { deriveContract } from "./selector-contract";
 import { HarnessStore } from "./store";
 import { loadLedger, recordDispatchRoute, recoverUnfinishedWork, saveLedger } from "./selector-checkpoints";
 import { createLedger, observeFile, recordRead, renderStateCard } from "./work-ledger";
+import { capWorkSegmentBudget, extendWorkSegmentBudget } from "./work-session-limits";
 
 const ROOT = "/workspace/project";
+
+test("local warmup extensions stay within the configured work segment wall", () => {
+  const startedAt = 1_000_000;
+  const segmentMs = 300_000;
+  const segmentDeadlineAt = startedAt + segmentMs;
+  const budget = createTurnBudget("full_execution", "high", startedAt, { deepTask: true });
+  capWorkSegmentBudget(budget, segmentDeadlineAt);
+  extendWorkSegmentBudget(budget, "executor", 600_000, segmentDeadlineAt);
+
+  expect(budget.turn_ms).toBeLessThanOrEqual(segmentMs);
+  expect(budget.deadlineAt).toBeLessThanOrEqual(segmentDeadlineAt);
+  expect(budget.deadlineAt).toBe(segmentDeadlineAt);
+});
 
 function files(paths: Record<string, string>): WorkspaceFiles {
   return {
@@ -365,6 +379,8 @@ test("chat stops at the first complete worker batch without another model choice
   expect([makers, batches, choices]).toEqual([1, 1, 1]);
   expect(result.subtype).toBe("success");
   expect(result.text).toContain("low includes the threshold");
+  expect(result.completionGate).toEqual({ ok: true });
+  expect(result.ledger).toBeDefined();
 });
 
 test("the second attachment sees what the first one read", async () => {

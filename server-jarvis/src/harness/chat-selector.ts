@@ -678,7 +678,7 @@ function artifactEvidence(workspace: string, relativePath: string) {
   };
 }
 
-function choiceUrl(baseUrl: string): string {
+export function choiceUrl(baseUrl: string): string {
   const url = new URL(baseUrl);
   url.pathname = `${url.pathname.replace(/\/+$/, "")}/chat/completions`;
   return url.toString();

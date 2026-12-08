@@ -355,6 +355,7 @@ export function formatActivityFeedSummary(items: ActivityItem[]): string {
   const toolCount = items.filter((item) => item.kind === 'tool').length;
   const directiveCount = items.filter((item) => item.kind === 'directive').length;
   const diagnosticCount = items.filter((item) => item.kind === 'diagnostic').length;
+  const segmentCount = items.filter((item) => item.kind === 'work_segment' && item.phase === 'start').length;
   const liveStage = [...items].reverse().find((item) => item.kind === 'stage');
   const parts: string[] = [];
   if (planCount > 0) {
@@ -368,6 +369,9 @@ export function formatActivityFeedSummary(items: ActivityItem[]): string {
   }
   if (diagnosticCount > 0) {
     parts.push(`${diagnosticCount} diagnostic${diagnosticCount === 1 ? '' : 's'}`);
+  }
+  if (segmentCount > 0) {
+    parts.push(`${segmentCount} segment${segmentCount === 1 ? '' : 's'}`);
   }
   if (liveStage && liveStage.kind === 'stage') {
     parts.push(liveStage.stage);

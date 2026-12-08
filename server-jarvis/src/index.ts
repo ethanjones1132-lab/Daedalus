@@ -86,12 +86,16 @@ import { createBoundaryProjectionStore } from "./activation-boundary";
 import { handleAgentRequest, isAgentRoute, reportAgentsRoot } from "./agent-routes";
 import { handleTuningProposalsRequest } from "./tuning-routes";
 import { createCheckerModelCall, createDelegateMakerTurn, createHarnessExecution } from "./harness/execution";
-import { runChatHarnessSelector } from "./harness/chat-selector";
+import { choiceUrl, runChatHarnessSelector } from "./harness/chat-selector";
 import { createSelectorTranscript } from "./harness/selector-transcript";
 import {
-  recoverUnfinishedWork, recordDispatchRoute, resolveResumeLedger,
+  recoverUnfinishedWork, recordDispatchRoute, reportLedgerPersistenceFailure, resolveResumeLedger, saveLedger,
 } from "./harness/selector-checkpoints";
 import { isArtifactRequest, decideWorkspaceRoute } from "./harness/selector-gate";
+import { requestSegmentReview } from "./harness/segment-review";
+import { createLedger } from "./harness/work-ledger";
+import { runWorkSession } from "./harness/work-session";
+import { capWorkSegmentBudget, extendWorkSegmentBudget, resolveWorkSessionLimits } from "./harness/work-session-limits";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
 import { createKnownProjectRootResolver } from "./harness/project-roots";
 import { HarnessStore } from "./harness/store";
@@ -2533,8 +2537,6 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         if (!decision.readOnly && isArtifactRequest(decision.objective ?? message) && turnBudget.turn_ms < 600_000) {
           turnBudget.extendForLocalModelWarmup("executor", 600_000 - turnBudget.turn_ms);
         }
-        let lastChangedAt = 0;
-        let browserRepairExtensionGranted = false;
         const execution = serverHarnessExecution();
         const resumeObjective = decision.reason === "resume_unfinished" ? decision.objective : null;
         const transcript = createSelectorTranscript({
@@ -2551,70 +2553,128 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             onProgress: transcript.progress,
           })
           : undefined;
+        const workSessionLimits = resolveWorkSessionLimits(cfg);
+        const selectorWorkId = recorded.workId ?? `${sessionId}:${turnBudget.startedAt}`;
+        const initialLedger = resumeLedger ?? createLedger({
+          workId: selectorWorkId,
+          sessionId,
+          objective: decision.objective ?? message,
+          workspace: activeWorkspacePath,
+        });
+        const saveWorkLedger = (ledger: Parameters<typeof saveLedger>[0]): void => {
+          try {
+            saveLedger(ledger);
+          } catch (error) {
+            void reportLedgerPersistenceFailure("save", ledger.workId, error, transcript.progress).catch(() => {});
+          }
+        };
         const envSelectorFlag = (name: string, fallback: boolean): boolean => {
           const value = process.env[name];
           if (value === "1") return true;
           if (value === "0") return false;
           return fallback;
         };
-        const selected = await runChatHarnessSelector({
-          workspace: activeWorkspacePath,
-          message: resumeObjective ?? message,
-          ...(resumeObjective ? { resumeNote: message } : {}),
-          ...(resumeLedger ? { ledger: resumeLedger } : {}),
-          ...(decision.readOnly ? { readOnly: true } : {}),
-          ...(recorded.workId ? {
-            handoff: {
-              workId: recorded.workId,
-              objective: decision.objective ?? message,
-              model: cfg.llama_cpp.model,
-              startedAt: new Date(turnBudget.startedAt).toISOString(),
-            },
-          } : {}),
-          baseUrl: cfg.llama_cpp.base_url,
-          model: cfg.llama_cpp.model,
+        let completionGate: { ok: true } | { ok: false; refusal: string } | undefined;
+        const selected = await runWorkSession({
+          ledger: initialLedger,
+          limits: workSessionLimits,
           signal: streamAbort.signal,
-          deadlineAt: turnBudget.deadlineAt,
-          liveDeadlineAt: () => Date.now() + turnBudget.remainingMs(),
-          finalizationReserveMs: turnBudget.finalization_reserve_ms,
-          sessionId,
-          turnId: `${sessionId}:${turnBudget.startedAt}`,
-          flags: {
-            checkpoints: envSelectorFlag("JARVIS_SELECTOR_CHECKPOINTS", true),
-            stableCache: envSelectorFlag("JARVIS_SELECTOR_STABLE_CACHE", true),
-            readBundle: envSelectorFlag("JARVIS_SELECTOR_READ_BUNDLE", true),
-            fusedFirstAction: envSelectorFlag("JARVIS_SELECTOR_FUSED_ACTION", false),
-            continueConversation: envSelectorFlag("JARVIS_MAKER_CONTINUE_CONVERSATION", false),
-          },
-          sensors: execution.sensors,
-          runMaker: execution.runMaker,
-          ...(ctx.requestApproval ? { requestApproval: ctx.requestApproval } : {}),
-          onProgress: transcript.progress,
-          onModelOutput: transcript.modelOutput,
-          onCheck: transcript.check,
-          onArtifact: transcript.artifact,
-          onBrowserRepairRequested: (receipt) => {
-            if (browserRepairExtensionGranted || decision.readOnly ||
-              receipt.verifierId !== "browser_interaction" || receipt.outcome !== "fail" ||
-              !receipt.requirementIds.includes("R-interaction")) return;
-            browserRepairExtensionGranted = true;
-            const remainingRepairWindow = Math.max(0, LOCAL_BROWSER_REPAIR_TURN_CAP_MS - turnBudget.turn_ms);
-            const grantMs = Math.min(LOCAL_BROWSER_REPAIR_WINDOW_MS, remainingRepairWindow);
-            if (grantMs > 0) turnBudget.extendForLocalModelWarmup("executor", grantMs);
-          },
-          onActivity: async (event) => {
-            // At the observed 16 tok/s, a valid multi-thousand-token tool argument
-            // can outlive the initial local window. Give an active edit time to
-            // finish, with a firm cap and no extensions for repeated inspections.
-            if (event.type === "tool_result" && event.ok && event.changed) lastChangedAt = Date.now();
-            const productive = (event.type === "progress" && Date.now() - lastChangedAt < 120_000) || (event.type === "progress" && event.phase === "generating" && (event.output_chars ?? 0) >= 2048)
-              || (event.type === "tool_result" && event.ok && event.changed);
-            if (!decision.readOnly && productive && turnBudget.remainingMs() < 90_000 && turnBudget.turn_ms < 900_000) {
-              turnBudget.extendForLocalModelWarmup("executor", Math.min(90_000, 900_000 - turnBudget.turn_ms));
+          superseded: () => classifyAbortReason(streamAbort.signal.reason) === "superseded",
+          saveLedger: saveWorkLedger,
+          onFrame: transcript.workSegment,
+          runSegment: async ({ ledger, segment, deadlineAt, signal }) => {
+            const segmentStartedAt = Date.now();
+            const segmentBudget = createTurnBudget(
+              effectiveRequirement,
+              effectiveDeepTaskIntent || effectiveForcedDeepRead || effectiveWriteTaskIntent ? "high" : "medium",
+              segmentStartedAt,
+              { forcedDeepRead: effectiveForcedDeepRead, deepTask: effectiveDeepTaskIntent || effectiveWriteTaskIntent },
+            );
+            extendForLocalInference(segmentBudget, cfg.active_backend);
+            capWorkSegmentBudget(segmentBudget, deadlineAt);
+            if (!decision.readOnly && isArtifactRequest(decision.objective ?? message) && segmentBudget.turn_ms < 600_000) {
+              extendWorkSegmentBudget(segmentBudget, "executor", 600_000 - segmentBudget.turn_ms, deadlineAt);
             }
-            await transcript.activity(event);
+            let lastChangedAt = 0;
+            let browserRepairExtensionGranted = false;
+            completionGate = undefined;
+            const result = await runChatHarnessSelector({
+              workspace: activeWorkspacePath,
+              message: resumeObjective ?? message,
+              ...(resumeObjective ? { resumeNote: message } : {}),
+              ledger,
+              ...(decision.readOnly ? { readOnly: true } : {}),
+              handoff: {
+                workId: selectorWorkId,
+                objective: decision.objective ?? message,
+                model: cfg.llama_cpp.model,
+                startedAt: new Date(turnBudget.startedAt).toISOString(),
+              },
+              baseUrl: cfg.llama_cpp.base_url,
+              model: cfg.llama_cpp.model,
+              signal,
+              deadlineAt: segmentBudget.deadlineAt,
+              liveDeadlineAt: () => Math.min(deadlineAt, Date.now() + segmentBudget.remainingMs()),
+              finalizationReserveMs: segmentBudget.finalization_reserve_ms,
+              sessionId,
+              turnId: `${sessionId}:${turnBudget.startedAt}:segment-${segment}`,
+              flags: {
+                checkpoints: envSelectorFlag("JARVIS_SELECTOR_CHECKPOINTS", true),
+                stableCache: envSelectorFlag("JARVIS_SELECTOR_STABLE_CACHE", true),
+                readBundle: envSelectorFlag("JARVIS_SELECTOR_READ_BUNDLE", true),
+                fusedFirstAction: envSelectorFlag("JARVIS_SELECTOR_FUSED_ACTION", false),
+                continueConversation: envSelectorFlag("JARVIS_MAKER_CONTINUE_CONVERSATION", false),
+              },
+              sensors: execution.sensors,
+              runMaker: execution.runMaker,
+              ...(ctx.requestApproval ? { requestApproval: ctx.requestApproval } : {}),
+              onProgress: transcript.progress,
+              onModelOutput: transcript.modelOutput,
+              onCheck: transcript.check,
+              onArtifact: transcript.artifact,
+              onBrowserRepairRequested: (receipt) => {
+                if (browserRepairExtensionGranted || decision.readOnly ||
+                  receipt.verifierId !== "browser_interaction" || receipt.outcome !== "fail" ||
+                  !receipt.requirementIds.includes("R-interaction")) return;
+                browserRepairExtensionGranted = true;
+                const repairCap = Math.min(LOCAL_BROWSER_REPAIR_TURN_CAP_MS, workSessionLimits.segmentMs);
+                const remainingRepairWindow = Math.max(0, repairCap - segmentBudget.turn_ms);
+                extendWorkSegmentBudget(segmentBudget, "executor", Math.min(LOCAL_BROWSER_REPAIR_WINDOW_MS, remainingRepairWindow), deadlineAt);
+              },
+              onActivity: async (event) => {
+                // Productive progress earns extra time within this segment's hard wall.
+                if (event.type === "tool_result" && event.ok && event.changed) lastChangedAt = Date.now();
+                const productive = (event.type === "progress" && Date.now() - lastChangedAt < 120_000) || (event.type === "progress" && event.phase === "generating" && (event.output_chars ?? 0) >= 2048)
+                  || (event.type === "tool_result" && event.ok && event.changed);
+                if (!decision.readOnly && productive && segmentBudget.remainingMs() < 90_000 && segmentBudget.turn_ms < workSessionLimits.segmentMs) {
+                  extendWorkSegmentBudget(segmentBudget, "executor", Math.min(90_000, workSessionLimits.segmentMs - segmentBudget.turn_ms), deadlineAt);
+                }
+                await transcript.activity(event);
+              },
+              onSelectorUsage: transcript.selectorUsage,
+            });
+            completionGate = result.completionGate;
+            return { result, ledger: result.ledger ?? ledger };
           },
-          onSelectorUsage: transcript.selectorUsage,
+          review: ({ card, gate, deadlineAt, signal }) => requestSegmentReview({
+            url: choiceUrl(cfg.llama_cpp.base_url),
+            model: cfg.llama_cpp.model,
+            card,
+            gate,
+            signal,
+            deadlineAt,
+            session_id: sessionId,
+            run_id: `${sessionId}:${turnBudget.startedAt}:segment-review`,
+            onUsage: transcript.selectorUsage,
+          }),
+          gate: async () => {
+            try {
+              return completionGate ?? { ok: false, refusal: "Completion could not be checked: the selector did not produce a completion decision." };
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error);
+              return { ok: false, refusal: `Completion could not be checked: ${detail}` };
+            }
+          },
         }).finally(transcript.finish);
         if (selected.kind === "direct") selectorDirect = true;
         else {
@@ -2622,7 +2682,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           await session.finish(selected.text, {
             subtype: selected.subtype,
             isError: false,
-            ...(selected.code ? { code: selected.code, reason: selected.reason } : {}),
+            ...(selected.code ? { code: selected.code, reason: selected.code } : {}),
           });
           return;
         }

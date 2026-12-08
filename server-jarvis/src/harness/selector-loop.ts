@@ -74,6 +74,8 @@ export interface SelectorLoopResult {
   code?: string;
   reason?: string;
   ledger?: WorkLedger;
+  /** The last runtime-owned completion decision made for this workspace state. */
+  completionGate?: { ok: true } | { ok: false; refusal: string };
 }
 
 export async function runSelectorLoop(input: SelectorLoopInput): Promise<SelectorLoopResult> {
@@ -94,6 +96,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
   let primedRead = "";
   let missingWorkRecoveryUsed = false;
   let recoveryDirective: string | undefined;
+  let lastCompletionGate: SelectorLoopResult["completionGate"];
   const requested = input.audit ? requestedScope(input.request) : [];
   let fallbackLedger = createLedger({ workId: "loop", sessionId: "loop", objective: input.request, workspace: "" });
   const updateState = (update: (ledger: WorkLedger) => WorkLedger) => {
@@ -106,6 +109,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
     subtype,
     text,
     ...(code ? { code, reason: code } : {}),
+    ...(lastCompletionGate ? { completionGate: lastCompletionGate } : {}),
   });
 
   const deadline = (): number => {
@@ -352,31 +356,36 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       : undefined;
     if (contractDecision && contractDecision.terminal !== "success") {
       const visible = contractDecision.visible.length > 0 ? ` Visible: ${contractDecision.visible.join("; ")}.` : "";
-      return { ok: false as const, refusal: `${contractDecision.gaps.join("; ") || "A requirement is still unverified"}.${visible} Request complete was refused.` };
+      return rememberCompletionGate({ ok: false as const, refusal: `${contractDecision.gaps.join("; ") || "A requirement is still unverified"}.${visible} Request complete was refused.` });
     }
     if (input.audit) {
-      return decideAuditCompletion({
+      return rememberCompletionGate(decideAuditCompletion({
         report: lastReport, reads, requested, wrote: paths.length > 0,
         requiredChecks: input.requiredIds.length > 0,
         fullPass: fullPass && certifiedGeneration === generation, failedSensor,
         checksRan: input.requiredIds.every((id) => sensors?.sensors.some((sensor) =>
           sensor.sensor_id === id && typeof sensor.exit_code === "number" &&
           (sensor.status === "zero" || sensor.status === "nonzero"))),
-      });
+      }));
     }
-    if (!attachmentFinished) return { ok: false as const, refusal: "The attachment did not finish with a deliverable report." };
+    if (!attachmentFinished) return rememberCompletionGate({ ok: false as const, refusal: "The attachment did not finish with a deliverable report." });
     const artifact = input.artifact;
     const artifactStatus = artifact && {
       path: artifact.path,
       verified: paths.length === 1 && await artifact.verified(),
     };
-    return decideCompletion({
+    return rememberCompletionGate(decideCompletion({
       deliverables, readOnly: input.readOnly, planning: input.planning, wrote: paths.length > 0,
       gaps: input.gaps, requiredChecks: input.requiredIds.length > 0,
       fullPass: fullPass && certifiedGeneration === generation, failedSensor,
       ...(artifactStatus ? { artifact: artifactStatus } : {}),
       ...(contractDecision ? { contract: contractDecision } : {}),
-    });
+    }));
+  }
+
+  function rememberCompletionGate(gate: NonNullable<SelectorLoopResult["completionGate"]>) {
+    lastCompletionGate = gate;
+    return gate;
   }
 
   function delivered(): SelectorLoopResult {

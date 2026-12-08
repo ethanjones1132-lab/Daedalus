@@ -45,6 +45,7 @@ type ActivityItemValue =
     }
   | { kind: 'directive'; id: string; stage?: string; directive: ConductorDirectiveView }
   | { kind: 'diagnostic'; id: string; text: string }
+  | { kind: 'work_segment'; id: string; segment: number; phase: 'start' | 'review' | 'end'; reason?: string; next?: string }
   | { kind: 'model_output'; id: string; requestId: string; channel: 'reasoning' | 'response'; text: string; model?: string }
   | { kind: 'terminal'; id: string; outcome: ActivityTerminalOutcome };
 
@@ -75,6 +76,7 @@ export type ActivityLedgerEvent =
     } & ActivityEventMetadata
   | ({ kind: 'directive'; key: string; directive: ConductorDirectiveView; stage?: string } & ActivityEventMetadata)
   | ({ kind: 'diagnostic'; text: unknown } & ActivityEventMetadata)
+  | ({ kind: 'work_segment'; segment: unknown; phase: unknown; reason?: unknown; next?: unknown } & ActivityEventMetadata)
   | ({ kind: 'model_output'; requestId: unknown; channel: unknown; text: unknown; model?: unknown } & ActivityEventMetadata)
   | ({ kind: 'terminal'; outcome: ActivityTerminalOutcome } & ActivityEventMetadata);
 
@@ -436,6 +438,25 @@ export function reduceActivityLedger(
     };
   }
 
+  if (event.kind === 'work_segment') {
+    const segment = Number(event.segment);
+    if (!Number.isInteger(segment) || segment < 1 || !['start', 'review', 'end'].includes(String(event.phase))) return base;
+    const phase = event.phase as 'start' | 'review' | 'end';
+    const reason = nonEmpty(event.reason) ? text(event.reason) : undefined;
+    const next = nonEmpty(event.next) ? text(event.next) : undefined;
+    const id = metadata.eventId ? `event-${metadata.eventId}` : `work-segment-${segment}-${phase}-${base.items.length}`;
+    if (base.items.some((item) => item.kind === 'work_segment' && item.id === id)) return base;
+    return {
+      ...base,
+      items: appendBounded(base.items, {
+        kind: 'work_segment', id, segment, phase,
+        ...(reason ? { reason } : {}),
+        ...(next ? { next } : {}),
+        ...(metadata.occurredAt ? { occurredAt: metadata.occurredAt } : {}),
+      }),
+    };
+  }
+
   if (event.kind === 'model_output') {
     if (!nonEmpty(event.requestId) || (event.channel !== 'reasoning' && event.channel !== 'response') || typeof event.text !== 'string') return base;
     const requestId = event.requestId.trim().slice(0, 240);
@@ -606,6 +627,16 @@ export function decodeActivityEnvelope(value: unknown): ActivityLedgerState | nu
         });
       } else if (candidate.kind === 'diagnostic' && nonEmpty(candidate.text)) {
         items.push({ kind: 'diagnostic', id: candidate.id.slice(0, 240), text: text(candidate.text), ...(occurredAt ? { occurredAt } : {}) });
+      } else if (candidate.kind === 'work_segment'
+        && Number.isInteger(candidate.segment) && Number(candidate.segment) >= 1
+        && ['start', 'review', 'end'].includes(String(candidate.phase))) {
+        items.push({
+          kind: 'work_segment', id: candidate.id.slice(0, 240), segment: Number(candidate.segment),
+          phase: candidate.phase as 'start' | 'review' | 'end',
+          ...(nonEmpty(candidate.reason) ? { reason: text(candidate.reason) } : {}),
+          ...(nonEmpty(candidate.next) ? { next: text(candidate.next) } : {}),
+          ...(occurredAt ? { occurredAt } : {}),
+        });
       } else if (candidate.kind === 'model_output'
         && nonEmpty(candidate.requestId)
         && ['reasoning', 'response'].includes(String(candidate.channel))

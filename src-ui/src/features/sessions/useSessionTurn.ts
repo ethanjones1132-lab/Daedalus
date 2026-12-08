@@ -2431,6 +2431,20 @@ export function useSessionTurn({ activeSession, setActiveSession, config, backen
         });
         return;
       }
+      if (frame.type === 'work_segment') {
+        if (!Number.isInteger(frame.segment) || Number(frame.segment) < 1
+          || !['start', 'review', 'end'].includes(String(frame.phase))) return;
+        dispatchActivity({
+          kind: 'work_segment',
+          segment: frame.segment,
+          phase: frame.phase,
+          reason: frame.reason,
+          next: frame.next,
+          eventId: frame.event_id,
+          occurredAt: frame.occurred_at,
+        });
+        return;
+      }
       if (frame.type === 'agent_activity' && frame.text) {
         const stage = String(frame.stage || 'agent');
         if (frame.source === 'selector_runtime') {

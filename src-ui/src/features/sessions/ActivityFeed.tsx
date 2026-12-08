@@ -220,6 +220,30 @@ function ActivityRow({ item, isStreaming }: { item: Exclude<ActivityItem, { kind
       </Node>
     );
   }
+  if (item.kind === 'work_segment') {
+    const text = item.phase === 'start'
+      ? `Segment ${item.segment}`
+      : item.phase === 'review'
+        ? item.next ? `Next (model): ${item.next}` : `Model accepted: ${item.reason ?? 'continue'}`
+        : `Stopped: ${item.reason ?? 'unknown'}`;
+    return (
+      <div
+        data-activity-item="true"
+        data-activity-kind="work_segment"
+        aria-label={item.phase === 'start' ? `Segment ${item.segment}` : text}
+        role={item.phase === 'start' ? 'separator' : undefined}
+        className={cn(
+          'flex items-center gap-2 py-1 font-mono text-[10.5px]',
+          item.phase === 'start' ? 'text-ink-3' : 'pl-6 text-ink-2',
+        )}
+      >
+        {item.phase === 'start' && <span aria-hidden="true" className="h-px flex-1 bg-line" />}
+        <span>{text}</span>
+        {item.phase === 'start' && <span aria-hidden="true" className="h-px flex-1 bg-line" />}
+        {time && <span className="shrink-0 text-[9px] text-ink-4">{time}</span>}
+      </div>
+    );
+  }
   if (item.kind === 'stage') {
     return (
       <Node marker={<Sparkles className={isStreaming ? 'text-accent' : undefined} />}>

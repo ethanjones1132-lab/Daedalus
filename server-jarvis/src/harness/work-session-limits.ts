@@ -1,4 +1,5 @@
 import { defaultConfig, type JarvisConfig } from "../config";
+import type { TurnBudget } from "../orchestration/turn-budget";
 
 export interface WorkSessionLimits {
   maxWallMs: number;
@@ -29,4 +30,25 @@ export function resolveWorkSessionLimits(cfg: JarvisConfig): WorkSessionLimits {
     segmentMs: boundedInteger(saved?.segment_ms, DEFAULTS.segment_ms, 300_000, 1_800_000),
     maxTokens: tokenLimit(saved?.max_tokens),
   };
+}
+
+/** Clamp a fresh segment budget to its absolute work-session segment deadline. */
+export function capWorkSegmentBudget(budget: TurnBudget, deadlineAt: number): void {
+  budget.deadlineAt = Math.min(budget.deadlineAt, deadlineAt);
+  budget.turn_ms = Math.max(0, Math.min(budget.turn_ms, budget.deadlineAt - budget.startedAt));
+  for (const [stage, milliseconds] of Object.entries(budget.stage_ms)) {
+    budget.stage_ms[stage] = Math.min(milliseconds, budget.turn_ms);
+  }
+}
+
+/** Grant local warmup, browser repair, or productive progress without crossing the segment wall. */
+export function extendWorkSegmentBudget(
+  budget: TurnBudget,
+  stage: string,
+  requestedMs: number,
+  deadlineAt: number,
+): number {
+  const grantMs = Math.min(Math.max(0, requestedMs), Math.max(0, deadlineAt - budget.deadlineAt));
+  if (grantMs > 0) budget.extendForLocalModelWarmup(stage, grantMs);
+  return grantMs;
 }
