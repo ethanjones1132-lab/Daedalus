@@ -1,16 +1,15 @@
 import {
   acceptReview,
   parseSegmentReview,
-  type AcceptedReview,
   type ReviewGate,
   type SegmentReview,
 } from "./segment-review";
-import type { SelectorLoopResult } from "./selector-loop";
-import { USER_BLOCKING_STOPS } from "./selector-loop";
+import { USER_BLOCKING_STOPS, type SelectorLoopResult } from "./selector-loop";
 import {
   ledgerProgress,
   recordBlocker,
   renderStateCard,
+  setRefusal,
   type StateCardBudget,
   type WorkLedger,
 } from "./work-ledger";
@@ -32,8 +31,8 @@ export interface WorkSessionInput {
   limits: WorkSessionLimits;
   signal: AbortSignal;
   now?: () => number;
-  runSegment(input: { ledger: WorkLedger; segment: number; deadlineAt: number }): Promise<{ result: SelectorLoopResult; ledger: WorkLedger }>;
-  review(input: { card: string; gate: string; deadlineAt: number }): Promise<string>;
+  runSegment(input: { ledger: WorkLedger; segment: number; deadlineAt: number; signal: AbortSignal }): Promise<{ result: SelectorLoopResult; ledger: WorkLedger }>;
+  review(input: { card: string; gate: string; deadlineAt: number; signal: AbortSignal }): Promise<string>;
   gate(ledger: WorkLedger): Promise<ReviewGate>;
   saveLedger(ledger: WorkLedger): void;
   onFrame?(frame: WorkSegmentFrame): Promise<void> | void;
@@ -49,7 +48,7 @@ function isBackendOutage(result: SelectorLoopResult, before: WorkLedger, after: 
   const countCurrentBackendBlockers = (ledger: WorkLedger) => ledger.blockers.filter((blocker) => blocker.kind === "backend_unavailable"
     && blocker.boundary.startsWith(boundary)).length;
   const gainedBackendBlocker = countCurrentBackendBlockers(after) > countCurrentBackendBlockers(before);
-  const reportedUnavailable = [result.code, result.reason, result.text]
+  const reportedUnavailable = [result.code, result.reason]
     .some((value) => value?.toLowerCase().includes("llama_cpp_unavailable"));
   return gainedBackendBlocker || reportedUnavailable;
 }
@@ -62,33 +61,24 @@ function sessionBudget(input: WorkSessionInput, segmentsRun: number, sessionMsLe
   };
 }
 
-function reviewGateText(gate: ReviewGate): string {
-  return gate.ok ? "Gate passed." : `Gate not passed: ${gate.refusal}`;
-}
-
-function timeoutAt(now: () => number, sessionDeadline: number): number {
-  return Math.min(now() + 60_000, sessionDeadline);
+function isCancelled(input: WorkSessionInput): boolean {
+  return input.signal.aborted || input.superseded?.() === true;
 }
 
 async function requestReview(input: WorkSessionInput, card: string, gate: string, deadlineAt: number, now: () => number): Promise<SegmentReview | undefined> {
-  let raw: string;
+  const request = { card, gate, deadlineAt, signal: input.signal };
   try {
-    raw = await input.review({ card, gate, deadlineAt });
-  } catch {
-    return undefined;
-  }
-  if (now() >= deadlineAt) return undefined;
-  const parsed = parseSegmentReview(raw);
-  if (parsed) return parsed;
+    const raw = await input.review(request);
+    if (isCancelled(input) || now() >= deadlineAt) return undefined;
+    const parsed = parseSegmentReview(raw);
+    if (parsed) return parsed;
 
-  try {
     const correction = `${gate}\n\nYour previous reply was not valid JSON for the schema.`;
-    raw = await input.review({ card, gate: correction, deadlineAt });
+    const corrected = await input.review({ ...request, gate: correction });
+    return now() >= deadlineAt ? undefined : parseSegmentReview(corrected);
   } catch {
     return undefined;
   }
-  if (now() >= deadlineAt) return undefined;
-  return parseSegmentReview(raw);
 }
 
 export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessionResult> {
@@ -106,7 +96,7 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
   const end = async (code: WorkSessionCode, subtype: "success" | "partial"): Promise<WorkSessionResult> => {
     const budget = sessionBudget(input, segmentsRun, sessionMsLeft());
     const card = subtype === "partial" ? renderStateCard(ledger, { audience: "review", budget }) : "";
-    const text = [lastText, `Stop: ${code}`, ...(card ? [card] : [])].filter((part) => part.length > 0).join("\n\n");
+    const text = [lastText, card, `Stop: ${code}`].filter((part) => part.length > 0).join("\n\n");
     await input.onFrame?.({ type: "work_segment", segment: currentSegment, phase: "end", reason: code, session_ms_left: sessionMsLeft() });
     return { kind: "done", subtype, code, text, ledger };
   };
@@ -117,8 +107,7 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
   };
 
   for (;;) {
-    if (input.superseded?.()) return await saveAndCancel();
-    if (input.signal.aborted) return await saveAndCancel();
+    if (isCancelled(input)) return await saveAndCancel();
     if (segmentsRun >= input.limits.maxSegments || now() >= sessionDeadline) {
       return await end("session_budget", "partial");
     }
@@ -128,19 +117,33 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
     currentSegment = ledger.segment;
     const segmentDeadline = Math.min(now() + input.limits.segmentMs, sessionDeadline);
     await input.onFrame?.({ type: "work_segment", segment: currentSegment, phase: "start", session_ms_left: sessionMsLeft() });
+    if (isCancelled(input)) return await saveAndCancel();
 
-    const { result, ledger: afterSegment } = await input.runSegment({ ledger, segment: currentSegment, deadlineAt: segmentDeadline });
-    if (result.kind === "direct") return { kind: "direct" };
+    let segmentResult: Awaited<ReturnType<WorkSessionInput["runSegment"]>>;
+    try {
+      segmentResult = await input.runSegment({ ledger, segment: currentSegment, deadlineAt: segmentDeadline, signal: input.signal });
+    } catch (error) {
+      if (isCancelled(input)) return await saveAndCancel();
+      throw error;
+    }
+    const { result, ledger: afterSegment } = segmentResult;
+    if (result.kind === "direct" && !isCancelled(input)) return { kind: "direct" };
     ledger = afterSegment;
     segmentsRun += 1;
     lastText = result.text;
+    if (isCancelled(input)) return await saveAndCancel();
     input.saveLedger(ledger);
-
-    if (input.superseded?.()) return await saveAndCancel();
-    if (input.signal.aborted) return await saveAndCancel();
 
     if (result.code === "cancelled") return await end("cancelled", "partial");
     if (result.code && USER_BLOCKING_STOPS.has(result.code)) return await end("user_blocked", "partial");
+
+    const gate = await input.gate(ledger);
+    if (isCancelled(input)) return await saveAndCancel();
+    if (gate.ok) return await end("gate_passed", "success");
+    if (result.subtype === "success" && ledger.refusal !== gate.refusal) {
+      ledger = setRefusal(ledger, gate.refusal);
+      input.saveLedger(ledger);
+    }
 
     const tokenUsage = (ledger.usage.promptTokens ?? 0) + (ledger.usage.completionTokens ?? 0);
     if (input.limits.maxTokens !== null && tokenUsage > input.limits.maxTokens) return await end("session_budget", "partial");
@@ -160,13 +163,6 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
     }
     consecutiveOutages = 0;
 
-    if (result.subtype === "success") return await end("gate_passed", "success");
-
-    const gate = await input.gate(ledger);
-    if (input.superseded?.()) return await saveAndCancel();
-    if (input.signal.aborted) return await saveAndCancel();
-    if (gate.ok) return await end("gate_passed", "success");
-
     const progress = ledgerProgress(before, ledger);
     noProgress = progress.progressed ? 0 : noProgress + 1;
     if (now() >= sessionDeadline) return await end("session_budget", "partial");
@@ -174,29 +170,33 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
 
     const budget = sessionBudget(input, segmentsRun, sessionMsLeft());
     const card = renderStateCard(ledger, { audience: "review", budget });
-    const reviewDeadline = timeoutAt(now, sessionDeadline);
-    const parsed = await requestReview(input, card, reviewGateText(gate), reviewDeadline, now);
-    if (input.superseded?.()) return await saveAndCancel();
-    if (input.signal.aborted) return await saveAndCancel();
+    const reviewDeadline = Math.min(now() + 60_000, sessionDeadline);
+    const parsed = await requestReview(input, card, `Gate not passed: ${gate.refusal}`, reviewDeadline, now);
+    if (isCancelled(input)) return await saveAndCancel();
+
+    // A done claim gets a fresh gate verdict before it can be accepted.
+    const reviewedGate = parsed?.decision === "done" ? await input.gate(ledger) : gate;
+    if (isCancelled(input)) return await saveAndCancel();
 
     const currentSegmentLedger = {
       ...ledger,
       blockers: ledger.blockers.filter((blocker) => blocker.boundary.startsWith(`s${currentSegment}·`)),
     };
-    const accepted = acceptReview(parsed, currentSegmentLedger, gate);
-    ledger = { ...accepted.ledger, blockers: ledger.blockers };
+    const { decision, ledger: reviewedLedger } = acceptReview(parsed, currentSegmentLedger, reviewedGate);
+    // acceptReview leaves blockers unchanged. Keep the full record from all segments.
+    ledger = { ...reviewedLedger, blockers: ledger.blockers };
     input.saveLedger(ledger);
     const reviewFrame: WorkSegmentFrame = {
       type: "work_segment",
       segment: currentSegment,
       phase: "review",
-      reason: accepted.decision.action,
+      reason: decision.action,
       session_ms_left: sessionMsLeft(),
     };
-    if (accepted.decision.action === "continue") reviewFrame.next = accepted.decision.next;
+    if (decision.action === "continue") reviewFrame.next = decision.next;
     await input.onFrame?.(reviewFrame);
+    if (isCancelled(input)) return await saveAndCancel();
 
-    const decision: AcceptedReview = accepted.decision;
     if (decision.action === "deliver") return await end("gate_passed", "success");
     if (decision.action === "stop_blocked") return await end("user_blocked", "partial");
   }

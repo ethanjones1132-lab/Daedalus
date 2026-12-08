@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createLedger, recordBlocker, recordRead, recordWrite } from "./work-ledger";
+import { createLedger, recordBlocker, recordRead, recordWrite, renderStateCard, setSuggestion } from "./work-ledger";
 import { USER_BLOCKING_STOPS } from "./selector-loop";
 import { runWorkSession, type WorkSegmentFrame, type WorkSessionInput } from "./work-session";
 
@@ -48,15 +48,17 @@ describe("runWorkSession", () => {
     let calls = 0;
     let reviews = 0;
     const segments: number[] = [];
+    const deadlines: number[] = [];
     const signal = new AbortController().signal;
     const input: WorkSessionInput = {
       ledger: createLedger({ workId: "w1", sessionId: "s1", objective: "finish the task", workspace: "/repo" }),
       limits: limits(),
       signal,
       now: () => now,
-      runSegment: async ({ ledger, segment }) => {
+      runSegment: async ({ ledger, segment, deadlineAt }) => {
         calls += 1;
         segments.push(segment);
+        deadlines.push(deadlineAt);
         now += 1_000;
         return calls === 1
           ? { result: { kind: "done", subtype: "partial", code: "segment_budget", text: "Paused at the segment limit." }, ledger: recordWrite(ledger, { path: "result.txt", text: "verified progress" }) }
@@ -74,10 +76,12 @@ describe("runWorkSession", () => {
 
     expect(calls).toBe(2);
     expect(segments).toEqual([2, 3]);
+    expect(deadlines).toEqual([31_000, 32_000]);
     expect(reviews).toBe(1);
     expect(result.kind).toBe("done");
     if (result.kind !== "done") throw new Error("expected a completed work session");
     expect(result).toMatchObject({ subtype: "success", code: "gate_passed" });
+    expect(result.text).toBe("Finished.\n\nStop: gate_passed");
   });
 
   test("each non-user selector exit continues", async () => {
@@ -164,8 +168,9 @@ describe("runWorkSession", () => {
     const wallResult = done(await runWorkSession(makeInput({
       now: () => now,
       limits: limits({ maxWallMs: 100 }),
-      runSegment: async ({ ledger }) => {
+      runSegment: async ({ ledger, deadlineAt }) => {
         wallCalls += 1;
+        expect(deadlineAt).toBe(1_100);
         now = 1_100;
         return { result: { kind: "done", subtype: "partial", code: "segment_budget", text: "Time elapsed." }, ledger };
       },
@@ -178,11 +183,20 @@ describe("runWorkSession", () => {
       limits: limits({ maxSegments: 1 }),
       runSegment: async ({ ledger }) => {
         capCalls += 1;
-        return { result: { kind: "done", subtype: "partial", code: "segment_budget", text: "One segment." }, ledger };
+        const read = recordRead(ledger, { path: "result.txt", sha256: "result-hash", from: 1, to: 1 });
+        return {
+          result: { kind: "done", subtype: "partial", code: "segment_budget", text: "One segment." },
+          ledger: setSuggestion(read, { id: "worker", why: "Finish the result." }),
+        };
       },
     })));
     expect(capCalls).toBe(1);
     expect(capResult.code).toBe("session_budget");
+    const card = renderStateCard(capResult.ledger, {
+      audience: "review",
+      budget: { segmentsLeft: 0, segmentMsLeft: 30_000, sessionMsLeft: 120_000 },
+    });
+    expect(capResult.text).toBe(`One segment.\n\n${card}\n\nStop: session_budget`);
   });
 
   test("exceeding the token limit ends session_budget", async () => {
@@ -208,7 +222,7 @@ describe("runWorkSession", () => {
         calls += 1;
         const nextLedger = recordBlocker(ledger, { kind: "backend_unavailable", detail: "llama.cpp is unavailable" });
         return {
-          result: { kind: "done", subtype: "partial", code: "selector_failed", text: "llama_cpp_unavailable" },
+          result: { kind: "done", subtype: "partial", code: "selector_failed", text: "Backend call failed." },
           ledger: nextLedger,
         };
       },
@@ -216,6 +230,35 @@ describe("runWorkSession", () => {
     expect(calls).toBe(2);
     expect(result).toMatchObject({ subtype: "partial", code: "user_blocked" });
     expect(result.ledger.blockers.filter((blocker) => blocker.kind === "backend_unavailable")).toHaveLength(2);
+  });
+
+  test.each(["code", "reason"] as const)("an outage reported by selector %s records a blocker", async (field) => {
+    const result = done(await runWorkSession(makeInput({
+      runSegment: async ({ ledger }) => ({
+        result: { kind: "done", subtype: "partial", [field]: "llama_cpp_unavailable", text: "Backend call failed." },
+        ledger,
+      }),
+    })));
+    expect(result.code).toBe("user_blocked");
+    expect(result.ledger.blockers.map(({ kind }) => kind)).toEqual(["backend_unavailable", "backend_unavailable"]);
+  });
+
+  test("model text cannot establish a backend outage", async () => {
+    let reviews = 0;
+    const result = done(await runWorkSession(makeInput({
+      limits: limits({ maxSegments: 2 }),
+      runSegment: async ({ ledger }) => ({
+        result: { kind: "done", subtype: "partial", code: "selector_failed", text: "The docs mention llama_cpp_unavailable." },
+        ledger,
+      }),
+      review: async () => {
+        reviews += 1;
+        return continueReview;
+      },
+    })));
+    expect(result.code).toBe("session_budget");
+    expect(result.ledger.blockers).toEqual([]);
+    expect(reviews).toBe(2);
   });
 
   test("the gate passing mid-segment delivers at once", async () => {
@@ -237,16 +280,122 @@ describe("runWorkSession", () => {
     expect(result).toMatchObject({ subtype: "success", code: "gate_passed" });
   });
 
+  test("selector success still needs the gate and persists a refusal before review", async () => {
+    const events: string[] = [];
+    const saved: WorkSessionInput["ledger"][] = [];
+    const reviews: { card: string; gate: string; savedRefusal: string | null | undefined }[] = [];
+    const result = done(await runWorkSession(makeInput({
+      runSegment: async ({ ledger, segment }) => {
+        events.push(`segment ${segment}`);
+        return { result: { kind: "done", subtype: "success", text: "Finished." }, ledger };
+      },
+      gate: async ({ segment }) => {
+        events.push(`gate ${segment}`);
+        return segment === 2 ? { ok: false, refusal: "Verification is missing." } : { ok: true };
+      },
+      review: async ({ card, gate }) => {
+        events.push("review");
+        reviews.push({ card, gate, savedRefusal: saved.at(-1)?.refusal });
+        return continueReview;
+      },
+      saveLedger: (ledger) => saved.push(ledger),
+    })));
+    expect(events).toEqual(["segment 2", "gate 2", "review", "segment 3", "gate 3"]);
+    expect(reviews).toEqual([{
+      card: expect.stringContaining("Refused completion: Verification is missing."),
+      gate: expect.stringContaining("Verification is missing."),
+      savedRefusal: "Verification is missing.",
+    }]);
+    expect(result).toMatchObject({ subtype: "success", code: "gate_passed" });
+  });
+
+  test("a passing gate delivers even when the segment exceeded maxTokens", async () => {
+    let reviews = 0;
+    const result = done(await runWorkSession(makeInput({
+      limits: limits({ maxTokens: 4 }),
+      runSegment: async ({ ledger }) => ({
+        result: { kind: "done", subtype: "partial", code: "segment_budget", text: "Verified the work." },
+        ledger: { ...ledger, usage: { ...ledger.usage, completionTokens: 5 } },
+      }),
+      gate: async () => ({ ok: true }),
+      review: async () => {
+        reviews += 1;
+        return continueReview;
+      },
+    })));
+    expect(result).toMatchObject({ subtype: "success", code: "gate_passed" });
+    expect(reviews).toBe(0);
+  });
+
+  test.each(["returns its ledger", "rejects"] as const)("Stop cancels an active segment that %s on abort", async (outcome) => {
+    const controller = new AbortController();
+    const saved: WorkSessionInput["ledger"][] = [];
+    let reviews = 0;
+    const result = done(await runWorkSession(makeInput({
+      signal: controller.signal,
+      runSegment: async ({ ledger, signal }) => {
+        expect(signal).toBe(controller.signal);
+        return new Promise((resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            if (outcome === "rejects") {
+              reject(signal.reason);
+              return;
+            }
+            resolve({
+              result: { kind: "done", subtype: "partial", text: "Stopped during the segment." },
+              ledger: recordWrite(ledger, { path: "partial.txt", text: "saved" }),
+            });
+          }, { once: true });
+          queueMicrotask(() => controller.abort());
+        });
+      },
+      review: async () => {
+        reviews += 1;
+        return continueReview;
+      },
+      saveLedger: (ledger) => saved.push(ledger),
+    })));
+    expect(result).toMatchObject({ subtype: "partial", code: "cancelled" });
+    expect(reviews).toBe(0);
+    expect(saved.at(-1)).toEqual(result.ledger);
+    if (outcome === "returns its ledger") expect(result.ledger.files[0]?.path).toBe("partial.txt");
+  });
+
+  test("Stop cancels an active review without requesting a correction", async () => {
+    const controller = new AbortController();
+    const saved: WorkSessionInput["ledger"][] = [];
+    let reviews = 0;
+    const result = done(await runWorkSession(makeInput({
+      signal: controller.signal,
+      review: async ({ signal }) => {
+        reviews += 1;
+        expect(signal).toBe(controller.signal);
+        if (signal.aborted) return continueReview;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve("interrupted JSON"), { once: true });
+          queueMicrotask(() => controller.abort());
+        });
+      },
+      saveLedger: (ledger) => saved.push(ledger),
+    })));
+    expect(result).toMatchObject({ subtype: "partial", code: "cancelled" });
+    expect(reviews).toBe(1);
+    expect(saved.at(-1)).toEqual(result.ledger);
+  });
+
   test("a superseding user message stops at the next boundary and saves the ledger", async () => {
-    let checks = 0;
+    let superseded = false;
     let reviews = 0;
     const saved = [] as WorkSessionInput["ledger"][];
     const result = done(await runWorkSession(makeInput({
-      superseded: () => ++checks > 1,
-      runSegment: async ({ ledger }) => ({
-        result: { kind: "done", subtype: "partial", code: "segment_budget", text: "Partial work." },
-        ledger: recordWrite(ledger, { path: "partial.txt", text: "saved" }),
-      }),
+      superseded: () => superseded,
+      runSegment: async ({ ledger }) => {
+        superseded = true;
+        return {
+          result: { kind: "done", subtype: "partial", code: "segment_budget", text: "Partial work." },
+          ledger: recordWrite(ledger, { path: "partial.txt", text: "saved" }),
+        };
+      },
       review: async () => {
         reviews += 1;
         return continueReview;
@@ -308,6 +457,83 @@ describe("runWorkSession", () => {
     expect(reviewReason).toBe("continue");
     expect(result).toMatchObject({ subtype: "success", code: "gate_passed" });
     expect(result.ledger.blockers).toHaveLength(1);
+  });
+
+  test("a current approval blocker authorizes stopping and keeps older blockers", async () => {
+    const input = makeInput();
+    const oldBlocker = { kind: "tool_unavailable", detail: "An earlier tool was unavailable" } as const;
+    const frames: WorkSegmentFrame[] = [];
+    const saved: WorkSessionInput["ledger"][] = [];
+    const result = done(await runWorkSession({
+      ...input,
+      ledger: recordBlocker(input.ledger, oldBlocker),
+      runSegment: async ({ ledger }) => ({
+        result: { kind: "done", subtype: "partial", code: "segment_budget", text: "Waiting for approval." },
+        ledger: recordBlocker(ledger, { kind: "approval_denied", detail: "The current approval was denied" }),
+      }),
+      review: async () => JSON.stringify({ decision: "blocked", kind: "approval", needs_user: "Approve the action." }),
+      onFrame: (frame) => frames.push(frame),
+      saveLedger: (ledger) => saved.push(ledger),
+    }));
+    expect(result).toMatchObject({ subtype: "partial", code: "user_blocked" });
+    expect(frames.map(({ phase, reason }) => [phase, reason])).toEqual([
+      ["start", undefined], ["review", "stop_blocked"], ["end", "user_blocked"],
+    ]);
+    expect(saved.at(-1)?.blockers.map(({ kind }) => kind)).toEqual(["tool_unavailable", "approval_denied"]);
+  });
+
+  test("a review that throws continues with the fallback next action", async () => {
+    const events: string[] = [];
+    const result = done(await runWorkSession(makeInput({
+      runSegment: async ({ ledger }) => {
+        events.push(`segment ${ledger.segment}`);
+        return { result: { kind: "done", subtype: "partial", text: "Worked." }, ledger };
+      },
+      review: async () => {
+        events.push("review");
+        throw new Error("Review backend failed.");
+      },
+      gate: async ({ segment }) => segment === 3 ? { ok: true } : { ok: false, refusal: "Work remains." },
+      onFrame: ({ phase, reason, next }) => {
+        if (phase === "review") events.push(`${reason}: ${next}`);
+      },
+    })));
+    expect(events).toEqual(["segment 2", "review", "continue: Continue the objective.", "segment 3"]);
+    expect(result.code).toBe("gate_passed");
+  });
+
+  test.each([true, false])("a done review is accepted only if the gate passes on recheck (%s)", async (passes) => {
+    let reviewed = false;
+    const frames: WorkSegmentFrame[] = [];
+    const result = done(await runWorkSession(makeInput({
+      limits: limits({ maxSegments: 1 }),
+      gate: async () => reviewed && passes ? { ok: true } : { ok: false, refusal: "Evidence has not been confirmed." },
+      review: async () => {
+        reviewed = true;
+        return JSON.stringify({ decision: "done", evidence: ["The check has passed."] });
+      },
+      onFrame: (frame) => frames.push(frame),
+    })));
+    expect(frames.find(({ phase }) => phase === "review")?.reason).toBe(passes ? "deliver" : "continue");
+    expect(result.code).toBe(passes ? "gate_passed" : "session_budget");
+  });
+
+  test("the review deadline is sixty seconds from review start when the wall allows it", async () => {
+    let now = 1_000;
+    const deadlines: number[] = [];
+    await runWorkSession(makeInput({
+      now: () => now,
+      limits: limits({ maxSegments: 1 }),
+      gate: async () => {
+        now = 5_000;
+        return { ok: false, refusal: "Work remains." };
+      },
+      review: async ({ deadlineAt }) => {
+        deadlines.push(deadlineAt);
+        return continueReview;
+      },
+    }));
+    expect(deadlines).toEqual([65_000]);
   });
 
   test("an invalid review gets one correction with a deadline, then falls back to continue", async () => {
