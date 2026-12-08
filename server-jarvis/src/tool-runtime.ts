@@ -164,6 +164,8 @@ export interface ExecutionContext {
   onWriteSettled?: (effect: WriteEffectObservation) => void;
   /** Receives a fingerprint of the exact bytes returned by a whole-file read. */
   onWholeFileRead?: (file: ContentFingerprint) => void;
+  /** Receives the whole-file fingerprint for a successful read, including a page. */
+  onFileFingerprint?: (file: ContentFingerprint) => void;
   /** A selector batch approval covers all exact hunks or applies none. */
   atomicMultiEdit?: boolean;
   /**

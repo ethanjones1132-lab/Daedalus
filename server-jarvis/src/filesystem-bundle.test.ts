@@ -8,6 +8,7 @@ import type { ToolRuntime, ExecutionContext } from "./tool-runtime";
 import { registerFilesystemBundle, registerSearchBundle, MAX_TOOL_FILE_BYTES, READ_FILE_MAX_LINE_CHARS, GREP_FILE_MAX_BYTES } from "./filesystem-bundle";
 import { defaultConfig } from "./config";
 import { hasFileBeenRead, markFileRead } from "./fs-read-cache";
+import { fingerprintBytes, type ContentFingerprint } from "./orchestration/content-fingerprint";
 import { resolve } from "path";
 
 // These tests run against a real workspace and use WORKSPACE-RELATIVE paths so
@@ -572,15 +573,23 @@ describe("FilesystemBundle > read_file continuation note (2026-07-18)", () => {
 
   test("W4.1: partial window read does not markFileRead; complete read does", async () => {
     const ws = makeTempWorkspace();
-    writeFileSync(join(ws, "big.txt"), Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n"));
+    const text = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n");
+    writeFileSync(join(ws, "big.txt"), text);
     const resolved = resolve(ws, "big.txt");
     const rt = makeRuntime();
     const ctx = makeCtx(ws);
+    const fingerprints: ContentFingerprint[] = [];
+    const wholeFileReads: ContentFingerprint[] = [];
+    ctx.onFileFingerprint = (file) => { fingerprints.push(file); };
+    ctx.onWholeFileRead = (file) => { wholeFileReads.push(file); };
+    const hash = fingerprintBytes(text, resolved).sha256;
 
     const partial = await rt.execute(call("read_file", { path: "big.txt", limit: 4 }), ctx);
     expect(partial.is_error).toBe(false);
     expect(partial.output).toContain("showing lines");
     expect(hasFileBeenRead(resolved)).toBe(false);
+    expect(fingerprints.map(({ sha256 }) => sha256)).toEqual([hash]);
+    expect(wholeFileReads).toEqual([]);
 
     // Edit must remain blocked after a truncated page.
     const blocked = await rt.execute(
@@ -594,6 +603,8 @@ describe("FilesystemBundle > read_file continuation note (2026-07-18)", () => {
     expect(full.is_error).toBe(false);
     expect(full.output).not.toContain("showing lines");
     expect(hasFileBeenRead(resolved)).toBe(true);
+    expect(fingerprints.map(({ sha256 }) => sha256)).toEqual([hash, hash]);
+    expect(wholeFileReads.map(({ sha256 }) => sha256)).toEqual([hash]);
   });
 });
 
@@ -612,6 +623,25 @@ describe("FilesystemBundle > read_file byte cap (DD-112)", () => {
     const gutters = [...output.matchAll(/^ *(\d+) \|/gm)];
     return Number(gutters[gutters.length - 1]?.[1] ?? "0");
   }
+
+  test("a byte-capped read fingerprints the unreturned tail without unlocking edits", async () => {
+    const ws = makeTempWorkspace();
+    const file = join(ws, "huge.log");
+    writeHugeFile(ws);
+    const ctx = makeCtx(ws);
+    const fingerprints: ContentFingerprint[] = [];
+    ctx.onFileFingerprint = (value) => { fingerprints.push(value); };
+    const result = await makeRuntime().execute(call("read_file", { path: "huge.log", limit: 100_000 }), ctx);
+
+    expect(result.is_error).toBe(false);
+    expect(result.output).toContain("[read_file truncated:");
+    expect(result.output).not.toContain("line 040000");
+    const expected = fingerprintBytes(readFileSync(file), file);
+    expect(fingerprints.map(({ bytes, sha256 }) => ({ bytes, sha256 }))).toEqual([
+      { bytes: expected.bytes, sha256: expected.sha256 },
+    ]);
+    expect(hasFileBeenRead(file)).toBe(false);
+  });
 
   test("a file larger than the byte cap returns a bounded prefix with an explicit truncation note", async () => {
     const ws = makeTempWorkspace();

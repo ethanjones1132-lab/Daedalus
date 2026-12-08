@@ -64,8 +64,6 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
     : input.chat_authority ? new Set([...PROJECT_TOOLS, "multi_edit"]) : PROJECT_TOOLS;
   const runtime = createToolRuntime();
   registerFilesystemBundle(runtime);
-  let wholeFileRead: ContentFingerprint | undefined;
-  const getWholeFileRead = (): ContentFingerprint | undefined => wholeFileRead;
   const ctx = makeExecutionContext(chatApproval ? "chat" : "agent", {
     ...config, jarvis_path: projectRoot,
     tools: { ...config.tools, sandbox_mode: "strict", allowed_roots: [] },
@@ -79,7 +77,6 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
     ...(input.requestApproval ? { requestApproval: input.requestApproval } : {}),
     ...(input.onWriteIntent ? { onWriteIntent: input.onWriteIntent } : {}),
     ...(input.onWriteSettled ? { onWriteSettled: input.onWriteSettled } : {}),
-    ...(input.onFileEvidence ? { onWholeFileRead: (file) => { wholeFileRead = file; } } : {}),
   });
   const tools = runtime.listTools().filter(({ function: { name } }) => allowed.has(name))
     .map(({ function: definition }): HarnessMakerTool => ({
@@ -96,12 +93,16 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
           };
         }
         const previousEffects = ctx.write_effects?.length ?? 0;
-        wholeFileRead = undefined;
-        const result = await runtime.execute({ id: callId ?? crypto.randomUUID(), name: definition.name, arguments: args }, ctx);
+        const readEvidence: { wholeFile?: ContentFingerprint; fingerprint?: ContentFingerprint } = {};
+        const callContext: ExecutionContext = definition.name === "read_file" ? {
+          ...ctx,
+          onFileFingerprint: (file) => { readEvidence.fingerprint = file; },
+          onWholeFileRead: (file) => { readEvidence.wholeFile = file; },
+        } : ctx;
+        const result = await runtime.execute({ id: callId ?? crypto.randomUUID(), name: definition.name, arguments: args }, callContext);
         const output = toolResultModelText(result);
-        const readProof = getWholeFileRead();
-        if (!result.is_error && wholeFileRead && output.length <= MAKER_TOOL_OUTPUT_MAX_CHARS) {
-          input.onFileEvidence?.("read", wholeFileRead);
+        if (!result.is_error && readEvidence.wholeFile && output.length <= MAKER_TOOL_OUTPUT_MAX_CHARS) {
+          input.onFileEvidence?.("read", readEvidence.wholeFile);
         }
         const writeEffects = ctx.write_effects?.slice(previousEffects) ?? [];
         for (const effect of writeEffects) {
@@ -116,14 +117,14 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
           ...(result.error_code ? { errorCode: result.error_code } : {}),
           ...(reportedPath ? { path: reportedPath } : {}),
           ...(MUTATING_PROJECT_TOOLS.has(definition.name) ? { changed: writeEffects.some((effect) => effect.changed) } : {}),
-          ...(definition.name === "read_file" && !result.is_error && readProof?.sha256
-            ? { range: readRange(args, output, readProof.sha256) }
+          ...(!result.is_error && readEvidence.fingerprint?.sha256
+            ? { range: readRange(args, output, readEvidence.fingerprint.sha256) }
             : {}),
         };
       },
     }));
 
-  if (input.readBundle) tools.push(readBundleTool(runtime, ctx, () => wholeFileRead, (file) => { wholeFileRead = file; }, input));
+  if (input.readBundle) tools.push(readBundleTool(runtime, ctx, input));
 
   // Sensor runs are not a workspace-mutating tool, but a read-only planning
   // round has no use for them: the engine runs the manifest's sensors after the
@@ -160,8 +161,6 @@ const BUNDLE_FILE_LIMIT = 6;
 function readBundleTool(
   runtime: ReturnType<typeof createToolRuntime>,
   ctx: ExecutionContext,
-  wholeFile: () => ContentFingerprint | undefined,
-  resetWholeFile: (file: ContentFingerprint | undefined) => void,
   input: HarnessMakerToolOptions,
 ): HarnessMakerTool {
   return {
@@ -192,7 +191,7 @@ function readBundleTool(
       for (const entry of requested) {
         const record = entry !== null && typeof entry === "object" ? entry as Record<string, unknown> : {};
         const filePath = typeof record.path === "string" ? record.path : "";
-        resetWholeFile(undefined);
+        let proof: ContentFingerprint | undefined;
         const result = await runtime.execute({
           id: crypto.randomUUID(),
           name: "read_file",
@@ -201,7 +200,7 @@ function readBundleTool(
             ...(typeof record.offset === "number" ? { offset: record.offset } : {}),
             ...(typeof record.limit === "number" ? { limit: record.limit } : {}),
           },
-        }, ctx);
+        }, { ...ctx, onWholeFileRead: (file) => { proof = file; } });
         const body = toolResultModelText(result);
         const section = `FILE ${filePath || "(missing path)"}\n${body}`;
         if (used + section.length > MAKER_TOOL_OUTPUT_MAX_CHARS) {
@@ -211,7 +210,6 @@ function readBundleTool(
         sections.push(section);
         used += section.length;
         if (!result.is_error) anyOk = true;
-        const proof = wholeFile();
         if (!result.is_error && proof) input.onFileEvidence?.("read", proof);
       }
       const notice = omitted.length > 0 ? `\nOmitted from the bundle: ${omitted.join(", ")}.` : "";

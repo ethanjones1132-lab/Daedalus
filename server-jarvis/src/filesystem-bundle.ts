@@ -14,13 +14,14 @@
 //   registerSearchBundle     — read_file/glob/grep only (cron/mcp read-only)
 
 import { promises as fs } from "fs";
+import { createHash } from "node:crypto";
 import { join, relative, dirname } from "path";
 import type { ToolRuntime, ExecutionContext } from "./tool-runtime";
 import type { ToolDefinition } from "./tool-types";
 import { resolveSafePath } from "./fs-scope";
 import { markFileRead, hasFileBeenRead } from "./fs-read-cache";
 import { applyUnifiedPatch, buildUnifiedDiff } from "./diff";
-import { fingerprintBytes, fingerprintFile, noteWriteIntent, recordWriteEffect } from "./orchestration/content-fingerprint";
+import { fingerprintBytes, fingerprintFile, noteWriteIntent, recordWriteEffect, type ContentFingerprint } from "./orchestration/content-fingerprint";
 import {
   applyRepairedEdit,
   repairEditPair,
@@ -217,8 +218,9 @@ function resolutionWasRead(resolution: { path: string; canonicalPath: string }):
 
 /**
  * DD-112: read_file must never slurp a whole huge file into memory or into the
- * model's context. Bound the bytes actually read to a prefix, and cap how many
- * characters a single line may contribute.
+ * model's context. Bound the returned content to a prefix, and cap how many
+ * characters a single line may contribute. Callers that request a fingerprint
+ * stream the rest into the hash without adding it to the content result.
  *
  * The byte cap is the SAME 1 MB per-file ceiling grep's walk already applies
  * (see the `stats.size < MAX_TOOL_FILE_BYTES` gate in handleGrep), so read and
@@ -261,7 +263,7 @@ function utf8CompletePrefix(buf: Buffer): Buffer {
 }
 
 /**
- * Read at most `maxBytes` (default MAX_TOOL_FILE_BYTES) from `path`. The
+ * Return at most `maxBytes` (default MAX_TOOL_FILE_BYTES) from `path`. The
  * whole-file path (file is within the cap) decodes exactly like
  * `fs.readFile(path, "utf-8")` used to, so small reads stay byte-for-byte
  * identical.
@@ -269,7 +271,8 @@ function utf8CompletePrefix(buf: Buffer): Buffer {
 async function readBytePrefix(
   path: string,
   maxBytes: number = MAX_TOOL_FILE_BYTES,
-): Promise<{ text: string; bytesRead: number; totalBytes: number }> {
+  fingerprintOptions?: { signal?: AbortSignal },
+): Promise<{ text: string; bytesRead: number; totalBytes: number; fingerprint?: ContentFingerprint }> {
   const handle = await fs.open(path, "r");
   try {
     const { size } = await handle.stat();
@@ -285,7 +288,24 @@ async function readBytePrefix(
     const text = filled < size
       ? utf8CompletePrefix(prefix).toString("utf-8")
       : prefix.toString("utf-8");
-    return { text, bytesRead: filled, totalBytes: size };
+    let fingerprint: ContentFingerprint | undefined;
+    if (fingerprintOptions) {
+      const hash = createHash("sha256").update(prefix);
+      if (filled < size) {
+        // The model still receives only the prefix. Hash the rest with bounded memory.
+        const chunk = Buffer.alloc(64 * 1024);
+        let position = filled;
+        while (position < size) {
+          fingerprintOptions.signal?.throwIfAborted();
+          const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
+          if (bytesRead === 0) throw new Error("File changed while reading");
+          hash.update(chunk.subarray(0, bytesRead));
+          position += bytesRead;
+        }
+      }
+      fingerprint = { path, exists: true, bytes: size, sha256: hash.digest("hex") };
+    }
+    return { text, bytesRead: filled, totalBytes: size, fingerprint };
   } finally {
     await handle.close();
   }
@@ -379,7 +399,9 @@ async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionConte
 
   try {
     resolution.revalidate();
-    const { text, bytesRead, totalBytes } = await readBytePrefix(path);
+    const { text, bytesRead, totalBytes, fingerprint } = await readBytePrefix(
+      path, MAX_TOOL_FILE_BYTES, ctx.onFileFingerprint ? { signal: ctx.signal } : undefined,
+    );
     resolution.revalidate();
     // DD-112: a prefix read is NOT the whole file. Drop the line the byte cap
     // cut in half so a truncated line can never pass for real content — unless
@@ -400,8 +422,9 @@ async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionConte
     }
 
     const numbered = lines.slice(start, end).map((line, i) => `${(start + i + 1).toString().padStart(6)} | ${capLineChars(line)}`);
+    if (fingerprint) ctx.onFileFingerprint?.(fingerprint);
     if (coversWholeFile && ctx.onWholeFileRead && lines.every((line) => line.length <= READ_FILE_MAX_LINE_CHARS)) {
-      ctx.onWholeFileRead(fingerprintBytes(text, path));
+      ctx.onWholeFileRead(fingerprint ?? fingerprintBytes(text, path));
     }
     const lineTotal = byteTruncated ? `at least ${lines.length}` : `${lines.length} total`;
     const emptyPage = end <= start;

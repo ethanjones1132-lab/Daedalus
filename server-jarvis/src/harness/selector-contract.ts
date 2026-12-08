@@ -4,6 +4,8 @@ export type ReceiptOutcome = "pass" | "fail" | "missing" | "stale" | "denied" | 
 
 export interface Requirement {
   id: string;
+  /** Wording shown for this requirement in the Work Ledger. */
+  text?: string;
   /** Where the requirement came from: the original request, or an accepted spec. */
   source: string;
   mode: HandlingMode;
@@ -58,6 +60,7 @@ export function deriveContract(input: {
   if (input.audit || (input.readOnly && !input.artifactPath)) {
     requirements.push({
       id: "R-audit",
+      text: "Inspect the requested scope and report findings",
       source: "request",
       mode: "read_only",
       verifierIds: ["read_coverage"],
@@ -71,6 +74,7 @@ export function deriveContract(input: {
   if (input.artifactPath && input.requiredVerifierIds.length === 0) {
     requirements.push({
       id: "R-artifact",
+      text: `Deliver and verify ${input.artifactPath}`,
       source: "request",
       mode: "artifact",
       verifierIds: [`artifact:${baseName(input.artifactPath)}`],
@@ -89,6 +93,7 @@ export function deriveContract(input: {
   if (/\breadme\b/i.test(request) && !requirements.some((item) => item.artifactToken?.toLowerCase() === "readme")) {
     requirements.push({
       id: "R-readme",
+      text: "Deliver and verify the README",
       source: "request",
       mode: "artifact",
       verifierIds: ["artifact:README"],
@@ -98,6 +103,7 @@ export function deriveContract(input: {
   if (/\bcli\b/i.test(request) && !requirements.some((item) => item.id === "R-cli")) {
     requirements.push({
       id: "R-cli",
+      text: "Verify the requested CLI behavior",
       source: "request",
       mode: "implementation",
       verifierIds: ["cli_behavior"],
@@ -224,9 +230,9 @@ export function deriveBrowserContract(request: string): TaskContract | undefined
     revision: 1,
     request,
     requirements: [
-      { id: "R-entry", source: "request", mode: "artifact", verifierIds: ["browser_entry"] },
-      { id: "R-deps", source: "request", mode: "artifact", verifierIds: ["browser_dependencies"] },
-      { id: "R-interaction", source: "request", mode: "artifact", verifierIds: ["browser_interaction"] },
+      { id: "R-entry", text: "Load index.html in the browser", source: "request", mode: "artifact", verifierIds: ["browser_entry"] },
+      { id: "R-deps", text: "Resolve local browser dependencies", source: "request", mode: "artifact", verifierIds: ["browser_dependencies"] },
+      { id: "R-interaction", text: "Respond to browser input with a visible change", source: "request", mode: "artifact", verifierIds: ["browser_interaction"] },
     ],
   };
 }

@@ -45,7 +45,7 @@ export interface SelectorLoopInput {
   signal: AbortSignal;
   choose(snapshot: string, allowed: readonly string[], timing: { deadlineAt: number; now: number }): Promise<string>;
   runAttachment(harnessId: string, brief: string): Promise<AttachmentEvidence>;
-  onCheck?(line: string): Promise<void> | void;
+  onCheck?(line: string, fingerprint?: string): Promise<void> | void;
   onProgress?(line: string): Promise<void> | void;
   contract?: TaskContract;
   browserFiles?: () => ReadonlyArray<{ path: string; text: string }>;
@@ -289,7 +289,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       const fingerprint = fingerprintTextFiles(browserFiles);
       const dependencies = browserDependencyReceipt(browserFiles, fingerprint);
       browserReceipts.push(dependencies);
-      await emitCheck(`Browser dependencies · ${dependencies.outcome} · ${dependencies.evidenceRef}`);
+      await emitCheck(`Browser dependencies · ${dependencies.outcome} · ${dependencies.evidenceRef}`, fingerprint);
       await emitCheck("Browser interaction · running in an isolated local Chromium session.");
       const verify = input.browserVerifier ?? runBrowserInteractionVerifier;
       const runtime = await verify({
@@ -299,8 +299,8 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         budgetMs: Math.min(12_000, Math.max(0, deadline() - now())),
       });
       browserReceipts.push(runtime.entry, runtime.interaction);
-      await emitCheck(`Browser entry · ${runtime.entry.outcome} · ${runtime.entry.evidenceRef}`);
-      await emitCheck(`Browser interaction · ${runtime.interaction.outcome} · ${runtime.interaction.evidenceRef}`);
+      await emitCheck(`Browser entry · ${runtime.entry.outcome} · ${runtime.entry.evidenceRef}`, fingerprint);
+      await emitCheck(`Browser interaction · ${runtime.interaction.outcome} · ${runtime.interaction.evidenceRef}`, fingerprint);
     }
     const contractDecision = input.contract
       ? evaluateContract(input.contract, {
@@ -355,8 +355,8 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       : report);
   }
 
-  async function emitCheck(line: string): Promise<void> {
-    try { await input.onCheck?.(line.slice(0, 800)); }
+  async function emitCheck(line: string, fingerprint?: string): Promise<void> {
+    try { await input.onCheck?.(line.slice(0, 800), fingerprint); }
     catch { /* Check display is observational and cannot change the contract result. */ }
   }
 
