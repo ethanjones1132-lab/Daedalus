@@ -2,7 +2,140 @@ import { describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { inferenceMetricsSnapshot } from "../inference-metrics";
 import { defaultTimeoutScheduler } from "../stream-liveness";
 import { LOCAL_HARNESS_PREFIX } from "./selector-model";
-import { parseSegmentReview, requestSegmentReview } from "./segment-review";
+import { acceptReview, parseSegmentReview, requestSegmentReview } from "./segment-review";
+import { createLedger, recordBlocker, setRequirements, type WorkLedger } from "./work-ledger";
+
+function reviewLedger(): WorkLedger {
+  return createLedger({ workId: "work-review", sessionId: "session-review", objective: "Complete the objective", workspace: "." });
+}
+
+describe("segment review acceptance", () => {
+  it("done is delivered only when the gate passed", () => {
+    const ledger = reviewLedger();
+    const review = { decision: "done", evidence: ["checks passed"] } as const;
+
+    expect(acceptReview(review, ledger, { ok: true })).toEqual({
+      decision: { action: "deliver" },
+      ledger,
+    });
+    expect(acceptReview(review, ledger, { ok: false, refusal: "The required check failed." })).toEqual({
+      decision: {
+        action: "continue",
+        next: "Continue the objective.",
+        refusal: "The required check failed.",
+      },
+      ledger,
+    });
+  });
+
+  it("blocked approval needs an approval_denied blocker in the ledger", () => {
+    const review = { decision: "blocked", kind: "approval", needs_user: "Approve the action" } as const;
+    const ledger = recordBlocker(reviewLedger(), { kind: "approval_denied", detail: "Permission was denied" });
+    const accepted = acceptReview(review, ledger, { ok: true });
+
+    expect(accepted).toEqual({
+      decision: { action: "stop_blocked", needs_user: "Approve the action", kind: "approval" },
+      ledger,
+    });
+
+    const refused = acceptReview(review, reviewLedger(), { ok: true });
+    expect(refused.decision).toEqual({
+      action: "continue",
+      next: "Continue the objective.",
+      refusal: "No denied approval is recorded, so this is not blocked on you.",
+    });
+  });
+
+  it("blocked missing_tool needs a tool_unavailable blocker", () => {
+    const review = { decision: "blocked", kind: "missing_tool", needs_user: "Install the formatter" } as const;
+    const ledger = recordBlocker(reviewLedger(), { kind: "tool_unavailable", detail: "formatter is unavailable" });
+
+    expect(acceptReview(review, ledger, { ok: true })).toEqual({
+      decision: { action: "stop_blocked", needs_user: "Install the formatter", kind: "missing_tool" },
+      ledger,
+    });
+    expect(acceptReview(review, reviewLedger(), { ok: true }).decision).toMatchObject({
+      action: "continue",
+      refusal: "No unavailable tool is recorded, so this is not blocked on you.",
+    });
+  });
+
+  it("blocked external needs a backend_unavailable blocker", () => {
+    const review = { decision: "blocked", kind: "external", needs_user: "Restore the service" } as const;
+    const ledger = recordBlocker(reviewLedger(), { kind: "backend_unavailable", detail: "the service is unavailable" });
+
+    expect(acceptReview(review, ledger, { ok: true })).toEqual({
+      decision: { action: "stop_blocked", needs_user: "Restore the service", kind: "external" },
+      ledger,
+    });
+    expect(acceptReview(review, reviewLedger(), { ok: true }).decision).toMatchObject({
+      action: "continue",
+      refusal: "No unavailable backend is recorded, so this is not blocked on you.",
+    });
+  });
+
+  it("blocked ambiguous_request is accepted once, and only before any requirement is verified", () => {
+    const review = { decision: "blocked", kind: "ambiguous_request", needs_user: "Which target should I use?" } as const;
+    const ledger = reviewLedger();
+    const first = acceptReview(review, ledger, { ok: true });
+
+    expect(first).toEqual({
+      decision: { action: "stop_blocked", needs_user: "Which target should I use?", kind: "ambiguous_request" },
+      ledger: { ...ledger, ambiguousClaims: 1 },
+    });
+
+    const verifiedLedger = setRequirements(ledger, [
+      { id: "R1", text: "Choose a destination", state: "verified", evidence: "destination confirmed" },
+    ]);
+    expect(acceptReview(review, verifiedLedger, { ok: true }).decision).toMatchObject({
+      action: "continue",
+      refusal: "A requirement is already verified, so this is not blocked on you.",
+    });
+  });
+
+  it("the second ambiguity claim is refused and work continues", () => {
+    const review = { decision: "blocked", kind: "ambiguous_request", needs_user: "Which target should I use?" } as const;
+    const ledger = { ...reviewLedger(), ambiguousClaims: 1, nextAction: "Inspect the available targets" };
+
+    expect(acceptReview(review, ledger, { ok: true })).toEqual({
+      decision: {
+        action: "continue",
+        next: "Inspect the available targets",
+        refusal: "An ambiguity claim was already accepted, so this is not blocked on you.",
+      },
+      ledger,
+    });
+  });
+
+  it("an undefined review continues with the ledger's nextAction or, failing that, the first unresolved requirement", () => {
+    const review = reviewLedger();
+    const ledger = setRequirements(review, [
+      { id: "R1", text: "Read the settings", state: "verified", evidence: "settings read" },
+      { id: "R2", text: "Update the parser", state: "unverified", evidence: null },
+      { id: "R3", text: "Run the checks", state: "open", evidence: null },
+    ]);
+
+    expect(acceptReview(undefined, { ...ledger, nextAction: "Continue the parser change" }, { ok: true })).toEqual({
+      decision: { action: "continue", next: "Continue the parser change" },
+      ledger: { ...ledger, nextAction: "Continue the parser change" },
+    });
+    expect(acceptReview(undefined, ledger, { ok: true })).toEqual({
+      decision: { action: "continue", next: "Resolve R2: Update the parser" },
+      ledger,
+    });
+  });
+
+  it("continue stores the model's next action in the returned ledger", () => {
+    const ledger = reviewLedger();
+    const next = "Run the focused tests";
+
+    expect(acceptReview({ decision: "continue", next, why: "The tests have not run" }, ledger, { ok: true })).toEqual({
+      decision: { action: "continue", next },
+      ledger: { ...ledger, nextAction: next },
+    });
+    expect(ledger.nextAction).toBeNull();
+  });
+});
 
 describe("segment review parsing", () => {
   it("parses each decision", () => {

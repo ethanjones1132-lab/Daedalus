@@ -1,11 +1,19 @@
 import { startInferenceAttempt } from "../inference-metrics";
 import { StopCauseError, stopCauseFrom, type StopCause } from "../orchestration/turn-budget";
 import { createHarnessRequestSignal, LOCAL_HARNESS_PREFIX, type ChoiceRequest } from "./selector-model";
+import { setModelNext, type WorkLedger } from "./work-ledger";
 
 export type SegmentReview =
   | { decision: "continue"; next: string; why: string }
   | { decision: "done"; evidence: string[] }
   | { decision: "blocked"; kind: "approval" | "missing_tool" | "ambiguous_request" | "external"; needs_user: string };
+
+export type AcceptedReview =
+  | { action: "deliver" }
+  | { action: "continue"; next: string; refusal?: string }
+  | { action: "stop_blocked"; needs_user: string; kind: string };
+
+export type ReviewGate = { ok: true } | { ok: false; refusal: string };
 
 export const SEGMENT_REVIEW_SYSTEM = [
   LOCAL_HARNESS_PREFIX,
@@ -195,4 +203,79 @@ export function parseSegmentReview(raw: string): SegmentReview | undefined {
   } catch {
     return undefined;
   }
+}
+
+function fallbackNext(ledger: WorkLedger): string {
+  if (ledger.nextAction !== null) return ledger.nextAction;
+  const unresolved = ledger.requirements.find((requirement) => requirement.state !== "verified");
+  return unresolved ? `Resolve ${unresolved.id}: ${unresolved.text}` : "Continue the objective.";
+}
+
+const requiredBlocker: Record<"approval" | "missing_tool" | "external", WorkLedger["blockers"][number]["kind"]> = {
+  approval: "approval_denied",
+  missing_tool: "tool_unavailable",
+  external: "backend_unavailable",
+};
+
+const missingBlockerRefusal: Record<keyof typeof requiredBlocker, string> = {
+  approval: "No denied approval is recorded, so this is not blocked on you.",
+  missing_tool: "No unavailable tool is recorded, so this is not blocked on you.",
+  external: "No unavailable backend is recorded, so this is not blocked on you.",
+};
+
+export function acceptReview(
+  review: SegmentReview | undefined,
+  ledger: WorkLedger,
+  gate: ReviewGate,
+): { decision: AcceptedReview; ledger: WorkLedger } {
+  if (!review) {
+    return { decision: { action: "continue", next: fallbackNext(ledger) }, ledger };
+  }
+
+  if (review.decision === "continue") {
+    return {
+      decision: { action: "continue", next: review.next },
+      ledger: setModelNext(ledger, review.next),
+    };
+  }
+
+  if (review.decision === "done") {
+    if (gate.ok) return { decision: { action: "deliver" }, ledger };
+    return {
+      decision: { action: "continue", next: fallbackNext(ledger), refusal: gate.refusal },
+      ledger,
+    };
+  }
+
+  if (review.kind === "ambiguous_request") {
+    if (ledger.ambiguousClaims === 0 && !ledger.requirements.some((requirement) => requirement.state === "verified")) {
+      return {
+        decision: { action: "stop_blocked", needs_user: review.needs_user, kind: review.kind },
+        ledger: { ...ledger, ambiguousClaims: ledger.ambiguousClaims + 1 },
+      };
+    }
+    const refusal = ledger.ambiguousClaims > 0
+      ? "An ambiguity claim was already accepted, so this is not blocked on you."
+      : "A requirement is already verified, so this is not blocked on you.";
+    return {
+      decision: { action: "continue", next: fallbackNext(ledger), refusal },
+      ledger,
+    };
+  }
+
+  const blockerKind = requiredBlocker[review.kind];
+  if (ledger.blockers.some((blocker) => blocker.kind === blockerKind)) {
+    return {
+      decision: { action: "stop_blocked", needs_user: review.needs_user, kind: review.kind },
+      ledger,
+    };
+  }
+  return {
+    decision: {
+      action: "continue",
+      next: fallbackNext(ledger),
+      refusal: missingBlockerRefusal[review.kind],
+    },
+    ledger,
+  };
 }
