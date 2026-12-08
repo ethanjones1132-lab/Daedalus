@@ -25,6 +25,11 @@ param(
   [Parameter(ParameterSetName = 'Prepare')]
   [string]$OutputRoot = 'D:\jarvis-lab\qwen4-acceptance',
 
+  # Lower only on the operator's explicit say-so; the value used is recorded in preconditions.json.
+  [Parameter(ParameterSetName = 'Prepare')]
+  [ValidateRange(5, 50)]
+  [double]$MinFreeDiskPercent = 10,
+
   [Parameter(ParameterSetName = 'Collect', Mandatory = $true)]
   [switch]$Collect,
 
@@ -35,7 +40,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-$MinFreeDiskPercent = 10
 $MinFreeRamGB = 4
 
 function Get-Preconditions {
