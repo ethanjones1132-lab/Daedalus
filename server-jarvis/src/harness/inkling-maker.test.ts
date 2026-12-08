@@ -123,14 +123,17 @@ describe("Inkling maker tool loop", () => {
     }
   });
 
-  test("an identical page in the same conversation returns a short note", async () => {
+  test.each([
+    { name: "with just the footer", trailing: "" },
+    { name: "with a marker after the footer", trailing: "\n[...truncation marker...]" },
+  ])("an identical page in the same conversation returns a short note $name", async ({ trailing }) => {
     const requests: Array<Record<string, any>> = [];
     const sha = "abcdef12deadbeefabcdef12deadbeefabcdef12deadbeefabcdef12deadbeef";
     const otherSha = "87654321deadbeef87654321deadbeef87654321deadbeef87654321deadbeef";
     const page = (from: number, to: number, digest: string, content: string) => ({
       ok: true,
       range: { from, to, sha256: digest },
-      output: `${Array.from({ length: to - from + 1 }, (_, index) => `${String(from + index).padStart(6)} | ${content}`).join("\n")}\n[lines ${from}-${to} of 3 · sha ${digest.slice(0, 8)} · next offset ${to < 3 ? to + 1 : "none"}]`,
+      output: `${Array.from({ length: to - from + 1 }, (_, index) => `${String(from + index).padStart(6)} | ${content}`).join("\n")}\n[lines ${from}-${to} of 3 · sha ${digest.slice(0, 8)} · next offset ${to < 3 ? to + 1 : "none"}]${trailing}`,
     });
     const results = [
       page(1, 2, sha, "alpha"),

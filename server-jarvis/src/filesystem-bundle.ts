@@ -275,6 +275,7 @@ interface FileReadMetadata {
 }
 
 const FILE_READ_METADATA_CACHE_LIMIT = 256;
+const FILE_READ_RACY_WINDOW_MS = 2_000;
 const fileReadMetadataCache = new Map<string, FileReadMetadata & Pick<Stats, "mtimeMs" | "size">>();
 
 function countNewlines(bytes: Buffer): number {
@@ -288,10 +289,11 @@ async function fileReadMetadata(
   handle: FileHandle,
   stat: Stats,
   prefix: Buffer,
+  cacheable: boolean,
   signal?: AbortSignal,
 ): Promise<FileReadMetadata> {
   signal?.throwIfAborted();
-  const cached = fileReadMetadataCache.get(path);
+  const cached = cacheable ? fileReadMetadataCache.get(path) : undefined;
   const cacheHit = cached?.mtimeMs === stat.mtimeMs && cached.size === stat.size;
   let metadata: FileReadMetadata;
   if (cacheHit) {
@@ -318,6 +320,7 @@ async function fileReadMetadata(
   const current = await handle.stat();
   if (current.mtimeMs !== stat.mtimeMs || current.size !== stat.size) throw new Error("File changed while reading");
   fileReadMetadataCache.delete(path);
+  if (!cacheable) return metadata;
   fileReadMetadataCache.set(path, { ...metadata, mtimeMs: stat.mtimeMs, size: stat.size });
   if (fileReadMetadataCache.size > FILE_READ_METADATA_CACHE_LIMIT) {
     const oldest = fileReadMetadataCache.keys().next();
@@ -337,6 +340,9 @@ async function readBytePrefix(
   const handle = await fs.open(path, "r");
   try {
     const stat = await handle.stat();
+    const scanTime = Date.now();
+    // A same-size rewrite can share a recent mtime. Establish cache eligibility before reading bytes.
+    const cacheable = scanTime - stat.mtimeMs >= FILE_READ_RACY_WINDOW_MS;
     const { size } = stat;
     const target = Math.min(size, maxBytes);
     const buf = Buffer.alloc(target);
@@ -352,7 +358,7 @@ async function readBytePrefix(
       : prefix.toString("utf-8");
     const result = { text, bytesRead: filled, totalBytes: size };
     if (!metadataOptions) return result;
-    return { ...result, ...await fileReadMetadata(path, handle, stat, prefix, metadataOptions.signal) };
+    return { ...result, ...await fileReadMetadata(path, handle, stat, prefix, cacheable, metadataOptions.signal) };
   } finally {
     await handle.close();
   }
@@ -426,7 +432,10 @@ function formatReadFilePageMetadata(page: ReadFilePageMetadata): string {
 }
 
 export function readFilePageMetadata(output: string): ReadFilePageMetadata | undefined {
-  const match = output.match(/(?:^|\n)\[lines (\d+)-(\d+) of (\d+) · sha ([0-9a-f]{8}) · next offset (?:(\d+)|none(?: \(byte cap: (\d+) of \d+ lines readable\))?)\]$/);
+  let match: RegExpMatchArray | undefined;
+  for (const footer of output.matchAll(/^\[lines (\d+)-(\d+) of (\d+) · sha ([0-9a-f]{8}) · next offset (?:(\d+)|none(?: \(byte cap: (\d+) of \d+ lines readable\))?)\]$/gm)) {
+    match = footer;
+  }
   if (!match) return undefined;
   return {
     from: Number(match[1]),

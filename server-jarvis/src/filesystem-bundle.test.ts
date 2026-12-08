@@ -706,6 +706,38 @@ describe("FilesystemBundle > read_file byte cap (DD-112)", () => {
     return Number(gutters[gutters.length - 1]?.[1] ?? "0");
   }
 
+  test("rescans racy timestamps and gives whole-file proof the fresh hash", async () => {
+    const ws = makeTempWorkspace();
+    const path = join(ws, "racy.txt");
+    const mtime = new Date("2026-12-06T12:00:00Z");
+    const clock = spyOn(Date, "now").mockReturnValue(mtime.getTime() + 500);
+    try {
+      const ctx = makeCtx(ws);
+      const fingerprints: ContentFingerprint[] = [];
+      const wholeFileReads: ContentFingerprint[] = [];
+      ctx.onFileFingerprint = (file) => { fingerprints.push(file); };
+      ctx.onWholeFileRead = (file) => { wholeFileReads.push(file); };
+      const runtime = makeRuntime();
+      for (const [index, content] of ["first", "other", "third"].entries()) {
+        writeFileSync(path, content);
+        utimesSync(path, mtime, mtime);
+        expect(statSync(path)).toMatchObject({ mtimeMs: mtime.getTime(), size: 5 });
+        // Once the timestamp ages out, a previously cached racy scan would appear safe.
+        if (index === 2) clock.mockReturnValue(mtime.getTime() + 2_500);
+
+        const result = await runtime.execute(call("read_file", { path: "racy.txt" }), ctx);
+        const sha256 = fingerprintBytes(content, path).sha256!;
+        expect(result.is_error).toBe(false);
+        expect(result.output).toContain(`     1 | ${content}`);
+        expect(readFilePageMetadata(result.output)?.sha8).toBe(sha256.slice(0, 8));
+        expect(fingerprints[index]?.sha256).toBe(sha256);
+        expect(wholeFileReads[index]?.sha256).toBe(sha256);
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test("reuses the full-file scan until either mtime or size changes", async () => {
     const ws = makeTempWorkspace();
     const file = join(ws, "cache.log");
@@ -726,6 +758,7 @@ describe("FilesystemBundle > read_file byte cap (DD-112)", () => {
       }) as typeof handle.read;
       return handle;
     });
+    const clock = spyOn(Date, "now").mockReturnValue(updatedTime.getTime() + 2_500);
     try {
       const runtime = makeRuntime();
       const ctx = makeCtx(ws);
@@ -753,6 +786,7 @@ describe("FilesystemBundle > read_file byte cap (DD-112)", () => {
       expect(await readPage(1)).toMatchObject({ total: 4, sha8: hash(changed + "\nlast") });
       expect(tailReads).toBe(3);
     } finally {
+      clock.mockRestore();
       openSpy.mockRestore();
     }
   });

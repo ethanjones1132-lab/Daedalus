@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { readFileContext } from "./filesystem-bundle";
 import { prepareToolResultForContext } from "./tool-result-truncation";
 
 test("the runtime imports of tool result truncation do not lead back to it", () => {
@@ -22,6 +23,26 @@ test("the runtime imports of tool result truncation do not lead back to it", () 
 });
 
 describe("prepareToolResultForContext", () => {
+  test("keeps the last read_file footer when Direct receives trailing text", () => {
+    const output = [
+      "[lines 1-1 of 1 · sha 11111111 · next offset none]",
+      `     1 | ${"alpha".repeat(40)}`,
+      `     2 | ${"beta".repeat(40)}`,
+      "[lines 1-2 of 3 · sha abcdef12 · next offset 3]",
+      "[...truncation marker...]",
+    ].join("\n");
+    const budget = 350;
+    const footer = "[lines 1-1 of 3 · sha abcdef12 · next offset 2]";
+
+    const fitted = readFileContext(output, budget);
+    const direct = prepareToolResultForContext(fitted, budget);
+    expect(direct.context).toEndWith(footer);
+    expect(direct.context).toContain(`     1 | ${"alpha".repeat(40)}`);
+    expect(direct.context).not.toContain("     2 | ");
+    expect(direct.metadata.truncated).toBe(false);
+    expect(prepareToolResultForContext(output, budget).context).toBe(direct.context);
+  });
+
   test("leaves a result within the context limit unmarked", () => {
     const prepared = prepareToolResultForContext("complete output", 2_000);
 
