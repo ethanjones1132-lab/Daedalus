@@ -473,3 +473,152 @@ test("invalid JSON uses line windows and long labels are capped", () => {
   ]);
   expect(outlineFile("long.md", `# ${"x".repeat(140)}`)[0].label).toHaveLength(120);
 });
+
+test.each([
+  ["prompt.ts", ['const prompt = `', 'Use {x', 'function fake() {}', '`;', 'export function after() {}', 'class K {}'], ["function after", "class K"]],
+  ["prompt.rs", ['const PROMPT: &str = r##"', 'Use {x and "#', 'fn fake() {}', '"##;', 'pub fn after() {}', 'struct K;'], ["fn after", "struct K"]],
+  ["prompt.go", ['var prompt = `', 'Use {x\\', 'func fake() {}', '`', 'func after() {}', 'type K struct {}'], ["func after", "type K"]],
+  ["Prompt.java", ['class Prompt {', '  String text = """', '    Use }x', '    void fake() {}', '    """;', '  void after() {}', '}', 'class K {}'], ["class Prompt", "Prompt.after", "class K"]],
+  ["prompt.kt", ['val prompt = """', 'Use {x', 'fun fake() {}', '"""', 'fun after() {}', 'class K {}'], ["fun after", "class K"]],
+  ["prompt.py", ['prompt = """', 'def fake():', '    pass', '"""', "other = '''", 'class Fake:', '    pass', "'''", 'def after():', '    pass', 'class K:', '    pass'], ["def after", "class K"]],
+])("I1 ignores declarations and braces inside multiline strings in %s", (path, lines, labels) => {
+  expect(outlineFile(path, lines.join("\n")).map(({ label }) => label)).toEqual(labels);
+});
+
+test("I1 stays inside a template across nested interpolation", () => {
+  const source = [
+    "const prompt = \x60outer", "  \x24{\x60inner", "function fake() {}", "Use {x", "\x60}", "\x60;",
+    "export function after() {}",
+  ].join("\n");
+  expect(outlineFile("prompt.ts", source)).toEqual([{ label: "function after", from: 7, to: 7 }]);
+});
+
+test("I2 recognizes typed JS bindings with arrow or function initializers", () => {
+  const source = [
+    "export const Card: React.FC<Props> = ({ title }) => {",
+    "  return title;",
+    "};",
+    "const handler: Handler = async (req) => req;",
+    "const map: MapHandler<(n: number) => string> = function (n) { return n; };",
+  ].join("\n");
+  expect(outlineFile("card.tsx", source)).toEqual([
+    { label: "const Card = (...) =>", from: 1, to: 3 },
+    { label: "const handler = (...) =>", from: 4, to: 4 },
+    { label: "const map = function", from: 5, to: 5 },
+  ]);
+});
+
+test("I3 ignores Markdown headings inside matching fences", () => {
+  const source = ["# Start", "````md", "```", "## Fake", "````", "~~~", "### Also fake", "~~~", "## End"].join("\n");
+  expect(outlineFile("guide.mdx", source)).toEqual([
+    { label: "# Start", from: 1, to: 8 },
+    { label: "## End", from: 9, to: 9 },
+  ]);
+});
+
+test("I4 Ruby modifiers leave subsequent methods with the correct class", () => {
+  const source = [
+    "class A", "  def foo", "    x = 1 if y", "    x = 2 unless y", "    x += 1 while y", "    x += 1 until y",
+    "    if x", "      x += 1", "    end", "  end", "end", "class B", "  def bar", "  end", "end",
+  ].join("\n");
+  expect(outlineFile("classes.rb", source).map(({ label }) => label)).toEqual(["class A", "A.foo", "class B", "B.bar"]);
+});
+
+test.each([
+  ["data.json", '{\n  "first": true,\n  "second": false\n}', [["first", 2], ["second", 3]]],
+  ["data.yaml", "first: true\nsecond: false", [["first", 1], ["second", 2]]],
+  ["data.toml", 'first = true\n[second]\nvalue = false', [["first", 1], ["[second]", 2]]],
+])("I5 strips the BOM without moving data anchors in %s", (path, source, anchors) => {
+  expect(outlineFile(path, `\uFEFF${source}`).map(({ label, from }) => [label, from])).toEqual(anchors);
+});
+
+test("P1 outlines JS value exports and skips nested declarations", () => {
+  const source = [
+    "export const profile = {", "  nested: true,", "};", "export let active = true;", "export var X = [1];",
+    "export default { active };", "module.exports = { profile };", "function wrapper() {", "  const local = () => {};", "}",
+  ].join("\n");
+  expect(outlineFile("profile.js", source).map(({ label, from }) => [label, from])).toEqual([
+    ["const profile", 1], ["let active", 4], ["var X", 5], ["export default", 6], ["module.exports", 7], ["function wrapper", 8],
+  ]);
+});
+
+test("P2 outlines ambient declarations in .d.ts files", () => {
+  const source = [
+    'declare module "example" {', '  export function nested(): void;', '}', 'export declare namespace Queue {}',
+    'declare function push(value: string): void;', 'export declare const size: number;', 'declare class Buffer {}',
+    'export declare interface Options {}', 'declare type Handler<T> = (value: T) => void;', 'export declare const enum Mode {}',
+  ].join("\n");
+  expect(outlineFile("queue.d.ts", source).map(({ label }) => label)).toEqual([
+    'module "example"', "namespace Queue", "function push", "const size", "class Buffer", "interface Options", "type Handler", "enum Mode",
+  ]);
+});
+
+test("P3 outlines named top-level JS tests and suites", () => {
+  const source = [
+    'describe.skip("queue", () => {', '  test("nested", () => {});', '});',
+    "test.only('waits', () => {});", 'it("drains", () => {});', 'test.each([', '  [1],', '])("retries %s", () => {});',
+    'describe.each("cases", () => {});', 'test(variable, "not the first argument");',
+    "it(\x60static name\x60, () => {});",
+    "test.each\x60", "  value", "  \x24{1}", '\x60("table result", () => {});',
+  ].join("\n");
+  expect(outlineFile("queue.test.ts", source).map(({ label, from }) => [label, from])).toEqual([
+    ['describe "queue"', 1], ['test "waits"', 4], ['test "drains"', 5], ['test "retries %s"', 6], ['describe "cases"', 9],
+    ['test "static name"', 11], ['test "table result"', 12],
+  ]);
+  const longName = 'test("' + "n".repeat(200) + '", () => {});';
+  expect(outlineFile("queue.test.ts", longName)[0].label).toBe('test "' + "n".repeat(113) + '"');
+});
+
+test("P4 outlines C++ definitions, namespace functions, test macros and typedef structs", () => {
+  const source = [
+    "int Engine::size() const { return 0; }", "bool", "Engine::ready() const", "{", "  return true;", "}",
+    "namespace api {", "  int freeFunction()", "  {", "    return 1;", "  }", "  int prototype();", "}",
+    "namespace {", "  static void helper() {}", "}", "TEST(Engine, Starts) {}", "TEST_F(EngineTest, Stops)", "{}",
+    "TEST_P(EngineModes, Switches) {}", "struct EngineCheck : public juce::UnitTest {", "  void runTest() override {}", "};",
+    "class QueueCheck : public juce::UnitTest {};", "typedef struct Named {", "  int value;", "} Named;",
+    "typedef struct {", "  int count;", "} Anonymous;",
+  ].join("\n");
+  expect(outlineFile("engine.cpp", source).map(({ label, from }) => [label, from])).toEqual([
+    ["Engine.size", 1], ["Engine.ready", 2], ["namespace api", 7], ["function freeFunction", 8],
+    ["namespace (anonymous)", 14], ["function helper", 15], ["TEST(Engine, Starts)", 17],
+    ["TEST_F(EngineTest, Stops)", 18], ["TEST_P(EngineModes, Switches)", 20], ["struct EngineCheck", 21],
+    ["EngineCheck.runTest", 22], ["class QueueCheck", 24], ["struct Named", 25], ["struct Anonymous", 28],
+  ]);
+});
+
+test("P5 outlines direct CSS rules within media and supports blocks", () => {
+  const source = [
+    "@media (max-width: 500px) {", "  .small { color: red; }", "  @supports (display: grid) { .deep { display: grid; } }",
+    "  .other { color: green; }", "}", "@supports (display: grid) { .grid { display: grid; } }", ".plain { color: blue; }",
+  ].join("\n");
+  expect(outlineFile("layout.css", source).map(({ label, from }) => [label, from])).toEqual([
+    ["@media (max-width: 500px) › .small", 2], ["@media (max-width: 500px) › .other", 4],
+    ["@supports (display: grid) › .grid", 6], [".plain", 7],
+  ]);
+});
+
+test("M2 bounds regex input and keeps brace depth after long lines", () => {
+  const padding = " ".repeat(20_000);
+  const source = `${padding}\nexport${padding}const value = {\n  key: true // ${"x".repeat(4_000)}\n};\nfunction after() {}`;
+  const start = performance.now();
+  const outline = outlineFile("wide.ts", source);
+  expect(performance.now() - start).toBeLessThan(10);
+  expect(outline.map(({ label }) => label)).toEqual(["const value", "function after"]);
+  const longHeader = `function wide(${"x".repeat(4_000)}) {\nconst ignored = () => {};\n}\nfunction after() {}`;
+  expect(outlineFile("wide.ts", longHeader).map(({ label }) => label)).toEqual(["function wide", "function after"]);
+});
+
+test("M5 every repository and language fixture has a structural anchor", () => {
+  for (const { path, text } of [...repositoryFixtures, ...syntheticFixtures]) {
+    expect(outlineFile(path, text).some(({ label }) => !/^Lines \d+-\d+$/.test(label)), path).toBe(true);
+  }
+});
+
+test("M7 HTML scripts share JS string handling and retain IIFE anchors", () => {
+  const source = [
+    "<body>", "<script>", "(function () {", "const text = `", "function fake() {}", "`;", "function real() {}", "})();", "</script>", "</body>",
+  ].join("\n");
+  expect(outlineFile("index.html", source)).toEqual([
+    { label: "<script>", from: 2, to: 6 }, { label: "function real", from: 7, to: 10 },
+  ]);
+});

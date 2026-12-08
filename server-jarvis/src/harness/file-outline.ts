@@ -23,10 +23,13 @@ interface LanguageRule {
 interface BraceContainer {
   name: string;
   bodyDepth: number;
+  scope?: boolean;
+  openIndex: number;
 }
 
 const MAX_ENTRIES = 24;
 const MAX_LABEL_LENGTH = 120;
+const MAX_REGEX_LINE_LENGTH = 2_000;
 
 function lineStarts(text: string): number[] {
   const starts = [0];
@@ -54,214 +57,397 @@ function sourceLines(text: string): string[] {
   return lines;
 }
 
-function maskComments(lines: string[], style: CommentStyle): string[] {
+type LiteralSyntax = "js" | "go" | "rs" | "java" | "kotlin" | "py";
+
+interface Literal {
+  opening: string;
+  closing: string;
+  escapes: boolean;
+  template?: { expressions: number[]; blockComment: boolean };
+}
+
+function multilineLiteral(line: string, index: number, syntax?: LiteralSyntax): Literal | undefined {
+  const character = line[index];
+  if ((syntax === "js" || syntax === "go") && character === "\x60") {
+    return {
+      opening: character,
+      closing: character,
+      escapes: false,
+      template: syntax === "js" ? { expressions: [0], blockComment: false } : undefined,
+    };
+  }
+  if (syntax === "rs" && character === "r" && (line[index + 1] === '"' || line[index + 1] === "#")) {
+    let quote = index + 1;
+    while (line[quote] === "#") quote += 1;
+    if (line[quote] === '"') {
+      return { opening: line.slice(index, quote + 1), closing: '"' + line.slice(index + 1, quote), escapes: false };
+    }
+  }
+  if (
+    (character === '"' || (syntax === "py" && character === "'"))
+    && (syntax === "py" || syntax === "java" || syntax === "kotlin")
+  ) {
+    const triple = character.repeat(3);
+    if (line.startsWith(triple, index)) return { opening: triple, closing: triple, escapes: syntax !== "kotlin" };
+  }
+  return undefined;
+}
+
+function regexLine(line: string): string {
+  // Only normalize unusually long whitespace runs.
+  if (line.length <= MAX_REGEX_LINE_LENGTH && !/[ \t]{16}/.test(line)) return line;
+  return line.replace(/[ \t]{16,}/g, " ").slice(0, MAX_REGEX_LINE_LENGTH);
+}
+
+interface ScannedLine {
+  code: string;
+  indent: number;
+  depth: number;
+  delta: number;
+}
+
+function scanCode(lines: string[], style: CommentStyle, syntax?: LiteralSyntax): ScannedLine[] {
   let inBlockComment = false;
+  let literal: Literal | undefined;
+  let depth = 0;
   return lines.map((line) => {
-    const output = [...line];
-    let quote = "";
-    for (let index = 0; index < line.length; index += 1) {
+    if (!line.trim()) return { code: "", indent: line.length, depth, delta: 0 };
+    let code = "";
+    let keepFrom = 0;
+    let delta = 0;
+    const mask = (from: number, to: number) => {
+      code += line.slice(keepFrom, from) + " ".repeat(to - from);
+      keepFrom = to;
+    };
+    for (let index = 0; index < line.length;) {
       const character = line[index];
       const next = line[index + 1];
       if (inBlockComment) {
-        output[index] = " ";
-        if (character === "*" && next === "/") {
-          output[index + 1] = " ";
-          index += 1;
-          inBlockComment = false;
+        const end = line.indexOf("*/", index);
+        inBlockComment = end === -1;
+        const resume = inBlockComment ? line.length : end + 2;
+        mask(index, resume);
+        index = resume;
+        continue;
+      }
+      const opening = literal ? undefined : multilineLiteral(line, index, syntax);
+      literal ??= opening;
+      if (literal) {
+        const from = index;
+        index += opening?.opening.length ?? 0;
+        if (literal.template) {
+          const template = literal.template;
+          index = templateEnd(line, index, template);
+          const closed = template.expressions.length === 0;
+          if (closed) literal = undefined;
+          // Keep single-line template arguments. For longer templates retain
+          // just the delimiters so test.each can find the argument after them.
+          if (!opening || !closed) {
+            mask(from + (opening ? 1 : 0), index - (closed ? 1 : 0));
+          }
+        } else {
+          while (index < line.length) {
+            if (literal.escapes && line[index] === "\\") {
+              index = Math.min(line.length, index + 2);
+            } else if (line.startsWith(literal.closing, index)) {
+              index += literal.closing.length;
+              literal = undefined;
+              break;
+            } else {
+              index += 1;
+            }
+          }
+          mask(from, index);
         }
         continue;
       }
-      if (quote) {
-        if (character === "\\") index += 1;
-        else if (character === quote) quote = "";
+      const singleQuote = character === "'" && (syntax !== "rs" || next === "\\" || line[index + 2] === "'");
+      if (character === '"' || character === "\x60" || singleQuote) {
+        index = quotedEnd(line, index);
         continue;
       }
-      if (character === '"' || character === "'" || character === "`") {
-        quote = character;
+      if (character === "/" && next === "*" && style !== "hash") {
+        inBlockComment = true;
+        mask(index, index + 2);
+        index += 2;
         continue;
       }
-      if (style === "slash" || style === "php") {
-        if (character === "/" && next === "*") {
-          output[index] = " ";
-          output[index + 1] = " ";
-          index += 1;
-          inBlockComment = true;
-        } else if (character === "/" && next === "/") {
-          for (let rest = index; rest < line.length; rest += 1) output[rest] = " ";
-          break;
-        } else if (style === "php" && character === "#") {
-          for (let rest = index; rest < line.length; rest += 1) output[rest] = " ";
-          break;
-        }
-      } else if (style === "hash" && character === "#") {
-        for (let rest = index; rest < line.length; rest += 1) output[rest] = " ";
+      const lineComment = (style !== "hash" && character === "/" && next === "/")
+        || (style !== "slash" && character === "#");
+      if (lineComment) {
+        mask(index, line.length);
         break;
       }
+      if (character === "{") delta += 1;
+      else if (character === "}") delta -= 1;
+      index += 1;
     }
-    return output.join("");
+    code += line.slice(keepFrom);
+    const scanned = { code: regexLine(code), indent: code.length - code.trimStart().length, depth, delta };
+    depth = Math.max(0, depth + delta);
+    return scanned;
   });
 }
 
-function braceDelta(line: string, rustLifetimes = false): number {
-  let delta = 0;
-  let quote = "";
-  for (let index = 0; index < line.length; index += 1) {
-    const character = line[index];
-    if (quote) {
-      if (character === "\\") index += 1;
-      else if (character === quote) quote = "";
-      continue;
-    }
-    if (character === '"' || character === "`") {
-      quote = character;
-    } else if (character === "'") {
-      if (rustLifetimes) {
-        const close = line.indexOf("'", index + 1);
-        if (close > index + 1 && close - index <= 5) {
-          quote = "'";
-        }
-      } else {
-        quote = "'";
+function templateEnd(line: string, index: number, template: NonNullable<Literal["template"]>): number {
+  const { expressions } = template;
+  while (index < line.length) {
+    const character = line[index++];
+    const frame = expressions.length - 1;
+    if (expressions[frame] === 0) {
+      if (character === "\\") index = Math.min(line.length, index + 1);
+      else if (character === "\x60") {
+        expressions.pop();
+        if (!expressions.length) return index;
+      } else if (character === "$" && line[index] === "{") {
+        expressions[frame] = 1;
+        index += 1;
       }
+    } else if (template.blockComment) {
+      const end = line.indexOf("*/", index - 1);
+      if (end === -1) return line.length;
+      template.blockComment = false;
+      index = end + 2;
+    } else if (character === "/" && line[index] === "/") {
+      return line.length;
+    } else if (character === "/" && line[index] === "*") {
+      template.blockComment = true;
+      index += 1;
+    } else if (character === "'" || character === '"') {
+      index = quotedEnd(line, index - 1);
+    } else if (character === "\x60") {
+      expressions.push(0);
     } else if (character === "{") {
-      delta += 1;
+      expressions[frame] += 1;
     } else if (character === "}") {
-      delta -= 1;
+      expressions[frame] -= 1;
     }
   }
-  return delta;
+  return line.length;
 }
 
-function braceDepths(lines: string[], rustLifetimes = false): number[] {
-  let depth = 0;
-  return lines.map((line) => {
-    const start = depth;
-    depth = Math.max(0, depth + braceDelta(line, rustLifetimes));
-    return start;
-  });
+function quotedEnd(line: string, start: number): number {
+  let index = start + 1;
+  while (index < line.length) {
+    const inside = line[index++];
+    if (inside === "\\") index += 1;
+    else if (inside === line[start]) break;
+  }
+  return index;
+}
+
+function maskComments(lines: string[], style: CommentStyle): string[] {
+  return scanCode(lines, style).map(({ code }) => code);
 }
 
 function bracedAnchors(
   lines: string[],
   options: {
     commentStyle: CommentStyle;
-    rustLifetimes?: boolean;
-    topLevel(line: string, index: number): OutlineAnchor | OutlineAnchor[] | undefined;
-    container(line: string): string | undefined;
+    literals?: LiteralSyntax;
+    anyDepth?: boolean;
+    topLevel(line: string, index: number, code: ScannedLine[]): OutlineAnchor | OutlineAnchor[] | undefined;
+    container(line: string): string | { name: string; scope: boolean } | undefined;
     member(line: string, container: string): string | undefined;
-    allowNestedDeclaration?(depth: number, containers: readonly BraceContainer[]): boolean;
   },
 ): OutlineAnchor[] {
-  const code = maskComments(lines, options.commentStyle);
-  const depths = braceDepths(code, options.rustLifetimes);
+  const code = scanCode(lines, options.commentStyle, options.literals);
   const containers: BraceContainer[] = [];
   const anchors: OutlineAnchor[] = [];
 
-  for (let index = 0; index < lines.length; index += 1) {
-    const depth = depths[index];
-    while (containers.length > 0 && containers.at(-1)!.bodyDepth > depth) containers.pop();
-    const line = code[index];
+  for (let index = 0; index < code.length; index += 1) {
+    const { depth, delta, code: line } = code[index];
+    while (containers.length > 0 && containers.at(-1)!.bodyDepth > depth && containers.at(-1)!.openIndex < index) {
+      containers.pop();
+    }
+    if (!line.trim()) continue;
+    const container = containers.at(-1);
 
-    if (depth === 0 || options.allowNestedDeclaration?.(depth, containers)) {
-      const top = options.topLevel(line, index);
+    if (depth === 0 || (container?.scope && depth === 1) || options.anyDepth) {
+      const top = options.topLevel(line, index, code);
       if (top) anchors.push(...(Array.isArray(top) ? top : [top]));
-      const name = options.container(line);
-      if (name && braceDelta(line, options.rustLifetimes) > 0) {
-        containers.push({ name, bodyDepth: depth + 1 });
+      const declared = options.container(line);
+      if (declared) {
+        const openIndex = delta > 0 ? index : nextCodeIndex(code, index);
+        if (openIndex !== undefined && (openIndex === index || /^\s*\{/.test(code[openIndex].code))) {
+          const candidate = typeof declared === "string" ? { name: declared } : declared;
+          containers.push({ ...candidate, bodyDepth: depth + 1, openIndex });
+        }
       }
       continue;
     }
 
-    const container = containers.at(-1);
     if (!container || container.bodyDepth !== depth) continue;
     const name = options.member(line, container.name);
-    if (name) anchors.push({ label: `${container.name}.${name}`, from: index + 1 });
+    if (name) anchors.push({ label: container.name + "." + name, from: index + 1 });
   }
 
   return anchors;
 }
 
-function javascriptAnchors(lines: string[]): OutlineAnchor[] {
-  const functionPattern = /^\s*(?:(?:export\s+)?(?:declare\s+)?(?:default\s+)?)*(?:abstract\s+)?(?:async\s+)?function\s*\*?\s+([\w$]+)/;
-  const classPattern = /^\s*(?:(?:export\s+)?(?:declare\s+)?)*(?:abstract\s+)?class\s+([\w$]+)/;
+function nextCodeIndex(code: ScannedLine[], index: number): number | undefined {
+  for (let next = index + 1; next < code.length; next += 1) {
+    if (code[next].code.trim()) return next;
+  }
+  return undefined;
+}
+
+function javascriptAnchors(lines: string[], embeddedHtml = false): OutlineAnchor[] {
+  const functionPattern = /^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?function(?:\s*\*\s*|\s+)([\w$]+)/;
+  const classPattern = /^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?class\s+([\w$]+)/;
   const interfacePattern = /^\s*(?:export\s+)?(?:declare\s+)?interface\s+([\w$]+)/;
-  const typePattern = /^\s*(?:export\s+)?(?:declare\s+)?type\s+([\w$]+)\s*=/;
-  const enumPattern = /^\s*(?:export\s+)?(?:const\s+)?enum\s+([\w$]+)/;
-  const anchors = bracedAnchors(lines, {
+  return bracedAnchors(lines, {
     commentStyle: "slash",
-    topLevel(line, index) {
-      const result: OutlineAnchor[] = [];
-      const from = index + 1;
-      if (/^\s*export\s+default\b/.test(line)) result.push({ label: "export default", from });
+    literals: "js",
+    // Inline scripts historically include declarations inside IIFE wrappers.
+    anyDepth: embeddedHtml,
+    topLevel(line, index, code) {
+      const labels: string[] = [];
+      if (!embeddedHtml && /^\s*export\s+default\b/.test(line)) labels.push("export default");
+
       const fn = line.match(functionPattern);
-      const classDeclaration = line.match(classPattern);
-      const interfaceDeclaration = line.match(interfacePattern);
-      const typeDeclaration = line.match(typePattern);
-      const enumDeclaration = line.match(enumPattern);
-      const arrow = line.match(/^\s*(?:export\s+)?(?:declare\s+)?(const|let)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>/);
-      const assignedFunction = line.match(/^\s*(?:export\s+)?(?:declare\s+)?(const|let)\s+([\w$]+)\s*=\s*(?:async\s+)?function\s*\*?\s*(?:[\w$]+\s*)?\(/);
-      if (fn) result.push({ label: `function ${fn[1]}`, from });
-      else if (classDeclaration) result.push({ label: `class ${classDeclaration[1]}`, from });
-      else if (interfaceDeclaration) result.push({ label: `interface ${interfaceDeclaration[1]}`, from });
-      else if (typeDeclaration) result.push({ label: `type ${typeDeclaration[1]}`, from });
-      else if (enumDeclaration) result.push({ label: `enum ${enumDeclaration[1]}`, from });
-      else if (assignedFunction) result.push({ label: `${assignedFunction[1]} ${assignedFunction[2]} = function`, from });
-      else if (arrow) result.push({ label: `${arrow[1]} ${arrow[2]} = (...) =>`, from });
-      return result.length > 0 ? result : undefined;
+      const type = line.match(classPattern);
+      const binding = line.match(/^\s*(export\s+)?(declare\s+)?(const|let|var)\s+([\w$]+)(?![\w$])/);
+      const bindingLabel = binding && javascriptBinding(line, binding, embeddedHtml);
+      if (fn) labels.push("function " + fn[1]);
+      else if (type) labels.push("class " + type[1]);
+      else if (bindingLabel) labels.push(bindingLabel);
+      else if (!embeddedHtml) {
+        const declaration = line.match(interfacePattern);
+        const alias = line.match(/^\s*(?:export\s+)?(?:declare\s+)?type\s+([\w$]+)(?:<[^;]+>)?\s*=/);
+        const enumeration = line.match(/^\s*(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+([\w$]+)/);
+        const ambient = line.match(/^\s*(?:export\s+)?declare\s+(module|namespace)\s+("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\w$.]+)/);
+        const test = javascriptTestLabel(code, index);
+        if (declaration) labels.push("interface " + declaration[1]);
+        else if (alias) labels.push("type " + alias[1]);
+        else if (enumeration) labels.push("enum " + enumeration[1]);
+        else if (ambient) labels.push(ambient[1] + " " + ambient[2]);
+        else if (/^\s*module\s*\.\s*exports\s*=(?!=)/.test(line)) labels.push("module.exports");
+        else if (test) labels.push(test);
+      }
+      return labels.map((label) => ({ label, from: index + 1 }));
     },
     container(line) {
+      if (embeddedHtml) return undefined;
       return line.match(classPattern)?.[1] ?? line.match(interfacePattern)?.[1];
     },
     member(line) {
-      const arrow = line.match(/^\s*(?:static\s+|readonly\s+)*(?:async\s+)?([#$\w]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>/);
-      if (arrow) return arrow[1];
+      const arrow = line.match(/^\s*(?:(?:static|readonly|public|private|protected|override)\s+)*([#$\w]+)(?![#$\w])/);
+      if (arrow && isArrowInitializer(bindingInitializer(line.slice(arrow[0].length)))) return arrow[1];
       const method = line.match(/^\s*(?:(?:public|private|protected|static|async|override|abstract|readonly|declare|accessor|get|set)\s+)*([#$\w]+)\??\s*(?:<[^>]+>)?\s*\(/);
       if (!method || ["if", "for", "while", "switch", "catch", "function"].includes(method[1])) return undefined;
       return method[1];
     },
   });
-  return anchors;
 }
 
-function legacyJavascriptAnchors(lines: string[]): OutlineAnchor[] {
-  const anchors: OutlineAnchor[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    const fn = line.match(/^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s+([\w$]+)/);
-    const classDeclaration = line.match(/^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([\w$]+)/);
-    const arrow = line.match(/^\s*(?:export\s+)?(?:declare\s+)?const\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>/);
-    if (fn) anchors.push({ label: `function ${fn[1]}`, from: index + 1 });
-    else if (classDeclaration) anchors.push({ label: `class ${classDeclaration[1]}`, from: index + 1 });
-    else if (arrow) anchors.push({ label: `const ${arrow[1]} = (...) =>`, from: index + 1 });
+function javascriptBinding(line: string, binding: RegExpMatchArray, embeddedHtml: boolean): string | undefined {
+  const [, exported, declared, keyword, name] = binding;
+  const initializer = bindingInitializer(line.slice(binding[0].length));
+  const label = keyword + " " + name;
+  if (keyword !== "var" && (!embeddedHtml || keyword === "const") && isArrowInitializer(initializer)) {
+    return label + " = (...) =>";
   }
-  return anchors;
+  if (embeddedHtml) return undefined;
+  if (keyword !== "var" && /^(?:async\s+)?function(?:\s*\*\s*|\s*)(?:[\w$]+\s*)?\(/.test(initializer ?? "")) {
+    return label + " = function";
+  }
+  if ((exported || declared) && name !== "enum") return label;
+  return undefined;
+}
+
+function bindingInitializer(tail: string): string | undefined {
+  const source = tail.trimStart();
+  if (source.startsWith("=") && !source.startsWith("=>")) return source.slice(1).trimStart();
+  if (!source.startsWith(":")) return undefined;
+  const closing: string[] = [];
+  const pairs: Record<string, string> = { "<": ">", "(": ")", "[": "]", "{": "}" };
+  for (let index = 1; index < source.length; index += 1) {
+    const character = source[index];
+    if (character === '"' || character === "'" || character === "\x60") {
+      index = quotedEnd(source, index) - 1;
+    } else if (character === "=" && source[index + 1] === ">") {
+      index += 1;
+    } else if (character === "=" && closing.length === 0) {
+      return source.slice(index + 1).trimStart();
+    } else if (pairs[character]) {
+      closing.push(pairs[character]);
+    } else if (closing.at(-1) === character) {
+      closing.pop();
+    }
+  }
+  return undefined;
+}
+
+function matchingParen(text: string, open: number): number {
+  let depth = 0;
+  for (let index = open; index < text.length; index += 1) {
+    const character = text[index];
+    if (character === '"' || character === "'" || character === "\x60") index = quotedEnd(text, index) - 1;
+    else if (character === "(") depth += 1;
+    else if (character === ")" && --depth === 0) return index;
+  }
+  return -1;
+}
+
+function isArrowInitializer(initializer: string | undefined): boolean {
+  const head = initializer?.replace(/^async\s*(?=[\w$(])/, "") ?? "";
+  if (!head.startsWith("(")) return /^[\w$]+\s*=>/.test(head);
+  const close = matchingParen(head, 0);
+  return close >= 0 && /^\s*(?::[^=]+)?=>/.test(head.slice(close + 1));
+}
+
+function javascriptTestLabel(lines: ScannedLine[], index: number): string | undefined {
+  const call = lines[index].code.match(/^\s*(describe|test|it)((?:\s*\.\s*(?:each|skip|only))*)\s*([(\x60])/);
+  if (!call) return undefined;
+  const open = call[0].length - 1;
+  const each = /\.\s*each\b/.test(call[2]);
+  const tagged = call[3] === "\x60";
+  if (tagged && !each) return undefined;
+  const invocation = lines.slice(index, index + 16).map(({ code }) => code).join("\n").slice(0, MAX_REGEX_LINE_LENGTH);
+  let args = invocation.slice(open + 1);
+  if (each) {
+    const end = tagged ? quotedEnd(invocation, open) - 1 : matchingParen(invocation, open);
+    if (end >= 0) {
+      const afterTable = invocation.slice(end + 1).trimStart();
+      if (afterTable.startsWith("(")) args = afterTable.slice(1);
+      else if (tagged) return undefined;
+    }
+  }
+  const string = args.match(/^\s*(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|\x60((?:\\.|[^\x60\\\r\n])*)\x60)\s*(?=[,)])/);
+  if (!string) return undefined;
+  if (string[3]?.includes("\x24{")) return undefined;
+  const name = (string[1] ?? string[2] ?? string[3]).replace(/\\(['"\x60\\])/g, "$1");
+  const prefix = call[1] === "describe" ? "describe " : "test ";
+  const quoted = JSON.stringify(name);
+  const limit = MAX_LABEL_LENGTH - prefix.length;
+  if (quoted.length <= limit) return prefix + quoted;
+  return prefix + quoted.slice(0, limit - 1).replace(/\\+$/, "") + '"';
 }
 
 function pythonAnchors(lines: string[]): OutlineAnchor[] {
-  const code = maskComments(lines, "hash");
-  const indentAt = (line: string) => line.length - line.trimStart().length;
-  const classHeaders: Array<{ name: string; index: number; end: number; indent: number; memberIndent?: number }> = [];
+  const code = scanCode(lines, "hash", "py");
+  const classHeaders: Array<{ name: string; index: number; end: number; memberIndent?: number }> = [];
   const anchors: OutlineAnchor[] = [];
 
   for (let index = 0; index < code.length; index += 1) {
-    if (!code[index].trim()) continue;
-    const indent = indentAt(code[index]);
+    const { code: line, indent } = code[index];
     if (indent !== 0) continue;
-    const classMatch = code[index].match(/^class\s+([A-Za-z_]\w*)\b/);
-    const fnMatch = code[index].match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
+    const classMatch = line.match(/^class\s+([A-Za-z_]\w*)\b/);
+    const fnMatch = line.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
     if (classMatch) {
       let end = code.length;
       let memberIndent: number | undefined;
       for (let body = index + 1; body < code.length; body += 1) {
-        if (!code[body].trim()) continue;
-        const bodyIndent = indentAt(code[body]);
+        if (!code[body].code.trim()) continue;
+        const bodyIndent = code[body].indent;
         if (bodyIndent <= indent) {
           end = body;
           break;
         }
         memberIndent = memberIndent === undefined ? bodyIndent : Math.min(memberIndent, bodyIndent);
       }
-      classHeaders.push({ name: classMatch[1], index, end, indent, memberIndent });
+      classHeaders.push({ name: classMatch[1], index, end, memberIndent });
       anchors.push({ label: `class ${classMatch[1]}`, from: decoratorStart(code, index, indent) + 1 });
     } else if (fnMatch) {
       anchors.push({ label: `def ${fnMatch[1]}`, from: decoratorStart(code, index, indent) + 1 });
@@ -271,8 +457,8 @@ function pythonAnchors(lines: string[]): OutlineAnchor[] {
   for (const container of classHeaders) {
     if (container.memberIndent === undefined) continue;
     for (let index = container.index + 1; index < container.end; index += 1) {
-      if (indentAt(code[index]) !== container.memberIndent) continue;
-      const method = code[index].match(/^(?:\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
+      if (code[index].indent !== container.memberIndent) continue;
+      const method = code[index].code.match(/^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
       if (method) anchors.push({ label: `${container.name}.${method[1]}`, from: decoratorStart(code, index, container.memberIndent) + 1 });
     }
   }
@@ -280,13 +466,11 @@ function pythonAnchors(lines: string[]): OutlineAnchor[] {
   return anchors;
 }
 
-function decoratorStart(lines: string[], index: number, indent: number): number {
+function decoratorStart(lines: ScannedLine[], index: number, indent: number): number {
   let start = index;
   for (let prior = index - 1; prior >= 0; prior -= 1) {
     const line = lines[prior];
-    if (!line.trim()) break;
-    const lineIndent = line.length - line.trimStart().length;
-    if (lineIndent !== indent || !line.trimStart().startsWith("@")) break;
+    if (line.indent !== indent || !line.code.trimStart().startsWith("@")) break;
     start = prior;
   }
   return start;
@@ -297,7 +481,7 @@ function rustAnchors(lines: string[]): OutlineAnchor[] {
   const typeHeader = (line: string) => line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(.+?)(?:\s+where\b[^{}]*)?\s*\{?\s*$/);
   return bracedAnchors(lines, {
     commentStyle: "slash",
-    rustLifetimes: true,
+    literals: "rs",
     topLevel(line, index) {
       const fn = fnMatch(line);
       if (fn) return { label: `fn ${fn[1]}`, from: index + 1 };
@@ -334,6 +518,7 @@ function rustAnchors(lines: string[]): OutlineAnchor[] {
 function goAnchors(lines: string[]): OutlineAnchor[] {
   return bracedAnchors(lines, {
     commentStyle: "slash",
+    literals: "go",
     topLevel(line, index) {
       const receiver = line.match(/^\s*func\s*\(\s*\w+\s+\*?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\[[^\]]+\])?\s*\)\s*(?:\[[^\]]+\]\s*)?([A-Za-z_]\w*)\s*\(/);
       if (receiver) return { label: `${receiver[1].split(".").at(-1)}.${receiver[2]}`, from: index + 1 };
@@ -353,7 +538,7 @@ function goAnchors(lines: string[]): OutlineAnchor[] {
   });
 }
 
-function jvmAnchors(lines: string[]): OutlineAnchor[] {
+function jvmAnchors(lines: string[], extension: string): OutlineAnchor[] {
   const typePattern = /^\s*(?:(?:public|protected|private|abstract|final|sealed|open|data|value|case|static|partial)\s+)*(?:case\s+)?(class|interface|enum|record|object|trait)\s+([A-Za-z_$][\w$]*)\b/;
   const methodName = (line: string, container: string): string | undefined => {
     const kotlin = line.match(/^\s*(?:(?:public|protected|private|internal|override|open|final|abstract|suspend|inline|operator|tailrec|infix|external|static)\s+)*fun\s+(?:<[^>]+>\s*)?([A-Za-z_$][\w$]*)\s*\(/);
@@ -368,6 +553,7 @@ function jvmAnchors(lines: string[]): OutlineAnchor[] {
 
   return bracedAnchors(lines, {
     commentStyle: "slash",
+    literals: extension === ".java" ? "java" : "kotlin",
     topLevel(line, index) {
       const type = line.match(typePattern);
       if (type) return { label: `${type[1]} ${type[2]}`, from: index + 1 };
@@ -438,46 +624,99 @@ function swiftAnchors(lines: string[]): OutlineAnchor[] {
 
 function cFamilyAnchors(lines: string[], extension: string): OutlineAnchor[] {
   const cpp = extension !== ".c";
-  const typePattern = /^\s*(?:(?:template\s*<[^>]+>\s*)?)(class|struct|namespace)\s+([A-Za-z_]\w*)/;
+  const typePattern = /^\s*(?:template\s*<[^>]+>\s*)?(?:typedef\s+)?(class|struct)\s+([A-Za-z_]\w*)/;
+  const namespacePattern = /^\s*(?:inline\s+)?namespace(?:\s+([A-Za-z_]\w*(?:::\w+)*))?\s*(?:\{|$)/;
   return bracedAnchors(lines, {
     commentStyle: "slash",
-    allowNestedDeclaration(depth, containers) {
-      return depth > 0 && containers.at(-1)?.name.startsWith("@namespace:") === true;
-    },
-    topLevel(line, index) {
-      const region = cpp ? line.match(/^\s*#pragma\s+region\b.*$/) : undefined;
-      if (region) return { label: region[0].trim(), from: index + 1 };
+    topLevel(line, index, code) {
+      const from = index + 1;
+      const region = cpp && line.match(/^\s*#pragma\s+region\b.*$/);
+      if (region) return { label: region[0].trim(), from };
+      const namespace = cpp && line.match(namespacePattern);
+      if (namespace) return { label: "namespace " + (namespace[1] ?? "(anonymous)"), from };
       const type = line.match(typePattern);
-      if (type && (cpp || type[1] === "struct")) return { label: `${type[1]} ${type[2]}`, from: index + 1 };
-      if (/^\s/.test(line)) return undefined;
-      const functionDefinition = line.match(/^[A-Za-z_][\w\s:*&<>]*?\s+([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{/);
-      return functionDefinition ? { label: `function ${functionDefinition[1]}`, from: index + 1 } : undefined;
+      if (type && (cpp || type[1] === "struct")) return { label: type[1] + " " + type[2], from };
+      if (/^\s*typedef\s+struct\s*(?:\{|$)/.test(line)) {
+        const name = cStructAlias(code, index);
+        if (name) return { label: "struct " + name, from };
+      }
+      const test = line.match(/^\s*(TEST(?:_[FP])?)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)/);
+      if (test) return { label: test[1] + "(" + test[2] + ", " + test[3] + ")", from };
+      if (code[index].depth === 0 && code[index].indent > 0) return undefined;
+      return cFunctionAnchor(code, index);
     },
     container(line) {
       if (!cpp) return undefined;
-      const type = line.match(typePattern);
-      if (type?.[1] === "namespace") return `@namespace:${type[2]}`;
-      return type && ["class", "struct"].includes(type[1]) ? type[2] : undefined;
+      if (namespacePattern.test(line)) return { name: "", scope: true };
+      return line.match(typePattern)?.[2];
     },
-    member(line, container) {
-      if (!cpp || container.startsWith("@namespace:")) return undefined;
-      const method = line.match(/^\s*(?:(?:public|private|protected|static|virtual|override|inline|constexpr|explicit|friend|inline|const|mutable)\s+)*(?:[\w:<>,*&~]+\s+)+(~?[A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:;|\{)/);
-      return method?.[1].replace(/^~/, "~");
+    member(line) {
+      if (!cpp) return undefined;
+      const method = line.match(/^\s*(?:[\w:<>,*&~]+\s+)+(~?[A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:final\s*)?(?:;|\{)/);
+      return method?.[1];
     },
   });
 }
 
+function cStructAlias(code: ScannedLine[], index: number): string | undefined {
+  const first = code[index];
+  const close = /}\s*([A-Za-z_]\w*)\s*;/;
+  const inline = first.code.match(close);
+  if (inline) return inline[1];
+
+  const opening = first.delta > 0 ? index : nextCodeIndex(code, index);
+  if (opening === undefined || code[opening].delta <= 0 || !code[opening].code.includes("{")) return undefined;
+  for (let next = opening + 1; next < code.length && code[next].depth > first.depth; next += 1) {
+    if (code[next].depth + code[next].delta !== first.depth) continue;
+    return code[next].code.match(close)?.[1];
+  }
+  return undefined;
+}
+
+function cFunctionAnchor(code: ScannedLine[], index: number): OutlineAnchor | undefined {
+  const signature = code[index].code.match(/^\s*(?:([\w:<>,*&]+(?:\s+[\w:<>,*&]+)*?)[\s*&]+)?((?:[A-Za-z_]\w*::)*~?[A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(/);
+  if (!signature) return undefined;
+  const [, returnType, qualifiedName] = signature;
+  const names = qualifiedName.split("::");
+  const name = names.pop()!;
+  const owner = names.at(-1);
+  if (["if", "while", "for", "switch", "catch"].includes(name)) return undefined;
+  let from = index + 1;
+  if (!returnType && (!owner || name.replace(/^~/, "") !== owner)) {
+    const prior = code[index - 1];
+    if (!prior || prior.depth !== code[index].depth || !/^\s*[\w:<>,*&]+(?:\s+[\w:<>,*&]+)*\s*$/.test(prior.code)) {
+      return undefined;
+    }
+    from = index;
+  }
+
+  const open = signature[0].length - 1;
+  let header = code[index].code;
+  let lastLine = index;
+  let close = matchingParen(header, open);
+  while (close < 0 && lastLine + 1 < Math.min(index + 16, code.length) && header.length < MAX_REGEX_LINE_LENGTH) {
+    lastLine += 1;
+    header = (header + "\n" + code[lastLine].code).slice(0, MAX_REGEX_LINE_LENGTH);
+    close = matchingParen(header, open);
+  }
+  if (close < 0) return undefined;
+
+  const suffix = header.slice(close + 1);
+  const body = /^\s*(?:(?:const|volatile|noexcept|override|final)\b\s*|[&]+\s*)*\{/;
+  const qualifiers = /^\s*(?:(?:const|volatile|noexcept|override|final)\b\s*|[&]+\s*)*$/;
+  const next = qualifiers.test(suffix) ? nextCodeIndex(code, lastLine) : undefined;
+  if (!body.test(suffix) && (next === undefined || !/^\s*\{/.test(code[next].code))) return undefined;
+  return { label: owner ? owner + "." + name : "function " + name, from };
+}
+
 function rubyAnchors(lines: string[]): OutlineAnchor[] {
-  const code = maskComments(lines, "hash");
-  const indentAt = (line: string) => line.length - line.trimStart().length;
-  const blockStart = /\b(?:class|module|def|if|unless|case|while|until|begin|for)\b|\bdo(?:\s*\|[^|]*\|)?\s*$/;
+  const code = scanCode(lines, "hash");
+  const blockStart = /^\s*(?:class|module|def|if|unless|case|while|until|begin|for)\b|\bdo(?:\s*\|[^|]*\|)?\s*$/;
   const anchors: OutlineAnchor[] = [];
-  const containers: Array<{ name: string; index: number; end: number; indent: number; memberIndent?: number }> = [];
+  const containers: Array<{ name: string; index: number; end: number; memberIndent?: number }> = [];
 
   for (let index = 0; index < code.length; index += 1) {
-    const line = code[index];
-    if (!line.trim()) continue;
-    const indent = indentAt(line);
+    const { code: line, indent } = code[index];
     if (indent !== 0) continue;
     const containerMatch = line.match(/^(class|module)\s+([A-Za-z_][\w:]*)/);
     const methodMatch = line.match(/^def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)/);
@@ -486,18 +725,19 @@ function rubyAnchors(lines: string[]): OutlineAnchor[] {
       let depth = 1;
       let memberIndent: number | undefined;
       for (let body = index + 1; body < code.length; body += 1) {
-        if (!code[body].trim()) continue;
-        const bodyIndent = indentAt(code[body]);
+        if (!code[body].code.trim()) continue;
+        const bodyIndent = code[body].indent;
         if (depth === 1 && bodyIndent > indent) memberIndent = memberIndent === undefined ? bodyIndent : Math.min(memberIndent, bodyIndent);
-        const starts = [...code[body].matchAll(new RegExp(blockStart.source, "g"))].length;
-        const ends = [...code[body].matchAll(/\bend\b/g)].length;
+        const line = code[body].code.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+        const starts = blockStart.test(line) ? 1 : 0;
+        const ends = [...line.matchAll(/(?:^|;)\s*end\b/g)].length;
         depth += starts - ends;
         if (depth <= 0) {
           end = body + 1;
           break;
         }
       }
-      containers.push({ name: containerMatch[2].split("::").at(-1)!, index, end, indent, memberIndent });
+      containers.push({ name: containerMatch[2].split("::").at(-1)!, index, end, memberIndent });
       anchors.push({ label: `${containerMatch[1]} ${containerMatch[2]}`, from: index + 1 });
     } else if (methodMatch) {
       anchors.push({ label: `def ${methodMatch[1]}`, from: index + 1 });
@@ -507,8 +747,8 @@ function rubyAnchors(lines: string[]): OutlineAnchor[] {
   for (const container of containers) {
     if (container.memberIndent === undefined) continue;
     for (let index = container.index + 1; index < container.end; index += 1) {
-      if (indentAt(code[index]) !== container.memberIndent) continue;
-      const method = code[index].match(/^\s*def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)/);
+      if (code[index].indent !== container.memberIndent) continue;
+      const method = code[index].code.match(/^\s*def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)/);
       if (method) anchors.push({ label: `${container.name}.${method[1]}`, from: index + 1 });
     }
   }
@@ -548,9 +788,25 @@ function shellAnchors(lines: string[]): OutlineAnchor[] {
 
 function markdownAnchors(lines: string[]): OutlineAnchor[] {
   const anchors: OutlineAnchor[] = [];
+  let fence: string | undefined;
   for (let index = 0; index < lines.length; index += 1) {
-    const heading = lines[index].match(/^\s*(#{1,3})\s+(.+?)\s*#*\s*$/);
-    if (heading) anchors.push({ label: `${heading[1]} ${heading[2].trim()}`, from: index + 1 });
+    const source = lines[index];
+    if (source.startsWith("    ") || source.startsWith("\t")) continue;
+    const line = regexLine(source);
+    const marker = line.match(/^ {0,3}(\x60{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = undefined;
+      continue;
+    }
+    if (marker && (marker[1][0] === "~" || !marker[2].includes("\x60"))) {
+      fence = marker[1];
+      continue;
+    }
+    const heading = line.match(/^ {0,3}(#{1,3})[ \t]+(.*)$/);
+    if (heading) {
+      const label = heading[2].replace(/[ \t]+#+[ \t]*$/, "").trim();
+      if (label) anchors.push({ label: heading[1] + " " + label, from: index + 1 });
+    }
   }
   return anchors;
 }
@@ -586,6 +842,12 @@ function jsonPropertyOffsets(text: string): Array<{ key: string; offset: number 
 }
 
 function dataAnchors(text: string, lines: string[], starts: number[], extension: string): OutlineAnchor[] {
+  if (text.charCodeAt(0) === 0xfeff) {
+    text = text.slice(1);
+    lines[0] = lines[0].slice(1);
+    // Property offsets below are relative to the text without its BOM.
+    starts = lineStarts(text);
+  }
   if (extension === ".json") {
     let parsed: unknown;
     try {
@@ -608,7 +870,7 @@ function dataAnchors(text: string, lines: string[], starts: number[], extension:
     const anchors: OutlineAnchor[] = [];
     let inTable = false;
     for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index].trim();
+      const line = regexLine(lines[index]).trim();
       const table = line.match(/^(\[\[?[^\]]+\]\]?)\s*(?:#.*)?$/);
       if (table) {
         anchors.push({ label: table[1], from: index + 1 });
@@ -623,7 +885,7 @@ function dataAnchors(text: string, lines: string[], starts: number[], extension:
 
   const anchors: OutlineAnchor[] = [];
   for (let index = 0; index < lines.length; index += 1) {
-    const key = lines[index].match(/^([^\s#][^:]*):(?:\s|$)/);
+    const key = regexLine(lines[index]).match(/^([^\s#][^:]*):(?:\s|$)/);
     if (key && !["---", "..."].includes(key[1].trim())) {
       anchors.push({ label: key[1].trim().replace(/^['"]|['"]$/g, ""), from: index + 1 });
     }
@@ -634,7 +896,7 @@ function dataAnchors(text: string, lines: string[], starts: number[], extension:
 function sqlAnchors(lines: string[]): OutlineAnchor[] {
   const anchors: OutlineAnchor[] = [];
   for (let index = 0; index < lines.length; index += 1) {
-    const create = lines[index].match(/^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(TABLE|VIEW|FUNCTION|PROCEDURE|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"[]?([\w.]+)/i);
+    const create = regexLine(lines[index]).match(/^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(TABLE|VIEW|FUNCTION|PROCEDURE|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?[\x60"\[]?([\w.]+)/i);
     if (create) anchors.push({ label: `CREATE ${create[1].toUpperCase()} ${create[2]}`, from: index + 1 });
   }
   return anchors;
@@ -669,6 +931,7 @@ function cssAnchors(text: string): OutlineAnchor[] {
   let depth = 0;
   let selectorStart = 0;
   let quote = "";
+  let condition = "";
 
   for (let index = 0; index < css.length; index += 1) {
     const character = css[index];
@@ -685,20 +948,25 @@ function cssAnchors(text: string): OutlineAnchor[] {
       continue;
     }
     if (character === "{") {
-      if (depth === 0) {
+      if (depth === 0 || (depth === 1 && condition)) {
         const selector = css.slice(selectorStart, index).trimStart();
+        const label = regexLine(selector).trimEnd().replace(/\s+/g, " ");
         if (selector && !selector.startsWith("@")) {
           anchors.push({
-            label: selector.trimEnd().replace(/\s+/g, " "),
+            label: condition ? condition + " › " + label : label,
             from: lineAtOffset(index - selector.length, starts),
           });
+        } else if (depth === 0 && /^@(?:media|supports)\b/i.test(label)) {
+          condition = label;
+          selectorStart = index + 1;
         }
       }
       depth += 1;
     } else if (character === "}") {
       depth = Math.max(0, depth - 1);
-      if (depth === 0) selectorStart = index + 1;
-    } else if (character === ";" && depth === 0) {
+      if (depth === 0) condition = "";
+      if (depth === 0 || (depth === 1 && condition)) selectorStart = index + 1;
+    } else if (character === ";" && (depth === 0 || (depth === 1 && condition))) {
       selectorStart = index + 1;
     }
   }
@@ -717,7 +985,7 @@ function htmlAnchors(text: string, starts: number[]): OutlineAnchor[] {
     const contentOffset = matchStart + fullMatch.indexOf(">") + 1;
     const closingOffset = matchStart + fullMatch.toLowerCase().lastIndexOf("</script");
     const content = text.slice(contentOffset, closingOffset);
-    const localAnchors = legacyJavascriptAnchors(sourceLines(content));
+    const localAnchors = javascriptAnchors(sourceLines(content), true);
     const contentLine = lineAtOffset(contentOffset, starts);
     for (const anchor of localAnchors) {
       scriptCode.push({ label: anchor.label, from: contentLine + anchor.from - 1 });
@@ -774,7 +1042,7 @@ const languageRules: readonly LanguageRule[] = [
   { id: "py", extensions: [".py", ".pyi"], anchors: (_text, lines) => pythonAnchors(lines) },
   { id: "rs", extensions: [".rs"], anchors: (_text, lines) => rustAnchors(lines) },
   { id: "go", extensions: [".go"], anchors: (_text, lines) => goAnchors(lines) },
-  { id: "jvm", extensions: [".java", ".kt", ".kts", ".scala"], anchors: (_text, lines) => jvmAnchors(lines) },
+  { id: "jvm", extensions: [".java", ".kt", ".kts", ".scala"], anchors: (_text, lines, _starts, extension) => jvmAnchors(lines, extension) },
   { id: "cs", extensions: [".cs"], anchors: (_text, lines) => csharpAnchors(lines) },
   { id: "swift", extensions: [".swift"], anchors: (_text, lines) => swiftAnchors(lines) },
   { id: "c", extensions: [".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh"], anchors: (_text, lines, _starts, extension) => cFamilyAnchors(lines, extension) },
