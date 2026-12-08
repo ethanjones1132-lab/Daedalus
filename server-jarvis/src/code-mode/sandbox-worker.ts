@@ -3,7 +3,7 @@ import { receiveMessageOnPort } from "node:worker_threads";
 import { EvalFlags, JSException, QuickJS, type JSValueHandle } from "quickjs-wasi";
 // The file import resolves to the package asset in source runs and ./quickjs.wasm in the bundle.
 import quickjsWasmPath from "quickjs-wasi/quickjs.wasm" with { type: "file" };
-import type { SandboxJob, SandboxMessage, ScriptResult } from "./sandbox";
+import type { SandboxHostReply, SandboxJob, SandboxMessage, ScriptResult } from "./sandbox";
 
 declare const self: Worker;
 
@@ -62,7 +62,9 @@ async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes
   let cpuSegmentStartedAt = 0;
   let cpuRunning = false;
   const cpuTime = () => cpuUsedMs + (cpuRunning ? performance.now() - cpuSegmentStartedAt : 0);
+  let hostStop: ScriptResult | undefined;
   const timeExceeded = () => cpuTime() >= cpuMs || Date.now() >= wallDeadlineSlot[0];
+  const shouldInterrupt = () => hostStop !== undefined || timeExceeded();
   const pauseCpu = () => {
     if (!cpuRunning) return;
     cpuUsedMs += performance.now() - cpuSegmentStartedAt;
@@ -88,7 +90,7 @@ async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes
     using vm = await QuickJS.create({
       wasm: await Bun.file(resolve(import.meta.dir, quickjsWasmPath)).arrayBuffer(),
       memoryLimit: memoryBytes,
-      interruptHandler: timeExceeded,
+      interruptHandler: shouldInterrupt,
       timezoneOffset: 0,
       // WASI has no preopened files or module loader. Suppress its diagnostic output too.
       wasi: () => ({ fd_write: () => 8 }),
@@ -101,15 +103,19 @@ async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes
         reply?.dispose();
         reply = undefined;
         let response: string | undefined;
-        if (method?.isString && args?.isString && !timeExceeded()) {
+        if (method?.isString && args?.isString && !shouldInterrupt()) {
           pauseCpu();
           try {
             Atomics.store(signal, 0, 0);
             send({ kind: "call", method: method.toString(), args: args.toString() });
             while (true) {
-              const available = receiveMessageOnPort(port)?.message;
-              if (typeof available === "string") {
-                response = available;
+              const available = receiveMessageOnPort(port)?.message as SandboxHostReply | undefined;
+              if (available !== undefined) {
+                if (typeof available === "string") response = available;
+                else {
+                  hostStop = available.stop;
+                  response = JSON.stringify({ ok: false, error: hostStop.error });
+                }
                 break;
               }
               const deadline = wallDeadlineSlot[0];
@@ -124,7 +130,8 @@ async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes
             reply = vm.newString(response);
           } finally { resumeCpu(); }
         } else {
-          const error = timeExceeded() ? (Date.now() >= wallDeadlineSlot[0] ? wallError : cpuError) : "Host call failed";
+          const error = hostStop?.error ?? (timeExceeded()
+            ? (Date.now() >= wallDeadlineSlot[0] ? wallError : cpuError) : "Host call failed");
           reply = vm.newString(JSON.stringify({ ok: false, error }));
         }
         return reply;
@@ -137,12 +144,14 @@ async function run({ code, prelude, tagGuestErrors, cpuMs, memoryMb, memoryBytes
       using tagError = preparePrelude(vm, prelude, tagGuestErrors);
       try {
         using result = evaluate(vm, code);
+        if (hostStop) return hostStop;
         if (result.isPromise) return { ok: false, error: "Harness scripts must return a synchronous value" };
         using json = vm.callFunction(stringify, vm.undefined, result);
         if (Date.now() >= wallDeadlineSlot[0]) return { ok: false, error: wallError };
         if (cpuTime() >= cpuMs) return { ok: false, error: cpuError };
         return json.isUndefined ? { ok: true } : { ok: true, value: JSON.parse(json.toString()) };
       } catch (error) {
+        if (hostStop) return hostStop;
         if (tagError && error instanceof JSException && !timeExceeded()) {
           try {
             using tag = vm.callFunction(tagError, vm.undefined, error.handle);

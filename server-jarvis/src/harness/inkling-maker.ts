@@ -46,6 +46,8 @@ export interface HarnessMakerTool {
     ok: boolean;
     output: string;
     errorCode?: string;
+    /** True for a maker-specific authority refusal. */
+    policyRefusal?: true;
     path?: string;
     /** True only when this scoped call recorded a real file change. */
     changed?: boolean;

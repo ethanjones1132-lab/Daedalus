@@ -1,5 +1,6 @@
 import { defaultConfig, type JarvisConfig } from "../config";
 import type { TurnBudget } from "../orchestration/turn-budget";
+import type { ExecutionContext } from "../tool-runtime";
 
 export interface WorkSessionLimits {
   maxWallMs: number;
@@ -51,4 +52,35 @@ export function extendWorkSegmentBudget(
   const grantMs = Math.min(Math.max(0, requestedMs), Math.max(0, deadlineAt - budget.deadlineAt));
   if (grantMs > 0) budget.extendForLocalModelWarmup(stage, grantMs);
   return grantMs;
+}
+
+type RequestApproval = NonNullable<ExecutionContext["requestApproval"]>;
+
+/** Pause both the turn budget and the segment's outer wall while approval is pending. */
+export function createWorkSegmentApproval(budget: TurnBudget, deadlineAt: number, now = Date.now) {
+  let activeWaits = 0;
+  let waitStartedAt = 0;
+  let settledWaitMs = 0;
+
+  return {
+    liveDeadlineAt() {
+      const current = now();
+      const pendingWaitMs = activeWaits > 0 ? Math.max(0, current - waitStartedAt) : 0;
+      return Math.min(deadlineAt + settledWaitMs + pendingWaitMs, current + budget.remainingMs(current));
+    },
+    wrapApproval(requestApproval: RequestApproval): RequestApproval {
+      return async (request) => {
+        const startedAt = now();
+        const resumeBudget = budget.pauseForApproval(startedAt);
+        if (activeWaits++ === 0) waitStartedAt = startedAt;
+        try {
+          return await requestApproval(request);
+        } finally {
+          const resumedAt = now();
+          resumeBudget(resumedAt);
+          if (--activeWaits === 0) settledWaitMs += Math.max(0, resumedAt - waitStartedAt);
+        }
+      };
+    },
+  };
 }

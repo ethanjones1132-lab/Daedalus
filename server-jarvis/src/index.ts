@@ -95,7 +95,7 @@ import { isArtifactRequest, isSelectorWork, decideWorkspaceRoute } from "./harne
 import { requestSegmentReview } from "./harness/segment-review";
 import { createLedger } from "./harness/work-ledger";
 import { runWorkSession } from "./harness/work-session";
-import { capWorkSegmentBudget, extendWorkSegmentBudget, resolveWorkSessionLimits } from "./harness/work-session-limits";
+import { capWorkSegmentBudget, createWorkSegmentApproval, extendWorkSegmentBudget, resolveWorkSessionLimits } from "./harness/work-session-limits";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
 import { createKnownProjectRootResolver } from "./harness/project-roots";
 import { HarnessStore } from "./harness/store";
@@ -2602,26 +2602,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             }
             let lastChangedAt = 0;
             let browserRepairExtensionGranted = false;
-            let approvalWaits = 0;
-            let approvalWaitStartedAt: number | undefined;
-            let approvalWaitMs = 0;
-            const liveDeadlineAt = (): number => Math.min(
-              deadlineAt + approvalWaitMs + (approvalWaitStartedAt === undefined ? 0 : Date.now() - approvalWaitStartedAt),
-              Date.now() + segmentBudget.remainingMs(),
-            );
-            const requestSegmentApproval = async (request: Parameters<NonNullable<typeof ctx.requestApproval>>[0]): Promise<boolean> => {
-              const resumeSegmentDeadline = segmentBudget.pauseForApproval();
-              if (approvalWaits++ === 0) approvalWaitStartedAt = Date.now();
-              try { return await ctx.requestApproval!(request); }
-              finally {
-                resumeSegmentDeadline();
-                approvalWaits = Math.max(0, approvalWaits - 1);
-                if (approvalWaits === 0 && approvalWaitStartedAt !== undefined) {
-                  approvalWaitMs += Date.now() - approvalWaitStartedAt;
-                  approvalWaitStartedAt = undefined;
-                }
-              }
-            };
+            const segmentApproval = createWorkSegmentApproval(segmentBudget, deadlineAt);
             completionGate = undefined;
             const result = await runChatHarnessSelector({
               workspace: activeWorkspacePath,
@@ -2640,7 +2621,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               model: cfg.llama_cpp.model,
               signal,
               deadlineAt: segmentBudget.deadlineAt,
-              liveDeadlineAt,
+              liveDeadlineAt: segmentApproval.liveDeadlineAt,
               finalizationReserveMs: segmentBudget.finalization_reserve_ms,
               sessionId,
               turnId: `${sessionId}:${turnBudget.startedAt}:segment-${segment}`,
@@ -2654,7 +2635,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               },
               sensors: execution.sensors,
               runMaker: execution.runMaker,
-              ...(ctx.requestApproval ? { requestApproval: requestSegmentApproval } : {}),
+              ...(ctx.requestApproval ? { requestApproval: segmentApproval.wrapApproval(ctx.requestApproval) } : {}),
               onProgress: transcript.progress,
               onModelOutput: transcript.modelOutput,
               onCheck: transcript.check,

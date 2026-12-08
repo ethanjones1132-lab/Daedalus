@@ -9,7 +9,7 @@ import type { HarnessMakerInput, HarnessSensorBatch } from "./controller";
 import { MAKER_TOOL_OUTPUT_MAX_CHARS, type HarnessMakerFileReadRange, type HarnessMakerReadRange, type HarnessMakerTool } from "./inkling-maker";
 import { resumeWorkWrite } from "./selector-checkpoints";
 import { createRunCodeTool } from "../code-mode/run-code";
-import { CODE_MODE_TOOLS } from "../code-mode/ws-api";
+import { CODE_MODE_TOOLS, isCodeModePolicyRefusal } from "../code-mode/ws-api";
 
 const PROJECT_TOOLS = new Set(["read_file", "list_directory", "glob", "grep", "edit_file", "write_file"]);
 /** Everything that can change the workspace through the scoped filesystem tools. */
@@ -97,13 +97,14 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
       capability,
       execute: async (args, callId) => {
         if (readOnly && MUTATING_PROJECT_TOOLS.has(definition.name)) {
-          return { ok: false, output: `${definition.name} is not available to a read-only harness round.` };
+          return { ok: false, output: `${definition.name} is not available to a read-only harness round.`, policyRefusal: true };
         }
         const reportedPath = workspaceRelative(projectRoot, args.path);
         if (MUTATING_PROJECT_TOOLS.has(definition.name) && isScratchProbePath(args)) {
           return {
             ok: false,
             output: "Scratch probe files are not part of the project. Verify with run_sensors, then finish.",
+            policyRefusal: true,
           };
         }
         if (definition.name === "write_file" && input.resumeWork && typeof args.content === "string") {
@@ -182,7 +183,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
     let mutationErrorCode: string | undefined;
     const runCode = createRunCodeTool({
       available,
-      wallDeadlineAt: input.wallDeadlineAt ?? (() => Number.MAX_SAFE_INTEGER),
+      wallDeadlineAt: input.wallDeadlineAt,
       invoke: async (name, args) => {
         const wrapped = wrappedByName.get(name);
         if (!wrapped) return { ok: false, output: `${name} is not available to this maker.` };
@@ -191,9 +192,13 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
           mutationAttempted = true;
           mutationChanged ||= result.changed === true;
           if (result.path) mutationPath = result.path;
-          if (result.errorCode) mutationErrorCode = result.errorCode;
+          mutationErrorCode = result.errorCode;
         }
-        return { ok: result.ok, output: result.output };
+        return {
+          ok: result.ok,
+          output: result.output,
+          abortScript: result.policyRefusal === true || isCodeModePolicyRefusal(result.errorCode),
+        };
       },
     });
     tools.push({
@@ -210,7 +215,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
           output: result.output,
           ...(mutationAttempted ? { changed: mutationChanged } : {}),
           ...(mutationPath ? { path: mutationPath } : {}),
-          ...(mutationErrorCode ? { errorCode: mutationErrorCode } : {}),
+          ...(!result.ok && mutationErrorCode ? { errorCode: mutationErrorCode } : {}),
         };
       },
     });

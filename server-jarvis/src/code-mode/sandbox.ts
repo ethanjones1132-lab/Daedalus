@@ -20,6 +20,13 @@ export interface ScriptCaps {
 }
 export type ScriptResult = { ok: boolean; value?: unknown; error?: string; error_tag?: number };
 
+/** A trusted host dispatch can stop the VM even if guest code catches an error. */
+export class SandboxHostStop {
+  constructor(readonly error: string, readonly errorTag: number) {}
+}
+
+export type SandboxHostReply = string | { stop: ScriptResult };
+
 export type SandboxJob = {
   code: string;
   prelude?: string;
@@ -139,7 +146,7 @@ export async function runSandboxedScript(
         return;
       }
 
-      let reply: string;
+      let reply: SandboxHostReply;
       try {
         const args: unknown = JSON.parse(serializedArgs);
         if (!Array.isArray(args)) throw new Error("Host call arguments must be an array");
@@ -151,7 +158,9 @@ export async function runSandboxedScript(
           dispatchStartedAt = undefined;
         }
         if (stopped) return;
-        reply = JSON.stringify({ ok: true, value });
+        reply = value instanceof SandboxHostStop
+          ? { stop: { ok: false, error: value.error, error_tag: value.errorTag } }
+          : JSON.stringify({ ok: true, value });
       } catch (error) {
         reply = JSON.stringify({ ok: false, error: errorMessage(error) });
       }

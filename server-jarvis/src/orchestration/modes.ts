@@ -141,7 +141,8 @@ export function getToolsForMode(
   // read-only cap can only remove mutating tools it would otherwise have.
   if (profile === "read_only") {
     selected = selected.filter((tool) =>
-      READ_ONLY_TOOLS.includes(tool.function.name) || isReadOnlyProfileTool(tool));
+      READ_ONLY_TOOLS.includes(tool.function.name) ||
+      (tool.function.name === "run_code" && isReadOnlyProfileTool(tool)));
   }
   return selected;
 }

@@ -1,9 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../config";
+import { createTurnBudget } from "../orchestration/turn-budget";
+import { buildTextToolInstructions } from "../text-tools";
+import { runInklingMaker, type HarnessMakerTool } from "./inkling-maker";
 import { createHarnessMakerTools } from "./maker-tools";
+import { capWorkSegmentBudget, createWorkSegmentApproval } from "./work-session-limits";
 
 function makerTools(projectRoot: string, overrides: Partial<Parameters<typeof createHarnessMakerTools>[0]> = {}) {
   return createHarnessMakerTools({
@@ -15,6 +19,156 @@ function makerTools(projectRoot: string, overrides: Partial<Parameters<typeof cr
     ...overrides,
   });
 }
+
+async function captureMakerSchema(tools: HarnessMakerTool[]) {
+  let responseFormat: unknown;
+  const result = await runInklingMaker({
+    backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+    signal: new AbortController().signal,
+    round: 1,
+    prompt: "Report the task outcome.",
+    tools,
+    recordEvent: () => {},
+    request: async (_url, init) => {
+      responseFormat = JSON.parse(String(init.body)).response_format;
+      return Response.json({ choices: [{ finish_reason: "stop", message: {
+        content: JSON.stringify({ action: "finish", summary: "Done" }),
+      } }] });
+    },
+  });
+  expect(result.ok).toBe(true);
+  return responseFormat;
+}
+
+test("code mode off preserves the maker's tool names, response schema, and text instructions", async () => {
+  const tools = makerTools(import.meta.dir, { codeMode: false });
+  expect(tools.map(({ definition }) => definition.name)).toEqual([
+    "read_file", "write_file", "edit_file", "glob", "grep", "list_directory", "run_sensors",
+  ]);
+  expect(JSON.stringify(await captureMakerSchema(tools))).toMatchSnapshot("maker response format without code mode");
+  expect(buildTextToolInstructions(tools.map(({ definition }) => ({
+    type: "function", function: definition,
+  })))).toMatchSnapshot("maker text tool instructions without code mode");
+});
+
+test("the maker response schema admits run_code with findings only when it can mutate", async () => {
+  for (const read_only of [false, true]) {
+    const schema = await captureMakerSchema(makerTools(import.meta.dir, { read_only })) as {
+      json_schema: { schema: { anyOf: Array<{ properties: Record<string, unknown>; required: string[] }> } };
+    };
+    const option = schema.json_schema.schema.anyOf.find(({ properties }) =>
+      (properties.tool as { const: string } | undefined)?.const === "run_code");
+    expect(option).toMatchObject({
+      properties: {
+        action: { const: "tool_call" },
+        arguments: { properties: { code: { type: "string" } }, required: ["code"] },
+      },
+      required: ["action", "tool", "arguments"],
+    });
+    expect(Object.hasOwn(option!.properties, "findings")).toBe(!read_only);
+  }
+});
+
+test("a plain write_file approval extends the segment live deadline with code mode off", async () => {
+  const projectRoot = await mkdtemp(path.join(tmpdir(), "jarvis-segment-approval-"));
+  try {
+    let clock = 1_000_000;
+    const deadline = clock + 5_000;
+    const budget = createTurnBudget("full_execution", "medium", clock);
+    capWorkSegmentBudget(budget, deadline);
+    const approval = createWorkSegmentApproval(budget, deadline, () => clock);
+    let approvals = 0;
+    const tools = makerTools(projectRoot, {
+      codeMode: false,
+      chat_authority: true,
+      requestApproval: approval.wrapApproval(async ({ name }) => {
+        approvals++;
+        expect(name).toBe("write_file");
+        clock += 8_000;
+        expect(approval.liveDeadlineAt()).toBe(deadline + 8_000);
+        return true;
+      }),
+    });
+    expect(approval.liveDeadlineAt()).toBe(deadline);
+    expect(tools.some(({ definition }) => definition.name === "run_code")).toBe(false);
+    clock += 100;
+    const result = await tools.find(({ definition }) => definition.name === "write_file")!
+      .execute({ path: "approved.txt", content: "ok" });
+    expect(result.ok, result.output).toBe(true);
+    expect(approvals).toBe(1);
+    expect(approval.liveDeadlineAt()).toBe(deadline + 8_000);
+    expect(budget.deadlineAt).toBe(deadline + 8_000);
+    expect(await readFile(path.join(projectRoot, "approved.txt"), "utf8")).toBe("ok");
+  } finally {
+    await rm(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("a denied maker run_code write stops the script before either later write", async () => {
+  const projectRoot = await mkdtemp(path.join(tmpdir(), "jarvis-maker-denied-code-"));
+  const approvals: unknown[] = [];
+  try {
+    const tools = makerTools(projectRoot, {
+      chat_authority: true,
+      requestApproval: async ({ arguments: args }) => {
+        approvals.push(args.path);
+        return approvals.length > 1;
+      },
+    });
+    const result = await tools.find(({ definition }) => definition.name === "run_code")!.execute({ code: `
+      try { ws.write("first.txt", "first"); }
+      catch (error) { ws.write("second.txt", "second"); }
+      ws.write("third.txt", "third");
+    ` });
+    expect(result).toMatchObject({ ok: false, errorCode: "approval_rejected", changed: false });
+    expect(JSON.parse(result.output)).toMatchObject({
+      stopped_at: 1,
+      error: expect.stringMatching(/^WsError: write_file:.*rejected by the user/),
+      calls: [{ tool: "write_file", path: "first.txt", ok: false }],
+    });
+    expect(approvals).toEqual(["first.txt"]);
+    for (const file of ["first.txt", "second.txt", "third.txt"]) {
+      expect(await Bun.file(path.join(projectRoot, file)).exists()).toBe(false);
+    }
+  } finally {
+    await rm(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("a later successful maker write clears a caught write's error code", async () => {
+  const projectRoot = await mkdtemp(path.join(tmpdir(), "jarvis-maker-recovered-write-"));
+  try {
+    const tools = makerTools(projectRoot);
+    const result = await tools.find(({ definition }) => definition.name === "run_code")!.execute({ code: `
+      try { ws.edit("missing.txt", "old", "new"); } catch (error) {}
+      ws.write("saved.txt", "ok");
+    ` });
+    expect(result).toMatchObject({ ok: true, changed: true, path: "saved.txt" });
+    expect(JSON.parse(result.output).calls).toEqual([
+      { tool: "edit_file", path: "missing.txt", ok: false },
+      { tool: "write_file", path: "saved.txt", ok: true },
+    ]);
+    expect(result).not.toHaveProperty("errorCode");
+    expect(await readFile(path.join(projectRoot, "saved.txt"), "utf8")).toBe("ok");
+  } finally {
+    await rm(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("a maker run_code without a live deadline expires ten minutes after the maker starts", async () => {
+  const startedAt = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(startedAt);
+  try {
+    const tools = makerTools(import.meta.dir);
+    const runCode = tools.find(({ definition }) => definition.name === "run_code")!;
+    clock.mockReturnValue(startedAt + 600_000);
+    const result = await runCode.execute({ code: "42" });
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain("exceeded the wall deadline");
+  } finally {
+    clock.mockRestore();
+  }
+});
 
 test("a maker run_code write asks approval and records the write intent exactly like write_file", async () => {
   const projectRoot = await mkdtemp(path.join(tmpdir(), "jarvis-maker-code-mode-"));
@@ -83,10 +237,17 @@ test("a scratch probe path written from run_code is refused", async () => {
     const runCode = tools.find(({ definition }) => definition.name === "run_code");
     expect(runCode).toBeDefined();
     expect(runCode!.definition.description).toContain("ws.check()");
-    const result = await runCode!.execute({ code: 'ws.write("_probe.ts", "probe")' });
+    const result = await runCode!.execute({
+      code: 'try { ws.write("_probe.ts", "probe"); } catch {} ws.write("later.txt", "no");',
+    });
     expect(result.ok).toBe(false);
     expect(result.output).toContain("Scratch probe files are not part of the project");
+    expect(JSON.parse(result.output)).toMatchObject({
+      stopped_at: 1,
+      calls: [{ tool: "write_file", path: "_probe.ts", ok: false }],
+    });
     expect(await Bun.file(path.join(projectRoot, "_probe.ts")).exists()).toBe(false);
+    expect(await Bun.file(path.join(projectRoot, "later.txt")).exists()).toBe(false);
   } finally {
     await rm(projectRoot, { recursive: true, force: true });
   }

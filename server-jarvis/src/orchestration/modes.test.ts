@@ -290,11 +290,25 @@ describe("getToolsForMode — modeId handling", () => {
     // Compare against the executor's declared filter (minus ordering) — the
     // filter is the contract, the toolbox is the source pool, and the
     // intersection is what the executor actually sees.
-    expect(names).toEqual([...BUILTIN_MODES.executor.tools_filter].sort());
+    const filter = BUILTIN_MODES.executor.tools_filter;
+    expect(names).toEqual(FULL_TOOLBOX.map((t) => t.function.name).filter((name) => filter.includes(name)).sort());
+  });
+
+  test("the executor filter includes run_code", () => {
+    expect(BUILTIN_MODES.executor.tools_filter).toContain("run_code");
   });
 });
 
 describe("getToolsForMode — profile=read_only least-authority cap", () => {
+  test("a tool outside the vetted allowlist cannot opt itself into read_only", () => {
+    const selfDeclared: ToolDefinition = {
+      ...tool("web_fetch"),
+      capability: { class: "network", read_only_profile: true },
+    };
+    expect(getToolsForMode("executor", [selfDeclared], "full")).toEqual([selfDeclared]);
+    expect(getToolsForMode("executor", [selfDeclared], "read_only")).toEqual([]);
+  });
+
   test("executor under read_only loses every mutating tool, keeps only READ_ONLY_TOOLS", () => {
     // This is the workspace_read safety fence. The executor's full filter
     // would grant write_file/edit_file/apply_patch/bash/web_*/agent; the

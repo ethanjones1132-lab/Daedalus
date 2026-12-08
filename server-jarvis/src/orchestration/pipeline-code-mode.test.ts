@@ -82,6 +82,66 @@ test("selector code mode is default-off and can be switched for one run", () => 
   expect(resolveSelectorFlags({ codeMode: true }).codeMode).toBe(true);
 });
 
+test("Direct run_code uses registered ws tools outside the executor filter", async () => {
+  const config = defaultConfig();
+  const runtime = createToolRuntime();
+  const ctx = makeExecutionContext("chat", config);
+  runtime.register({
+    type: "function",
+    function: { name: "run_sensors", description: "Run a check", parameters: {
+      type: "object", properties: {}, required: [],
+    } },
+  }, async () => "check ran");
+
+  const previous = process.env.JARVIS_CODE_MODE;
+  process.env.JARVIS_CODE_MODE = "1";
+  try { registerChatRunCode(runtime, ctx); }
+  finally {
+    if (previous === undefined) delete process.env.JARVIS_CODE_MODE;
+    else process.env.JARVIS_CODE_MODE = previous;
+  }
+  const result = await runtime.execute({
+    id: "direct-check", name: "run_code", arguments: { code: "ws.check()" },
+  }, ctx);
+  expect(result.is_error, result.output).toBe(false);
+  expect(JSON.parse(result.output)).toMatchObject({ value: "check ran", calls: [{ tool: "run_sensors", ok: true }] });
+});
+
+test("Direct run_code aborts on write policy refusal even if the script catches it", async () => {
+  const config = defaultConfig();
+  const runtime = createToolRuntime();
+  const ctx = makeExecutionContext("chat", config);
+  let writes = 0;
+  runtime.register({
+    type: "function",
+    requires_approval: true,
+    function: { name: "write_file", description: "Write a file", parameters: {
+      type: "object", properties: {}, required: [],
+    } },
+  }, async () => { writes++; return "wrote file"; });
+  let approvals = 0;
+  ctx.requestApproval = async () => ++approvals > 1;
+  const previous = process.env.JARVIS_CODE_MODE;
+  process.env.JARVIS_CODE_MODE = "1";
+  try { registerChatRunCode(runtime, ctx); }
+  finally {
+    if (previous === undefined) delete process.env.JARVIS_CODE_MODE;
+    else process.env.JARVIS_CODE_MODE = previous;
+  }
+  const result = await runtime.execute({
+    id: "direct-denied", name: "run_code",
+    arguments: { code: 'try { ws.write("first.txt", "no"); } catch {} ws.write("second.txt", "no");' },
+  }, ctx);
+  expect(result.is_error).toBe(true);
+  expect(JSON.parse(result.output)).toMatchObject({
+    stopped_at: 1,
+    error: expect.stringMatching(/^WsError: write_file:/),
+    calls: [{ tool: "write_file", path: "first.txt", ok: false }],
+  });
+  expect(approvals).toBe(1);
+  expect(writes).toBe(0);
+});
+
 test("getToolsForMode read-only modes include run_code only in its read-only form", () => {
   const options = {
     invoke: async () => ({ ok: true, output: "" }),

@@ -1,6 +1,25 @@
 import type { HelperSummary } from "./helper-types";
 
-export type ToolInvoker = (name: string, args: Record<string, unknown>) => Promise<{ ok: boolean; output: string }>;
+export type ToolInvoker = (name: string, args: Record<string, unknown>) => Promise<{
+  ok: boolean;
+  output: string;
+  /** An authority refusal must stop the script before another host call. */
+  abortScript?: boolean;
+}>;
+
+export function isCodeModePolicyRefusal(errorCode: string | undefined): boolean {
+  switch (errorCode) {
+    case "approval_required":
+    case "approval_rejected":
+    case "approval_unavailable":
+    case "policy_denied":
+    case "workspace_escape_denied":
+    case "non_fixture_write_denied":
+      return true;
+    default:
+      return false;
+  }
+}
 
 const methods = {
   read: { tool: "read_file", signature: "path, { offset?, limit? }?", args: "(path, { offset, limit } = {}) => ({ path, offset, limit })" },

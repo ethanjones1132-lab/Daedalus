@@ -1,12 +1,13 @@
 import type { OutlineEntry } from "../harness/file-outline";
 import type { ToolDefinition } from "../tool-types";
 import type { HelperLibrary } from "./helper-types";
-import { runSandboxedScript } from "./sandbox";
+import { runSandboxedScript, SandboxHostStop } from "./sandbox";
 import { buildWsPrelude, CODE_MODE_TOOLS, describeWsMethods, hasMutatingWsMethod, type ToolInvoker } from "./ws-api";
 
 export type { ToolInvoker } from "./ws-api";
 
 const DEFAULT_OUTPUT_MAX_CHARS = 6_000;
+const DEFAULT_WALL_MS = 600_000;
 const ERROR_MAX_CHARS = 1_000;
 const ERROR_PREFIX_CHARS = 200;
 const PATH_MAX_CHARS = 200;
@@ -18,7 +19,7 @@ export interface RunCodeOptions {
   available: ReadonlySet<string>;
   outline?: (path: string) => OutlineEntry[];
   helpers?: HelperLibrary;
-  wallDeadlineAt: () => number;
+  wallDeadlineAt?: () => number;
   outputMaxChars?: number;
 }
 
@@ -144,6 +145,8 @@ export function createRunCodeTool(options: RunCodeOptions): {
   execute(args: Record<string, unknown>): Promise<{ ok: boolean; output: string }>;
 } {
   const available = new Set(CODE_MODE_TOOLS.filter((tool) => options.available.has(tool)));
+  const defaultDeadlineAt = Date.now() + DEFAULT_WALL_MS;
+  const wallDeadlineAt = options.wallDeadlineAt ?? (() => defaultDeadlineAt);
   const outline = options.outline;
   if (outline) available.add("outline");
   const mutating = hasMutatingWsMethod(available);
@@ -193,14 +196,16 @@ export function createRunCodeTool(options: RunCodeOptions): {
             record.ok = true;
             return { ok: true, value };
           }
-          const { ok, output } = await options.invoke(tool, args);
+          const { ok, output, abortScript } = await options.invoke(tool, args);
           record.ok = ok;
-          return ok ? { ok: true, value: output } : fail(output);
+          if (ok) return { ok: true, value: output };
+          const failure = fail(output);
+          return abortScript ? new SandboxHostStop(`WsError: ${failure.message}`, index) : failure;
         } catch (error) {
           return fail(error instanceof Error ? error.message : String(error));
         }
       }, {
-        wall_deadline_at: options.wallDeadlineAt,
+        wall_deadline_at: wallDeadlineAt,
         prelude: buildWsPrelude(available, options.helpers?.list() ?? []),
         tag_guest_errors: true,
       });
