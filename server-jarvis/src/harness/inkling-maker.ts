@@ -882,7 +882,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
             ok: false, errorCode: "timeout",
             failureDetail: `llama.cpp request timed out: ${boundedDetail(error)}`,
           };
-        } else throw error;
+        } else {
+          return { ok: false, errorCode: "network_error", failureDetail: boundedDetail(error) };
+        }
       }
       const headerStopCause = requestStopCause?.() ?? (workWindowClosed() || requestDeadlineExpired?.() ? "segment_budget" : undefined);
       if (headerStopCause) {

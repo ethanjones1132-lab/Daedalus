@@ -574,6 +574,18 @@ describe("Inkling maker tool loop", () => {
     });
   });
 
+  test("returns network_error when fetch rejects with a plain TypeError", async () => {
+    const model = "worker-fetch-network-error";
+    const maker = fakeMaker([], [], () => new TypeError("fetch failed"), model);
+
+    await expect(maker.run()).resolves.toEqual({
+      ok: false, errorCode: "network_error", failureDetail: "fetch failed",
+    });
+    expect(inferenceMetricsSnapshot().recent_attempts).toContainEqual(expect.objectContaining({
+      stage: "worker", model, outcome: "network_error",
+    }));
+  });
+
   test("rethrows malformed SSE and records a degenerate stream", async () => {
     const model = "worker-malformed-sse";
     const maker = fakeMaker([], [], () => new Response("data: {invalid json}\n\n", {
