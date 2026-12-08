@@ -702,5 +702,6 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
     ...(lastRoundFocused ? { focused: true } : {}),
     ...(skippedSensors ? { skipped_sensors: true } : {}),
     ...(writeBlock ? { write_block: writeBlock } : {}),
+    ...(makerFailure ? { maker_failure: makerFailure } : {}),
   };
 }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -7,11 +7,130 @@ import { SERVER_PORT } from "./server-guards";
 import { defaultConfig } from "./config";
 import { createToolRuntime, makeExecutionContext } from "./tool-runtime";
 import { registerWebBundle } from "./web-bundle";
+import { contentSha256 } from "./orchestration/content-fingerprint";
 
 // Real owned Bun children, with a deterministic loopback HTTP fixture in place
 // of a model. This proves dispatch/attribution, not model quality or latency.
 const alias = "direct-route-live-fixture";
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test("Direct redirects a stalled work request and reports the latest confirmed write on cut-off", async () => {
+  const root = mkdtempSync(join(import.meta.dir, ".direct-recovery-"));
+  const workspace = join(root, "workspace");
+  const requests: Array<Array<{ role: string; content: string | null }>> = [];
+  const redirect = "You have already seen this. Still missing: the change you were asked to make. Make the change now, or finish with the exact blocker.";
+  const readCss = { content: '<tool_call>{"name":"read_file","arguments":{"path":"style.css"}}</tool_call>' };
+  const answer = { content: "Finished the scripted turn." };
+  const write = (path: string, content: string) => ({
+    content: `<tool_call>${JSON.stringify({ name: "write_file", arguments: { path, content } })}</tool_call>`,
+  });
+  type Step = { content: string; finishReason?: "length" };
+  let script: Step[] = [];
+  const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    if (new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: alias }] });
+    if (req.method !== "POST") return Response.json({ status: "ok" });
+    const body = await req.json() as { messages: typeof requests[number] };
+    requests.push(body.messages);
+    const step = script.shift();
+    if (!step) return new Response("Unexpected model request", { status: 500 });
+    return new Response([
+      { choices: [{ delta: { content: step.content }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: step.finishReason ?? "stop" }] },
+    ].map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n",
+    { headers: { "Content-Type": "text/event-stream" } });
+  } });
+  const base = `http://127.0.0.1:${SERVER_PORT}`;
+  const token = crypto.randomUUID();
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, "style.css"), "body { color: red; }\n");
+    writeFileSync(join(root, "config.json"), JSON.stringify({
+      active_backend: "llama_cpp", jarvis_path: workspace,
+      llama_cpp: { base_url: `http://127.0.0.1:${model.port}/v1`, model: alias },
+      claude_cli: { enabled: false }, tools: { enabled: true },
+      orchestrator: { enabled: false, allow_cloud_helpers: false },
+    }));
+    child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "index.ts")], {
+      cwd: resolve(import.meta.dir, ".."), stdin: "ignore", stdout: "ignore", stderr: "pipe", windowsHide: true,
+      env: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "",
+        USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root, TEMP: root, TMP: root,
+        NODE_ENV: "test", JARVIS_TEST_STATE_ROOT: root, JARVIS_SERVER_HOST: "127.0.0.1", JARVIS_SERVER_TOKEN: token },
+    });
+    const errors = new Response(child.stderr).text();
+    let ready = false;
+    for (let tries = 0; tries < 120; tries++) {
+      if (child.exitCode !== null) throw new Error(`Owned Bun exited: ${await errors}`);
+      const health = await fetch(`${base}/health`, { headers, signal: AbortSignal.timeout(500) }).catch(() => undefined);
+      if (health?.ok && (await health.json() as { ok?: boolean }).ok) { ready = true; break; }
+      await pause(50);
+    }
+    expect(ready).toBe(true);
+
+    const chat = async (message: string, steps: Step[]) => {
+      script = steps;
+      const before = requests.length;
+      const response = await fetch(`${base}/chat/stream`, {
+        method: "POST", headers: { ...headers, "X-Jarvis-Approval-UI": "1" },
+        body: JSON.stringify({ message, session_id: crypto.randomUUID(), history: [] }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      expect(response.status).toBe(200);
+      const frames: Array<{ type: string; name?: string; call_id?: string; is_error?: boolean }> = [];
+      let pending = "";
+      for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
+        pending += chunk;
+        const lines = pending.split("\n");
+        pending = lines.pop()!;
+        for (const line of lines) {
+          if (!line.startsWith("data: {")) continue;
+          const frame = JSON.parse(line.slice(6)) as typeof frames[number];
+          frames.push(frame);
+          if (frame.type === "tool_approval_request") {
+            const decision = await fetch(`${base}/tool/decision`, {
+              method: "POST", headers, body: JSON.stringify({ call_id: frame.call_id, approved: true }),
+            });
+            expect(await decision.json()).toMatchObject({ ok: true });
+          }
+        }
+      }
+      expect(script).toHaveLength(0);
+      expect(frames).toContainEqual(expect.objectContaining({ type: "result", subtype: "success" }));
+      return { frames, messages: requests.slice(before) };
+    };
+    const redirects = (messages: typeof requests[number]) =>
+      messages.filter(({ content }) => content?.includes("You have already seen this."));
+    const reads = [readCss, readCss, readCss, readCss];
+    const question = await chat("What color does style.css set?", [...reads, answer]);
+    expect(question.frames.filter(({ type, name, is_error }) => type === "tool_result" && name === "read_file" && !is_error)).toHaveLength(4);
+    expect(question.messages.flatMap(redirects)).toHaveLength(0);
+
+    const work = await chat("Write engine.txt with the result.", [...reads, answer]);
+    expect(work.frames.filter(({ type, name, is_error }) => type === "tool_result" && name === "read_file" && !is_error)).toHaveLength(4);
+    expect(work.messages.slice(0, 3).flatMap(redirects)).toHaveLength(0);
+    expect(redirects(work.messages[3]!)).toEqual([expect.objectContaining({
+      role: "user", content: expect.stringContaining(redirect),
+    })]);
+    expect(redirects(work.messages[3]!)[0]?.content).toContain("Tool result (success) for read_file");
+    expect(redirects(work.messages[4]!)).toHaveLength(1);
+
+    const withWrites = await chat("Write engine.txt with the result.", [
+      write("engine.txt", "first"), write("notes.txt", "notes"), write("engine.txt", "latest"), ...reads,
+      { content: '<tool_call>{"name":"write_file","arguments":', finishReason: "length" }, answer,
+    ]);
+    expect(readFileSync(join(workspace, "engine.txt"), "utf8")).toBe("latest");
+    expect(withWrites.messages.flatMap(redirects)).toHaveLength(0);
+    expect(withWrites.messages.at(-1)?.at(-1)?.content).toContain(
+      `Last confirmed effect: engine.txt + ${contentSha256("latest").slice(0, 8)}.`,
+    );
+  } finally {
+    if (child && child.exitCode === null) { child.kill(); await child.exited; }
+    model.stop(true);
+    if (dirname(resolve(root)) !== resolve(import.meta.dir) || !basename(root).startsWith(".direct-recovery-")) throw new Error("unexpected test directory");
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test("isolated real Bun turns disclose Direct success/failure/cancellation and Orchestrated answers", async () => {
   let behavior = "success";

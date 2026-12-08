@@ -836,7 +836,12 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     return batch;
   };
 
-  const runMaker: HarnessControllerInput["runMaker"] = async ({ manifest, round, signal, briefValues, instructions, stateCard, continueConversation, conversation, read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled, resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle, workDeadlineAt }) => {
+  const runMaker: HarnessControllerInput["runMaker"] = async ({
+    manifest, round, signal, briefValues, instructions, stateCard, continueConversation, conversation,
+    read_only, audit, budget_left, requestApproval, chat_authority, onFileEvidence, onWriteIntent, onWriteSettled,
+    resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle,
+    workDeadlineAt, lastConfirmedEffect, alreadySeen, openRequirements,
+  }) => {
     const readOnly = read_only === true;
     const local = localMakerFor(manifest, signal);
     const batch = latestChecks.get(manifest);
@@ -860,7 +865,11 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
       const profile = chat_authority && stableCache !== false ? stableMakerProfile(config.llama_cpp.model) : undefined;
       const turn = await runInklingMaker({
         backend: config.llama_cpp, prompt, round, signal,
-        ...(continueConversation ? { continueConversation: true, conversation, stateCard, conversationPrompt } : {}),
+        ...(continueConversation ? { continueConversation: true, stateCard, conversationPrompt } : {}),
+        ...(conversation ? { conversation } : {}),
+        ...(lastConfirmedEffect ? { lastConfirmedEffect } : {}),
+        ...(alreadySeen ? { alreadySeen } : {}),
+        ...(openRequirements ? { openRequirements } : {}),
         ...(onActivity ? { onActivity } : {}),
         ...(onModelOutput ? { onModelOutput } : {}),
         ...(browserWriteFeedback ? { browserWriteFeedback } : {}),

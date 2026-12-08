@@ -25,6 +25,8 @@ export interface FailedAttempt {
   tool: string;
   path: string | null;
   reason: string;
+  /** Most recent reported token count for this failure. */
+  tokens?: number;
   count: number;
   boundary: string;
 }
@@ -225,11 +227,14 @@ export function recordWrite(ledger: WorkLedger, input: LedgerFileInput): WorkLed
   return next;
 }
 
-export function recordFailedAttempt(ledger: WorkLedger, input: { tool: string; path: string | null; reason: string }): WorkLedger {
+export function recordFailedAttempt(ledger: WorkLedger, input: Omit<FailedAttempt, "count" | "boundary">): WorkLedger {
   const next = cloneLedger(ledger);
   const existing = next.failedAttempts.find((attempt) => attempt.tool === input.tool
     && attempt.path === input.path && attempt.reason === input.reason);
-  if (existing) existing.count += 1;
+  if (existing) {
+    existing.count += 1;
+    if (input.tokens !== undefined) existing.tokens = input.tokens;
+  }
   else next.failedAttempts.push({ ...input, count: 1, boundary: boundaryLabel(ledger) });
   return next;
 }

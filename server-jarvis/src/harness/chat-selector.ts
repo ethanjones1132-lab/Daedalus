@@ -175,6 +175,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   };
   const reserve = input.finalizationReserveMs;
   try {
+    if (ledger.requirements.length === 0) await updateLedgerRequirements(undefined);
     const selected = await runSelectorLoop({
     request: input.message,
     readOnly,
@@ -356,9 +357,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               ledger = recordFailedAttempt(ledger, {
                 tool: event.tool,
                 path: event.path ?? null,
-                reason: event.reason === "generation cut off" && event.output_tokens !== undefined
-                  ? `generation cut off at ${event.output_tokens} tokens`
-                  : event.reason,
+                reason: event.reason,
+                ...(event.tokens !== undefined ? { tokens: event.tokens } : {}),
               });
             }
           },
@@ -587,6 +587,7 @@ function recordMakerActivity(journal: TurnJournal | undefined, event: HarnessMak
   } else if (event.type === "failed_attempt") {
     payload.tool = event.tool;
     payload.reason = event.reason;
+    if (event.tokens !== undefined) payload.tokens = event.tokens;
     if (event.path) payload.path = event.path;
   } else if (event.type === "usage") {
     payload.requestKey = `${attachment}:${event.round}:${event.request}`;

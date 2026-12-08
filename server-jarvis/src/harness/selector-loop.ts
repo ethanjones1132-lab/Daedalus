@@ -300,6 +300,11 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       if (input.signal.aborted || now() >= deadline()) continue;
       if (decision.ok) return delivered();
       updateState((ledger) => setRefusal(ledger, decision.refusal));
+      if (evidence.maker_failure?.errorCode === "generation_cut_off") {
+        const code = evidence.maker_failure.errorCode;
+        const detail = evidence.maker_failure.failureDetail ?? decision.refusal;
+        return finish("partial", finalText(input, deliverables, paths, sensors, detail, code, lastReport), code);
+      }
       if (automaticRecovery && paths.length === 0) {
         const open = deliverables.filter((item) => item.status === "open").map((item) => item.text);
         const blocker = open.length > 0 ? open.join("; ") : lastReport || decision.refusal;

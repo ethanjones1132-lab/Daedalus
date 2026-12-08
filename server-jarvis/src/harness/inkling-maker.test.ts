@@ -692,7 +692,7 @@ describe("Inkling maker tool loop", () => {
       "Your last reply was cut off before a valid action. Last confirmed effect: engine.js + abcdef01. No tool was run and no file changed. Make one smaller, independently valid edit now.",
     );
     expect(activities.find((event) => event.type === "failed_attempt")).toMatchObject({
-      tool: "write_file", reason: "generation cut off", output_tokens: 777,
+      tool: "write_file", reason: "generation cut off", tokens: 777,
     });
   });
 

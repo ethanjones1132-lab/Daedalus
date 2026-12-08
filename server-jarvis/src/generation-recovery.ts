@@ -12,11 +12,13 @@ export function toolArgumentsComplete(text: string): boolean {
 /** A length-limited generation does not apply a partial tool call. One smaller edit is allowed, then the turn settles. */
 export function lengthLimitRecovery(input: {
   argumentsText: string;
-  verifiedPaths: string[];
+  lastConfirmedEffect?: { path: string; sha256: string };
   used: boolean;
 }): { retry: boolean; message: string } {
+  const effect = input.lastConfirmedEffect;
+  const confirmed = effect ? `${effect.path} + ${effect.sha256.slice(0, 8)}` : "none";
   const message = [
-    `Your last reply was cut off before a valid action. Last confirmed effect: ${input.verifiedPaths.at(-1) ?? "none"}.`,
+    `Your last reply was cut off before a valid action. Last confirmed effect: ${confirmed}.`,
     "No tool was run and no file changed.",
     "Make one smaller, independently valid edit now.",
   ].join(" ");

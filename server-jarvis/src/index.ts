@@ -91,7 +91,7 @@ import { createSelectorTranscript } from "./harness/selector-transcript";
 import {
   recoverUnfinishedWork, recordDispatchRoute, reportLedgerPersistenceFailure, resolveResumeLedger, saveLedger,
 } from "./harness/selector-checkpoints";
-import { isArtifactRequest, decideWorkspaceRoute } from "./harness/selector-gate";
+import { isArtifactRequest, isSelectorWork, decideWorkspaceRoute } from "./harness/selector-gate";
 import { requestSegmentReview } from "./harness/segment-review";
 import { createLedger } from "./harness/work-ledger";
 import { runWorkSession } from "./harness/work-session";
@@ -5709,7 +5709,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       let lengthRecoveryUsed = false;
       let inspectionRedirectUsed = false;
       let previousRequestRedundantInspection = false;
-      const verifiedWritePaths: string[] = [];
+      const workRequest = isArtifactRequest(message) || isSelectorWork(message);
       const seenReads: Array<{ path: string; start: number; end: number }> = [];
       const seenInspectionCalls = new Set<string>();
       const repeatedReadRange = (path: string, start: number, end: number): boolean => {
@@ -5722,7 +5722,8 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         const decision = repeatedInspectionRedirect({
           previousRequestRedundant: previousRequestRedundantInspection,
           currentRequestRedundant,
-          missing: [message.trim().replace(/\s+/g, " ").slice(0, 300) || "the requested change"],
+          missing: workRequest && !ctx.write_effects?.some((effect) => effect.changed)
+            ? ["the change you were asked to make"] : [],
           used: inspectionRedirectUsed,
         });
         previousRequestRedundantInspection = currentRequestRedundant;
@@ -6492,9 +6493,14 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               await emitVisibleText(turnText);
             }
             await completeReasoning();
+            const latestWrite = ctx.write_effects?.findLast((effect) => effect.changed && effect.after.sha256);
+            const sha256 = latestWrite?.after.sha256;
             const recovery = lengthLimitRecovery({
               argumentsText: activeToolCalls.map((call) => call?.arguments ?? "").join(""),
-              verifiedPaths: verifiedWritePaths,
+              ...(latestWrite && sha256 ? { lastConfirmedEffect: {
+                path: relative(activeWorkspacePath, latestWrite.path).replace(/\\/g, "/"),
+                sha256,
+              } } : {}),
               used: lengthRecoveryUsed,
             });
             if (recovery.retry) {
@@ -6907,10 +6913,6 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             let modelToolOutput = tc.function.name === "read_file" && !toolResult.is_error
               ? readFileContext(toolOutput, MAX_TOOL_RESULT_CHARS)
               : toolOutput;
-            if (!toolResult.is_error && (tc.function.name === "write_file" || tc.function.name === "edit_file")) {
-              const written = typeof parsedArgs.path === "string" ? parsedArgs.path : "";
-              if (written && !verifiedWritePaths.includes(written)) verifiedWritePaths.push(written);
-            }
             if (tc.function.name === "read_file" && !toolResult.is_error) {
               const numbers = [...toolOutput.matchAll(/^\s*(\d+)\s\|/gm)].map((match) => Number(match[1]));
               const readPath = typeof parsedArgs.path === "string" ? parsedArgs.path : "";

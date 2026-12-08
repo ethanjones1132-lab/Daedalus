@@ -89,7 +89,7 @@ export type HarnessMakerActivityEvent =
     tool: string;
     path?: string;
     reason: "generation cut off" | "invalid action";
-    output_tokens?: number;
+    tokens?: number;
   }
   | {
     type: "usage";
@@ -1257,7 +1257,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
           type: "failed_attempt", round, request: activityRequest.request,
           tool: cutOff ? partialToolName(choice?.message?.content) ?? "maker" : "maker",
           reason: cutOff ? "generation cut off" : "invalid action",
-          ...(cutOff ? { output_tokens: completion.usage?.completion_tokens ?? outputTokens } : {}),
+          ...(cutOff ? { tokens: completion.usage?.completion_tokens ?? outputTokens } : {}),
         });
         const boundedTruncationCorrection = !input.audit && cutOff && !truncatedActionCorrectionUsed;
         if (boundedTruncationCorrection) truncatedActionCorrectionUsed = true;
@@ -1427,10 +1427,9 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       if (redundantInspectionRequest && inspectionState.previousRequestRedundant && !inspectionState.redirectUsed) {
         const openRequirement = input.openRequirements?.().map((requirement) => requirement.trim()).find(Boolean);
         if (openRequirement) {
-          messages.push({
-            role: "user",
-            content: `You have already seen this. Still missing: ${openRequirement}. Make the change now, or finish with the exact blocker.`,
-          });
+          const redirect = `\n\nYou have already seen this. Still missing: ${openRequirement}. Make the change now, or finish with the exact blocker.`;
+          resultMessage.content += redirect;
+          if (duplicatePage) duplicatePage.fullContent += redirect;
           inspectionState.redirectUsed = true;
         }
       }

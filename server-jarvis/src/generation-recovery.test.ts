@@ -6,17 +6,17 @@ describe("oversized generation recovery", () => {
     expect(toolArgumentsComplete("{\"path\":\"tetris-remake/game.js\",\"content\":\"")).toBe(false);
     const first = lengthLimitRecovery({
       argumentsText: "{\"path\":\"tetris-remake/game.js\",\"content\":\"",
-      verifiedPaths: ["tetris-remake/index.html", "tetris-remake/style.css"],
+      lastConfirmedEffect: { path: "tetris-remake/style.css", sha256: "abcdef1234567890" },
       used: false,
     });
     expect(first.retry).toBe(true);
     expect(first.message).toContain("Your last reply was cut off before a valid action.");
-    expect(first.message).toContain("Last confirmed effect: tetris-remake/style.css.");
+    expect(first.message).toContain("Last confirmed effect: tetris-remake/style.css + abcdef12.");
     expect(first.message).toContain("No tool was run and no file changed.");
     expect(first.message).toContain("Make one smaller, independently valid edit now.");
     const second = lengthLimitRecovery({
       argumentsText: "{\"path\":\"tetris-remake/game.js\",\"content\":\"",
-      verifiedPaths: ["tetris-remake/index.html", "tetris-remake/style.css"],
+      lastConfirmedEffect: { path: "tetris-remake/style.css", sha256: "abcdef1234567890" },
       used: true,
     });
     expect(second.retry).toBe(false);
@@ -27,7 +27,6 @@ describe("oversized generation recovery", () => {
     expect(toolArgumentsComplete(args)).toBe(true);
     expect(lengthLimitRecovery({
       argumentsText: args,
-      verifiedPaths: [],
       used: false,
     }).retry).toBe(false);
   });

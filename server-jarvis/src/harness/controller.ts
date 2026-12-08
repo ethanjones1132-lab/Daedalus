@@ -31,6 +31,8 @@ export interface HarnessRunResult {
   skipped_sensors?: boolean;
   /** A chat write the turn cannot resolve. Sensors and another role do not run. */
   write_block?: WriteBlock;
+  /** The maker's failure details when the attachment stopped on a failed reply. */
+  maker_failure?: HarnessMakerFailure;
   /** Basenames successfully read during this attachment. */
   reads?: string[];
 }

@@ -93,6 +93,7 @@ describe("runWorkSession", () => {
       "completion_refused",
       "missing_deliverable",
       "attachment_abandoned",
+      "generation_cut_off",
       "selector_failed",
     ];
     for (const code of exits) {

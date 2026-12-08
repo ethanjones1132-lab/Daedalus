@@ -9,6 +9,7 @@ import { createTurnBudget, StopCauseError } from "../orchestration/turn-budget";
 import { SERVER_PORT } from "../server-guards";
 import type { HarnessSensorBatch } from "./controller";
 import { runEngine, type EngineInput } from "./engine";
+import { createHarnessExecution } from "./execution";
 import { parsePythonUnittest, getHarnessCommand } from "./commands";
 import { requestHarnessChoice, SELECTOR_SYSTEM } from "./selector-model";
 import { buildCheckPlan, type WorkspaceFiles } from "./selector-checks";
@@ -27,7 +28,7 @@ import { capWorkSegmentBudget, extendWorkSegmentBudget } from "./work-session-li
 
 const ROOT = "/workspace/project";
 
-test("a scripted two-segment build through the chat endpoint", async () => {
+test("the chat work session starts the next segment after an attachment ends on generation_cut_off", async () => {
   const fixtureRoot = await mkdtemp(path.join(import.meta.dir, ".work-session-live-"));
   const workspace = path.join(fixtureRoot, "workspace");
   const dbPath = path.join(fixtureRoot, "server-state.db");
@@ -48,6 +49,7 @@ test("a scripted two-segment build through the chat endpoint", async () => {
     const body = await request.json() as { stream?: boolean; response_format?: { json_schema?: { name?: string } } };
     const schema = body.response_format?.json_schema?.name;
     let reply: unknown;
+    let finishReason = "stop";
     if (schema === "harness_choice") reply = { choice: "worker" };
     else if (schema === "segment_review") {
       reviews += 1;
@@ -56,7 +58,9 @@ test("a scripted two-segment build through the chat endpoint", async () => {
     } else if (schema === "harness_maker_action") {
       if (reviews === 0) {
         unfinishedReplies += 1;
-        reply = { action: "finish", summary: "Open D1: reorder.txt still needs to be written." };
+        if (unfinishedReplies > 2) return new Response("A cut-off attachment should have ended the segment", { status: 500 });
+        reply = '{"action":"tool_call","tool":"write_file","arguments":';
+        finishReason = "length";
       } else {
         reply = makerSteps.shift();
       }
@@ -66,7 +70,7 @@ test("a scripted two-segment build through the chat endpoint", async () => {
     if (!body.stream) return Response.json({ choices: [{ message: { content: text }, finish_reason: "stop" }] });
     const chunks = [
       { choices: [{ delta: { content: text }, finish_reason: null }] },
-      { choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 10 } },
+      { choices: [{ delta: {}, finish_reason: finishReason }], usage: { prompt_tokens: 20, completion_tokens: 10 + unfinishedReplies } },
     ];
     return new Response(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n",
       { headers: { "Content-Type": "text/event-stream" } });
@@ -165,7 +169,7 @@ test("a scripted two-segment build through the chat endpoint", async () => {
       expect.objectContaining({ segment: starts[0]!.segment, next }),
     ]);
     expect(reviews).toBe(1);
-    expect(unfinishedReplies).toBeGreaterThan(0);
+    expect(unfinishedReplies).toBe(2);
     expect(artifactExistedAtReview).toBe(false);
     expect(makerSteps).toHaveLength(0);
     expect(await readFile(path.join(workspace, "reorder.txt"), "utf8")).toBe(content);
@@ -174,7 +178,11 @@ test("a scripted two-segment build through the chat endpoint", async () => {
     expect(frames.filter(frame => frame.type === "message_stop")).toHaveLength(1);
     const writes = db.query("SELECT segment FROM ledger_writes WHERE session_id = ? ORDER BY rowid");
     expect(writes.all(sessionId)).toEqual(starts.map(({ segment }) => ({ segment })));
-    expect(loadLedger(frames.find(frame => frame.type === "route_decision")!.work_id!, dbPath)?.terminalSubtype).toBe("success");
+    const ledger = loadLedger(frames.find(frame => frame.type === "route_decision")!.work_id!, dbPath);
+    expect(ledger?.terminalSubtype).toBe("success");
+    expect(ledger?.failedAttempts).toEqual([
+      expect.objectContaining({ tool: "write_file", reason: "generation cut off", tokens: 12, count: 2 }),
+    ]);
     expect(outcomes[0]).not.toHaveProperty("code");
     expect(outcomes[0]).not.toHaveProperty("reason");
     const metrics = await (await fetch(`${base}/health/inference`, { headers })).json() as { recent_attempts: unknown[] };
@@ -1053,12 +1061,72 @@ test("truncated generations and invalid actions are recorded as failed attempts"
 
   expect(requestCount).toBeGreaterThanOrEqual(3);
   expect(result.ledger?.failedAttempts).toContainEqual(expect.objectContaining({
-    tool: "maker", path: null, reason: expect.stringMatching(/^generation cut off at \d+ tokens$/), count: 1,
+    tool: "maker", path: null, reason: "generation cut off", tokens: 3072, count: 1,
   }));
   expect(result.ledger?.failedAttempts).toContainEqual(expect.objectContaining({
     tool: "maker", path: null, reason: "invalid action", count: 1,
   }));
 });
+
+test.each(["redundant reads", "cut-offs with a confirmed write"])(
+  "the selector forwards ledger callbacks through the execution boundary for %s",
+  async (scenario) => {
+    const workspace = await mkdtemp(path.join(import.meta.dir, ".selector-recovery-"));
+    const store = new HarnessStore({ dbPath: ":memory:" });
+    const config = defaultConfig(workspace);
+    config.tools.enabled = true;
+    const readCss = { action: "tool_call", tool: "read_file", arguments: { path: "style.css" } };
+    const write = (content: string) => ({ action: "tool_call", tool: "write_file", arguments: { path: "engine.txt", content } });
+    const readBack = { action: "tool_call", tool: "read_file", arguments: { path: "engine.txt" } };
+    const finish = { action: "finish", summary: "Done D1: Wrote and read back engine.txt." };
+    const steps = scenario === "redundant reads"
+      ? [readCss, readCss, readCss, readCss, write("ready"), readBack, finish]
+      : [write("first slice"), "length", write("ready"), "length", readBack, finish];
+    const requests: Array<Array<{ role: string; content: string }>> = [];
+    const unexpected = () => { throw new Error("Unexpected model call"); };
+    const execution = createHarnessExecution({
+      store, agents: [], getConfig: () => config, runMakerTurn: unexpected, callModel: unexpected,
+      makerDelegate: { config: unexpected, isAvailable: unexpected },
+      requestMaker: async (_url, init) => {
+        if (init.method === "GET") return Response.json({ n_ctx: 32_768 });
+        requests.push(JSON.parse(String(init.body)).messages);
+        const step = steps.shift();
+        if (!step) return new Response("Script exhausted", { status: 500 });
+        return Response.json({ choices: [step === "length"
+          ? { finish_reason: "length", message: { content: '{"action":"tool_call","tool":"write_file","arguments":' } }
+          : { finish_reason: "stop", message: { content: JSON.stringify(step) } }] });
+      },
+    });
+    try {
+      await writeFile(path.join(workspace, "style.css"), "body { color: red; }\n");
+      const result = await runChatHarnessSelector({
+        workspace, message: "Write engine.txt with the result.",
+        baseUrl: "http://127.0.0.1:1/v1", model: "fixture", deadlineAt: Date.now() + 120_000,
+        signal: new AbortController().signal, runMaker: execution.runMaker, sensors: execution.sensors,
+        requestApproval: async () => true,
+        fetch: (async () => Response.json({ choices: [{ message: { content: '{"choice":"worker"}' } }] })) as typeof fetch,
+      });
+      if (scenario === "redundant reads") {
+        const redirect = "You have already seen this. Still missing: Deliver and verify engine.txt. Make the change now, or finish with the exact blocker.";
+        expect(requests[2]?.some(({ content }) => content.includes(redirect))).toBe(false);
+        const resultMessage = requests[3]?.at(-1);
+        expect(resultMessage?.role).toBe("user");
+        expect(resultMessage?.content).toContain(redirect);
+        expect(resultMessage?.content).toContain('{"tool_result":"read_file"');
+        expect(requests[3]?.at(-2)?.role).toBe("assistant");
+        expect(requests[4]?.filter(({ content }) => content.includes(redirect))).toHaveLength(1);
+      } else {
+        expect(requests[2]?.at(-1)?.content).toContain(`Last confirmed effect: engine.txt + ${fingerprintBytes("first slice", "engine.txt").sha256!.slice(0, 8)}.`);
+        expect(result.code).not.toBe("generation_cut_off");
+      }
+      expect(steps).toHaveLength(0);
+      expect(result.subtype).toBe("success");
+      expect(await readFile(path.join(workspace, "engine.txt"), "utf8")).toBe("ready");
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  },
+);
 
 test("a slow approval that crosses the snapshot deadline still delivers the edit", async () => {
   let clock = 0;
