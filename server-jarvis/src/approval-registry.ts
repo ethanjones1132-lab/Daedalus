@@ -138,10 +138,16 @@ export interface ApprovalRequestDetails {
   signal?: AbortSignal;
 }
 
+/** How an approval request settled. Only `user` is an actual decision. */
+export interface ApprovalOutcome {
+  approved: boolean;
+  reason: "user" | "timeout" | "aborted";
+}
+
 interface PendingApproval {
   /** Durable audit row this pending entry settles. */
   audit_id: string;
-  resolve: (approved: boolean) => void;
+  resolve: (outcome: ApprovalOutcome) => void;
   timer: ReturnType<typeof setTimeout>;
   cleanup: () => void;
 }
@@ -159,6 +165,11 @@ export interface ApprovalRegistry {
    * Auto-resolves to `false` if no decision arrives within `timeoutMs`.
    */
   request(details: ApprovalRequestDetails, timeoutMs?: number): Promise<boolean>;
+  /**
+   * Same as `request`, but reports how the request settled so a timeout can be
+   * re-asked and an abort can be treated as cancellation rather than rejection.
+   */
+  requestWithReason(details: ApprovalRequestDetails, timeoutMs?: number): Promise<ApprovalOutcome>;
   /**
    * Resolve a pending approval. Returns `true` if a matching pending request
    * existed (and was resolved), `false` otherwise.
@@ -190,13 +201,13 @@ export function createApprovalRegistry(opts: ApprovalRegistryOptions = {}): Appr
     return `${callId}#${generation}`;
   }
 
-  function settle(callId: string, approved: boolean): boolean {
+  function settle(callId: string, outcome: ApprovalOutcome): boolean {
     const entry = pending.get(callId);
     if (!entry) return false;
     clearTimeout(entry.timer);
     entry.cleanup();
     pending.delete(callId);
-    entry.resolve(approved);
+    entry.resolve(outcome);
     return true;
   }
 
@@ -204,53 +215,62 @@ export function createApprovalRegistry(opts: ApprovalRegistryOptions = {}): Appr
     return new Date(Date.now() + timeoutMs).toISOString();
   }
 
-  return {
-    request(details: ApprovalRequestDetails, timeoutMs: number = defaultTimeoutMs): Promise<boolean> {
-      if (pending.has(details.call_id)) {
-        // Re-requesting a still-pending call id is not expected. Keep it a
-        // rejection rather than swallowing it: `execute()` owns the error
-        // envelope that tells the model approval was unavailable.
-        return Promise.reject(new Error(`Approval already pending for ${details.call_id}`));
-      }
-      // Storage failures (including a PRIMARY KEY conflict) also propagate as
-      // throws; `execute()` converts them into an `approval_unavailable`
-      // ToolResult so the turn continues instead of aborting.
-      const auditId = auditKeyFor(details.call_id);
-      store.create({
-        request_id: auditId,
-        tool_name: details.tool_name,
-        arguments: details.arguments,
-        policy_source: details.policy_source,
-        session_id: details.session_id,
-        surface: details.surface,
-        expires_at: expiresAt(timeoutMs),
-      });
-      auditIds.set(details.call_id, auditId);
-      if (details.signal?.aborted) {
+  function requestWithReason(
+    details: ApprovalRequestDetails,
+    timeoutMs: number = defaultTimeoutMs,
+  ): Promise<ApprovalOutcome> {
+    if (pending.has(details.call_id)) {
+      // Re-requesting a still-pending call id is not expected. Keep it a
+      // rejection rather than swallowing it: `execute()` owns the error
+      // envelope that tells the model approval was unavailable.
+      return Promise.reject(new Error(`Approval already pending for ${details.call_id}`));
+    }
+    // Storage failures (including a PRIMARY KEY conflict) also propagate as
+    // throws; `execute()` converts them into an `approval_unavailable`
+    // ToolResult so the turn continues instead of aborting.
+    const auditId = auditKeyFor(details.call_id);
+    store.create({
+      request_id: auditId,
+      tool_name: details.tool_name,
+      arguments: details.arguments,
+      policy_source: details.policy_source,
+      session_id: details.session_id,
+      surface: details.surface,
+      expires_at: expiresAt(timeoutMs),
+    });
+    auditIds.set(details.call_id, auditId);
+    if (details.signal?.aborted) {
+      store.resolve(auditId, "expired");
+      return Promise.resolve({ approved: false, reason: "aborted" });
+    }
+    return new Promise<ApprovalOutcome>((resolve) => {
+      const timer = setTimeout(() => {
         store.resolve(auditId, "expired");
-        return Promise.resolve(false);
-      }
-      return new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => {
+        settle(details.call_id, { approved: false, reason: "timeout" });
+      }, timeoutMs);
+      const cleanupSignal = details.signal
+        ? registerAbortHandler(details.signal, () => {
           store.resolve(auditId, "expired");
-          settle(details.call_id, false);
-        }, timeoutMs);
-        const cleanupSignal = details.signal
-          ? registerAbortHandler(details.signal, () => {
-            store.resolve(auditId, "expired");
-            settle(details.call_id, false);
-          })
-          : () => {};
-        pending.set(details.call_id, { audit_id: auditId, resolve, timer, cleanup: cleanupSignal });
-      });
+          settle(details.call_id, { approved: false, reason: "aborted" });
+        })
+        : () => {};
+      pending.set(details.call_id, { audit_id: auditId, resolve, timer, cleanup: cleanupSignal });
+    });
+  }
+
+  return {
+    async request(details: ApprovalRequestDetails, timeoutMs?: number): Promise<boolean> {
+      const outcome = await requestWithReason(details, timeoutMs);
+      return outcome.approved;
     },
+    requestWithReason,
     resolve(callId: string, approved: boolean): boolean {
       const found = pending.has(callId);
       const resolution = approved ? "approved" : "rejected";
       // Always update the durable record, even if the pending entry was already
       // cleared by timeout, so the audit trail reflects the operator's intent.
       store.resolve(pending.get(callId)?.audit_id ?? auditIds.get(callId) ?? callId, resolution);
-      return settle(callId, approved) || found;
+      return settle(callId, { approved, reason: "user" }) || found;
     },
     pending(): number {
       return pending.size;

@@ -154,6 +154,37 @@ describe("approval-registry", () => {
     expect(reg.getRecord("call-abort")?.status).toBe("expired");
   });
 
+  test("requestWithReason distinguishes a timeout from a user decision", async () => {
+    const reg = createApprovalRegistry({ dbPath: ":memory:" });
+    expect(await reg.requestWithReason(details("call-timeout-reason"), 20)).toEqual({
+      approved: false,
+      reason: "timeout",
+    });
+  });
+
+  test("requestWithReason distinguishes an abort from a user decision", async () => {
+    const reg = createApprovalRegistry({ dbPath: ":memory:" });
+    const controller = new AbortController();
+    const pending = reg.requestWithReason({ ...details("call-abort-reason"), signal: controller.signal });
+    controller.abort("client disconnected");
+    expect(await pending).toEqual({ approved: false, reason: "aborted" });
+
+    const preAborted = new AbortController();
+    preAborted.abort("already disconnected");
+    expect(await reg.requestWithReason({ ...details("call-abort-reason-pre"), signal: preAborted.signal }))
+      .toEqual({ approved: false, reason: "aborted" });
+  });
+
+  test("requestWithReason reports an explicit decision with the user reason", async () => {
+    const reg = createApprovalRegistry({ dbPath: ":memory:" });
+    for (const approved of [true, false]) {
+      const callId = `call-user-reason-${approved}`;
+      const pending = reg.requestWithReason(details(callId));
+      expect(reg.resolve(callId, approved)).toBe(true);
+      expect(await pending).toEqual({ approved, reason: "user" });
+    }
+  });
+
   test("resolve clears the pending entry", async () => {
     const reg = createApprovalRegistry({ dbPath: ":memory:" });
     const p = reg.request(details("call-4"));

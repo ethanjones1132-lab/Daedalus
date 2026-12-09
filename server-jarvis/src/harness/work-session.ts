@@ -46,6 +46,8 @@ export interface WorkSessionInput {
   limits: WorkSessionLimits;
   signal: AbortSignal;
   now?: () => number;
+  /** Approval wait time to add to the session wall; absent keeps the fixed deadline. */
+  approvalWaitMs?: () => number;
   runSegment(input: {
     ledger: WorkLedger;
     segment: number;
@@ -114,8 +116,8 @@ async function requestReview(
 export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessionResult> {
   const now = input.now ?? Date.now;
   const sessionStart = now();
-  const sessionDeadline = sessionStart + input.limits.maxWallMs;
-  const sessionMsLeft = () => Math.max(0, sessionDeadline - now());
+  const sessionDeadline = () => sessionStart + input.limits.maxWallMs + (input.approvalWaitMs?.() ?? 0);
+  const sessionMsLeft = () => Math.max(0, sessionDeadline() - now());
   let ledger = input.ledger;
   let lastText = "";
   let segmentsRun = 0;
@@ -154,7 +156,7 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
 
   for (;;) {
     if (isCancelled(input)) return await end("cancelled", "partial");
-    if (segmentsRun >= input.limits.maxSegments || now() >= sessionDeadline) {
+    if (segmentsRun >= input.limits.maxSegments || now() >= sessionDeadline()) {
       return await end("session_budget", "partial");
     }
 
@@ -164,7 +166,7 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
     ledger = { ...ledger, segment: ledger.segment + 1 };
     currentSegment = ledger.segment;
     segmentPending = true;
-    const segmentDeadline = Math.min(now() + input.limits.segmentMs, sessionDeadline);
+    const segmentDeadline = Math.min(now() + input.limits.segmentMs, sessionDeadline());
     await input.onFrame?.({ type: "work_segment", segment: currentSegment, phase: "start", session_ms_left: sessionMsLeft() });
     if (isCancelled(input)) return await end("cancelled", "partial");
 
@@ -177,7 +179,7 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
         signal: input.signal,
         allowAnswer: freshFirstSegment,
         cardBudget: sessionBudget(input, segmentsRun, sessionMsLeft()),
-        sessionDeadlineAt: sessionDeadline,
+        sessionDeadlineAt: sessionDeadline(),
       });
     } catch (error) {
       if (isCancelled(input)) return await end("cancelled", "partial");
@@ -225,12 +227,12 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
 
     const progress = ledgerProgress(before, ledger);
     noProgress = progress.progressed ? 0 : noProgress + 1;
-    if (now() >= sessionDeadline) return await end("session_budget", "partial");
+    if (now() >= sessionDeadline()) return await end("session_budget", "partial");
     if (noProgress >= input.limits.noProgressSegments) return await end("no_progress", "partial");
 
     const budget = sessionBudget(input, segmentsRun, sessionMsLeft());
     const card = renderStateCard(ledger, { audience: "review", budget });
-    const reviewDeadline = Math.min(now() + 60_000, sessionDeadline);
+    const reviewDeadline = Math.min(now() + 60_000, sessionDeadline());
     const reviewResult = await requestReview(input, {
       card, gate: `Gate not passed: ${gate.refusal}`, segment: currentSegment, deadlineAt: reviewDeadline, signal: input.signal,
     }, now);

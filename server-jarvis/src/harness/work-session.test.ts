@@ -209,6 +209,59 @@ describe("runWorkSession", () => {
     expect(capResult.text).toBe(`One segment.\n\n${card}\n\nMetrics: reads 1 (rereads 0) · writes 0 · checks 0 · run_code 0 · tools/request 0\n\nStop: session_budget`);
   });
 
+  test("approvalWaitMs extends the session wall while approvals are counted", async () => {
+    const maxWallMs = 60 * 60 * 1000;
+    const approvalWaitMs = 10 * 60 * 1000;
+    let now = 1_000;
+    let calls = 0;
+    const sessionDeadlineAts: number[] = [];
+    const result = done(await runWorkSession(makeInput({
+      now: () => now,
+      limits: limits({ maxWallMs, maxSegments: 2 }),
+      approvalWaitMs: () => approvalWaitMs,
+      runSegment: ({ ledger, sessionDeadlineAt }) => {
+        calls += 1;
+        sessionDeadlineAts.push(sessionDeadlineAt);
+        // 55 minutes of work plus a 10-minute approval wait: real wall time is
+        // 65 minutes, but only 55 minutes of it belongs to the session clock.
+        now = 1_000 + 55 * 60 * 1000 + approvalWaitMs;
+        return {
+          result: { kind: "done", subtype: "partial", code: "segment_budget", text: "Paused." },
+          ledger: recordWrite(ledger, { path: `s${calls}.txt`, text: "progress" }),
+        };
+      },
+    })));
+    expect(sessionDeadlineAts).toEqual([
+      1_000 + maxWallMs + approvalWaitMs,
+      1_000 + maxWallMs + approvalWaitMs,
+    ]);
+    expect(calls).toBe(2);
+    expect(result.code).toBe("session_budget");
+  });
+
+  test("the session wall stays fixed without approvalWaitMs", async () => {
+    const maxWallMs = 60 * 60 * 1000;
+    let now = 1_000;
+    let calls = 0;
+    const sessionDeadlineAts: number[] = [];
+    const result = done(await runWorkSession(makeInput({
+      now: () => now,
+      limits: limits({ maxWallMs, maxSegments: 2 }),
+      runSegment: ({ ledger, sessionDeadlineAt }) => {
+        calls += 1;
+        sessionDeadlineAts.push(sessionDeadlineAt);
+        now = 1_000 + 55 * 60 * 1000 + 10 * 60 * 1000;
+        return {
+          result: { kind: "done", subtype: "partial", code: "segment_budget", text: "Paused." },
+          ledger: recordWrite(ledger, { path: `s${calls}.txt`, text: "progress" }),
+        };
+      },
+    })));
+    expect(sessionDeadlineAts).toEqual([1_000 + maxWallMs]);
+    expect(calls).toBe(1);
+    expect(result.code).toBe("session_budget");
+  });
+
   test("exceeding the token limit ends session_budget", async () => {
     let calls = 0;
     const result = done(await runWorkSession(makeInput({

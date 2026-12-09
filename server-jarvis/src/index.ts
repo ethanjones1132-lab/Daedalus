@@ -95,7 +95,7 @@ import { isArtifactRequest, isSelectorWork, decideWorkspaceRoute } from "./harne
 import { requestSegmentReview } from "./harness/segment-review";
 import { createLedger } from "./harness/work-ledger";
 import { runWorkSession } from "./harness/work-session";
-import { capWorkSegmentBudget, createWorkSegmentApproval, extendWorkSegmentBudget, resolveWorkSessionLimits } from "./harness/work-session-limits";
+import { capWorkSegmentBudget, createSessionApprovalClock, createWorkSegmentApproval, extendWorkSegmentBudget, resolveWorkSessionLimits } from "./harness/work-session-limits";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
 import { createKnownProjectRootResolver } from "./harness/project-roots";
 import { HarnessStore } from "./harness/store";
@@ -2467,39 +2467,90 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           await streamWrite(`data: ${JSON.stringify(frame)}\n\n`);
         });
       }
+      const envSelectorFlag = (name: string, fallback: boolean): boolean => {
+        const value = process.env[name];
+        if (value === "1") return true;
+        if (value === "0") return false;
+        return fallback;
+      };
+      const quickFixes = envSelectorFlag("JARVIS_QUICK_FIXES", false);
       // Sessions handles these SSE frames directly (the Native fallback relays
       // them). Register first so a fast decision cannot outrun the registry.
+      let sessionApprovalClock: ReturnType<typeof createSessionApprovalClock> | undefined;
       if (ctx.interactive && options.canRequestApproval) {
-        installTurnApprovalMemo(ctx, async (req) => {
-          const resumeDeadline = turnBudget.pauseForApproval();
-          try {
-            const decision = approvalRegistry.request({
-              call_id: req.call_id,
-              tool_name: req.name,
-              arguments: req.arguments,
-              policy_source: req.policy_source,
-              session_id: sessionId,
-              surface: "chat",
-              signal: streamAbort.signal,
-            });
-            const sent = writer.write(
-              encoder.encode(
-                `data: ${JSON.stringify({
-                  type: "tool_approval_request",
-                  call_id: req.call_id,
-                  name: req.name,
+        if (quickFixes) {
+          sessionApprovalClock = createSessionApprovalClock();
+          installTurnApprovalMemo(ctx, sessionApprovalClock.wrap(async (req) => {
+            const resumeDeadline = turnBudget.pauseForApproval();
+            try {
+              const ask = (callId: string) => {
+                const decision = approvalRegistry.requestWithReason({
+                  call_id: callId,
+                  tool_name: req.name,
                   arguments: req.arguments,
                   policy_source: req.policy_source,
                   session_id: sessionId,
-                })}\n\n`,
-              ),
-            );
-            const [approved] = await Promise.all([decision, sent]);
-            return approved;
-          } finally {
-            resumeDeadline();
-          }
-        });
+                  surface: "chat",
+                  signal: streamAbort.signal,
+                });
+                const sent = writer.write(
+                  encoder.encode(
+                    `data: ${JSON.stringify({
+                      type: "tool_approval_request",
+                      call_id: callId,
+                      name: req.name,
+                      arguments: req.arguments,
+                      policy_source: req.policy_source,
+                      session_id: sessionId,
+                    })}\n\n`,
+                  ),
+                );
+                return Promise.all([decision, sent]);
+              };
+              const [first] = await ask(req.call_id);
+              // An abort is cancellation, not a rejection: the stream's abort
+              // signal ends the turn, so just report the denial.
+              if (first.reason === "aborted") return false;
+              if (first.reason !== "timeout") return first.approved;
+              // A timed-out approval gets exactly one re-ask under a fresh id.
+              const [retry] = await ask(`${req.call_id}:retry`);
+              return retry.approved;
+            } finally {
+              resumeDeadline();
+            }
+          }));
+        } else {
+          installTurnApprovalMemo(ctx, async (req) => {
+            const resumeDeadline = turnBudget.pauseForApproval();
+            try {
+              const decision = approvalRegistry.request({
+                call_id: req.call_id,
+                tool_name: req.name,
+                arguments: req.arguments,
+                policy_source: req.policy_source,
+                session_id: sessionId,
+                surface: "chat",
+                signal: streamAbort.signal,
+              });
+              const sent = writer.write(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    type: "tool_approval_request",
+                    call_id: req.call_id,
+                    name: req.name,
+                    arguments: req.arguments,
+                    policy_source: req.policy_source,
+                    session_id: sessionId,
+                  })}\n\n`,
+                ),
+              );
+              const [approved] = await Promise.all([decision, sent]);
+              return approved;
+            } finally {
+              resumeDeadline();
+            }
+          });
+        }
       }
 
       // ── Local harness selector ───────────────────────────────────
@@ -2574,12 +2625,6 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             void reportLedgerPersistenceFailure("save", ledger.workId, error, transcript.progress).catch(() => {});
           }
         };
-        const envSelectorFlag = (name: string, fallback: boolean): boolean => {
-          const value = process.env[name];
-          if (value === "1") return true;
-          if (value === "0") return false;
-          return fallback;
-        };
         let completionGate: { ok: true } | { ok: false; refusal: string } | undefined;
         const codeMode = envSelectorFlag("JARVIS_CODE_MODE", cfg.tools.code_mode === "on");
         const selected = await runWorkSession({
@@ -2590,6 +2635,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           superseded: () => classifyAbortReason(streamAbort.signal.reason) === "superseded",
           saveLedger: saveWorkLedger,
           onFrame: transcript.workSegment,
+          ...(quickFixes ? { approvalWaitMs: () => sessionApprovalClock?.waitedMs() ?? 0 } : {}),
           runSegment: async ({ ledger, segment, deadlineAt, signal, allowAnswer, cardBudget, sessionDeadlineAt }) => {
             const segmentStartedAt = Date.now();
             const segmentBudget = createTurnBudget(
@@ -2639,7 +2685,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 fusedFirstAction: envSelectorFlag("JARVIS_SELECTOR_FUSED_ACTION", false),
                 continueConversation: envSelectorFlag("JARVIS_MAKER_CONTINUE_CONVERSATION", false),
                 codeMode,
-                quickFixes: envSelectorFlag("JARVIS_QUICK_FIXES", false),
+                quickFixes,
                 midWorkChecks: envSelectorFlag("JARVIS_MIDWORK_CHECKS", false),
               },
               sensors: execution.sensors,

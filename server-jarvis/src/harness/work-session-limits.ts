@@ -84,3 +84,37 @@ export function createWorkSegmentApproval(budget: TurnBudget, deadlineAt: number
     },
   };
 }
+
+/**
+ * Track the wall time a work session spends waiting on tool approvals so the
+ * session deadline can move forward by that amount. Concurrent waits share one
+ * wall interval: the clock counts real time elapsed, not the sum of overlaps.
+ */
+export function createSessionApprovalClock(now = Date.now): {
+  wrap<A extends unknown[], R>(fn: (...args: A) => Promise<R>): (...args: A) => Promise<R>;
+  waitedMs(): number;
+} {
+  let activeWaits = 0;
+  let waitStartedAt = 0;
+  let settledWaitMs = 0;
+
+  return {
+    wrap<A extends unknown[], R>(fn: (...args: A) => Promise<R>): (...args: A) => Promise<R> {
+      return async (...args) => {
+        const startedAt = now();
+        if (activeWaits++ === 0) waitStartedAt = startedAt;
+        try {
+          return await fn(...args);
+        } finally {
+          const settledAt = now();
+          if (--activeWaits === 0) settledWaitMs += Math.max(0, settledAt - waitStartedAt);
+        }
+      };
+    },
+    waitedMs() {
+      const current = now();
+      const pendingWaitMs = activeWaits > 0 ? Math.max(0, current - waitStartedAt) : 0;
+      return settledWaitMs + pendingWaitMs;
+    },
+  };
+}
