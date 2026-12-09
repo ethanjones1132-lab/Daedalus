@@ -111,3 +111,61 @@ test("quickFixes: with no requirements the refusal names the check-plan gaps", a
   expect(attachments).toBe(1);
   expect(result.code).toBe("missing_deliverable");
 });
+
+test("quickFixes: a read-only refusal keeps the chooser loop and its original brief", async () => {
+  const briefs: string[] = [];
+  let choices = 0;
+  let attachments = 0;
+  const result = await runSelectorLoop({
+    request: "Audit the parser. Do not edit it.",
+    readOnly: true, planning: false, gaps: [], requiredIds: [], quickFixes: true,
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => {
+      choices += 1;
+      return JSON.stringify({ choice: choices === 1 ? "planner" : "request_complete" });
+    },
+    runAttachment: async (harnessId, brief): Promise<AttachmentEvidence> => {
+      briefs.push(brief);
+      attachments += 1;
+      return {
+        harnessId, run_id: `r${attachments}`, stop_reason: "harness_stop", rounds: 1,
+        narrative: "Open D1: confirm the remaining parser cases.",
+      };
+    },
+  });
+
+  expect(choices).toBe(3);
+  expect(attachments).toBe(1);
+  expect(briefs).toHaveLength(1);
+  expect(briefs[0]?.startsWith("Completion was refused:")).toBe(false);
+  expect(result.code).toBe("completion_refused");
+});
+
+test("quickFixes: an audit refusal keeps the read-only chooser loop", async () => {
+  const briefs: string[] = [];
+  let choices = 0;
+  let attachments = 0;
+  const result = await runSelectorLoop({
+    request: "Audit stock.ts. Do not edit it.",
+    readOnly: true, audit: true, planning: false, gaps: [], requiredIds: [], quickFixes: true,
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    choose: async () => {
+      choices += 1;
+      return JSON.stringify({ choice: choices === 1 ? "planner" : "request_complete" });
+    },
+    runAttachment: async (harnessId, brief): Promise<AttachmentEvidence> => {
+      briefs.push(brief);
+      attachments += 1;
+      return {
+        harnessId, run_id: `r${attachments}`, stop_reason: "harness_stop", rounds: 1,
+        narrative: "Defect: stock.ts drops the last row.",
+      };
+    },
+  });
+
+  expect(choices).toBe(3);
+  expect(attachments).toBe(1);
+  expect(briefs).toHaveLength(1);
+  expect(briefs[0]?.startsWith("Completion was refused:")).toBe(false);
+  expect(result.code).toBe("completion_refused");
+});

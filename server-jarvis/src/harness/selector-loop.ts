@@ -237,7 +237,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
           return finish("partial", finalText(input, deliverables, paths, sensors, decision.refusal, "completion_refused", lastReport), "completion_refused");
         }
         attachedSinceRefusal = false;
-        if (input.quickFixes) {
+        if (input.quickFixes && !input.audit && !input.readOnly && !input.planning) {
           recoveryDirective = `Completion was refused: ${decision.refusal}\n\nFix exactly what the refusal names, then report.`;
         }
         await input.onProgress?.(decision.refusal);
