@@ -4,7 +4,7 @@ import { runEngine, type EngineControl } from "./engine";
 import type { HarnessManifest } from "./manifest";
 import type { RunBudget } from "./module";
 import type { HarnessRoundInput, HarnessStore } from "./store";
-import type { HarnessMakerConversation } from "./inkling-maker";
+import type { HarnessMakerConversation, HarnessMakerTool } from "./inkling-maker";
 
 export { MAX_DEADLINE_MS } from "./engine";
 
@@ -128,6 +128,8 @@ export interface HarnessMakerInput {
   stableCache?: boolean;
   /** Offer the scoped multi-file read. */
   readBundle?: boolean;
+  /** Optional tools supplied by an opt-in harness stage. */
+  extraTools?: HarnessMakerTool[];
   /** Stop admitting another model reply after a write once this time is reached. */
   workDeadlineAt?: number | (() => number);
   /** Chat approval hook. Present only when this turn can prompt the user. */

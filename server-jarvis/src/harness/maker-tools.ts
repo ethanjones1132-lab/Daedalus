@@ -73,6 +73,8 @@ export interface HarnessMakerToolOptions {
   onResumeWriteConflict?: (path: string) => void;
   /** One scoped read of several related files. Independent of the stable-cache flag. */
   readBundle?: boolean;
+  /** Stage-specific tools, offered after the maker's standard tools. */
+  extraTools?: HarnessMakerTool[];
 }
 
 /** Compose the maker's tool list. DD-181 can add its code-mode tool here. */
@@ -81,7 +83,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
   const readOnly = input.read_only === true;
   const codeMode = input.codeMode ?? codeModeEnabled(config);
   const chatApproval = input.chat_authority === true || input.requestApproval !== undefined;
-  if (!config.tools.enabled) return [];
+  if (!config.tools.enabled) return input.extraTools ?? [];
   const allowed = readOnly ? READ_ONLY_PROJECT_TOOLS
     : input.chat_authority ? new Set([...PROJECT_TOOLS, "multi_edit"]) : PROJECT_TOOLS;
   const runtime = createToolRuntime();
@@ -256,6 +258,7 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
       },
     });
   }
+  tools.push(...(input.extraTools ?? []));
   return tools;
 }
 
