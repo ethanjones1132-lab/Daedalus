@@ -8,6 +8,7 @@ export interface LocatedError {
 }
 
 const MAX_ERRORS = 50;
+const MAX_PENDING_LINES = 12;
 const TSC_ERROR = /^(.+?)\((\d+),(\d+)\):\s*error\s+TS\d+:\s*(.*)$/;
 const ERROR_LINE = /^\s*error:\s*(.+)$/i;
 const PYTEST_ERROR = /^\s*(.+\.py):(\d+):\s*([A-Za-z_]\w*(?:Error|Exception|Failure))(?::\s*(.*))?\s*$/;
@@ -70,20 +71,20 @@ export function locateErrors(output: string, root: string): { errors: LocatedErr
   locatePython(lines, root, push);
 
   let pending: string | null = null;
-  let blankLines = 0;
+  let pendingLines = 0;
   for (const line of lines) {
     const tsc = line.match(TSC_ERROR);
     if (tsc) {
       const file = relativePath(tsc[1]!, root);
       if (file) push(file, Number(tsc[2]), Number(tsc[3]), tsc[4]!.trim());
       pending = null;
-      blankLines = 0;
+      pendingLines = 0;
       continue;
     }
     const error = line.match(ERROR_LINE);
     if (error) {
       pending = error[1]!.trim();
-      blankLines = 0;
+      pendingLines = 0;
       continue;
     }
     if (pending) {
@@ -93,18 +94,25 @@ export function locateErrors(output: string, root: string): { errors: LocatedErr
         if (file) {
           push(file, frame.line, frame.column, pending);
           pending = null;
-          blankLines = 0;
+          pendingLines = 0;
+        } else {
+          // A frame outside root (for example node_modules) leaves the message pending
+          // so the first frame inside the workspace can claim it.
+          pendingLines += 1;
+          if (pendingLines > MAX_PENDING_LINES) {
+            pending = null;
+            pendingLines = 0;
+          }
         }
-        // A frame outside root (for example node_modules) leaves the message pending
-        // so the first frame inside the workspace can claim it.
         continue;
       }
-      if (/^\s*$/.test(line) && blankLines < 3) {
-        blankLines += 1;
-        continue;
+      // Bun assertion diagnostics (Expected/Received and blank lines) sit between
+      // the error line and its stack frame, so count every kind of intervening line.
+      pendingLines += 1;
+      if (pendingLines > MAX_PENDING_LINES) {
+        pending = null;
+        pendingLines = 0;
       }
-      pending = null;
-      blankLines = 0;
     }
     const pytest = line.match(PYTEST_ERROR);
     if (pytest) {

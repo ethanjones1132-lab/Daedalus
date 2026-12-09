@@ -23,6 +23,14 @@ const BROKEN_MTS = [
   "",
 ].join("\n");
 
+const FAILED_ASSERTION = [
+  'import { expect, test } from "bun:test";',
+  'test("math", () => {',
+  '  expect(1 + 1).toBe(3);',
+  '});',
+  "",
+].join("\n");
+
 const TSC = join(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tsc.exe" : "tsc");
 
 function pythonCommand(): string | undefined {
@@ -45,6 +53,24 @@ test("bun test locates the broken module inside a root containing a space", () =
     expect(located.errors[0]).toMatchObject({ file: "tests/render.test.mts", line: 4 });
     expect(located.errors[0]!.column).toBeGreaterThan(0);
     expect(located.errors[0]!.message).toContain("Unterminated string literal");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bun test locates a failed assertion across its diagnostic message", () => {
+  const root = tempRoot();
+  try {
+    mkdirSync(join(root, "tests"), { recursive: true });
+    writeFileSync(join(root, "tests", "math.test.ts"), FAILED_ASSERTION);
+    const assertionLine = FAILED_ASSERTION.split("\n").findIndex((line) => line.includes("toBe")) + 1;
+    const output = run(process.execPath, ["test", "tests/math.test.ts"], root);
+    expect(output).toContain("expect(received).toBe(expected)");
+    const located = locateErrors(output, root);
+    expect(located.omitted).toBe(0);
+    expect(located.errors).toHaveLength(1);
+    expect(located.errors[0]).toMatchObject({ file: "tests/math.test.ts", line: assertionLine });
+    expect(located.errors[0]!.message).toContain("toBe");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -116,6 +142,21 @@ test("node stack frames take the first in-root frame and skip node_modules", () 
     ].join("\n");
     expect(locateErrors(output, root).errors).toEqual([
       { file: "src/main.js", line: 7, column: 4, message: "boom" },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a pending error is dropped after 12 intervening lines but claimed at 12", () => {
+  const root = tempRoot();
+  try {
+    const frame = `    at run (${join(root, "src", "main.js")}:7:4)`;
+    const tooLate = ["error: too late", ...Array.from({ length: 13 }, (_, index) => `noise ${index}`), frame].join("\n");
+    expect(locateErrors(tooLate, root).errors).toEqual([]);
+    const inWindow = ["error: in window", ...Array.from({ length: 12 }, (_, index) => `noise ${index}`), frame].join("\n");
+    expect(locateErrors(inWindow, root).errors).toEqual([
+      { file: "src/main.js", line: 7, column: 4, message: "in window" },
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
