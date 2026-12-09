@@ -18,7 +18,7 @@ import {
 } from "./work-ledger";
 import type { WorkSessionLimits } from "./work-session-limits";
 
-export type WorkSessionCode = "gate_passed" | "user_blocked" | "no_progress" | "session_budget" | "cancelled";
+export type WorkSessionCode = "gate_passed" | "user_blocked" | "no_progress" | "delivered_partial" | "session_budget" | "cancelled";
 
 export interface WorkSegmentFrame {
   type: "work_segment";
@@ -41,6 +41,9 @@ export type WorkSessionFrame = WorkSegmentFrame | WorkMetricsFrame;
 
 export interface WorkSessionInput {
   ledger: WorkLedger;
+  engine?: "selector" | "stage";
+  /** Newly passing criterion ids for a stage-engine segment. */
+  stageProgress?: (before: WorkLedger, after: WorkLedger) => Promise<string[]>;
   /** True when the ledger came from a resumed or recovered turn: such a session never offers `answer`. */
   resumed?: boolean;
   limits: WorkSessionLimits;
@@ -199,6 +202,25 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
 
     if (result.code === "cancelled") return await end("cancelled", "partial");
     if (result.code && USER_BLOCKING_STOPS.has(result.code)) return await end("user_blocked", "partial");
+
+    if (input.engine === "stage") {
+      if (result.final) {
+        if (result.code === "user_blocked") return await end("user_blocked", "partial");
+        return result.subtype === "success"
+          ? await end("gate_passed", "success")
+          : await end("delivered_partial", "partial");
+      }
+
+      const newlyPassing = await input.stageProgress?.(before, ledger) ?? [];
+      if (isCancelled(input)) return await end("cancelled", "partial");
+      noProgress = newlyPassing.length > 0 ? 0 : noProgress + 1;
+      const tokenUsage = (ledger.usage.promptTokens ?? 0) + (ledger.usage.completionTokens ?? 0);
+      if (input.limits.maxTokens !== null && tokenUsage > input.limits.maxTokens) return await end("session_budget", "partial");
+      if (now() >= sessionDeadline()) return await end("session_budget", "partial");
+      if (noProgress >= input.limits.noProgressSegments) return await end("delivered_partial", "partial");
+      saveSegment("partial");
+      continue;
+    }
 
     const gate = await input.gate(ledger);
     if (isCancelled(input)) return await end("cancelled", "partial");

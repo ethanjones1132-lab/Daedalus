@@ -43,6 +43,65 @@ describe("runWorkSession", () => {
     expect([...USER_BLOCKING_STOPS].sort()).toEqual(["cancelled", "write_denied"]);
   });
 
+  test("the stage engine ends on final without calling review", async () => {
+    let reviews = 0;
+    const result = done(await runWorkSession(makeInput({
+      engine: "stage",
+      runSegment: async ({ ledger }) => ({
+        result: { kind: "done", subtype: "partial", text: "Outcome: partial — a criterion remains open.", final: true },
+        ledger,
+      }),
+      review: async () => {
+        reviews += 1;
+        return continueReview;
+      },
+    })));
+
+    expect(reviews).toBe(0);
+    expect(result).toMatchObject({ subtype: "partial", code: "delivered_partial" });
+    expect(result.text).toContain("Outcome: partial — a criterion remains open.");
+  });
+
+  test("two stage segments without newly passing criteria end delivered_partial", async () => {
+    let calls = 0;
+    let progressCalls = 0;
+    const result = done(await runWorkSession(makeInput({
+      engine: "stage",
+      limits: limits({ noProgressSegments: 2 }),
+      runSegment: async ({ ledger }) => {
+        calls += 1;
+        return { result: { kind: "done", subtype: "partial", text: `Stage report ${calls}.` }, ledger };
+      },
+      stageProgress: async () => {
+        progressCalls += 1;
+        return [];
+      },
+    })));
+
+    expect(calls).toBe(2);
+    expect(progressCalls).toBe(2);
+    expect(result).toMatchObject({ subtype: "partial", code: "delivered_partial" });
+    expect(result.text).toContain("Stage report 2.");
+  });
+
+  test("a final stage success maps to gate_passed", async () => {
+    let reviews = 0;
+    const result = done(await runWorkSession(makeInput({
+      engine: "stage",
+      runSegment: async ({ ledger }) => ({
+        result: { kind: "done", subtype: "success", text: "Outcome: done", final: true },
+        ledger,
+      }),
+      review: async () => {
+        reviews += 1;
+        return continueReview;
+      },
+    })));
+
+    expect(reviews).toBe(0);
+    expect(result).toMatchObject({ subtype: "success", code: "gate_passed", text: "Outcome: done\n\nStop: gate_passed" });
+  });
+
   test("a segment that ends on segment_budget with progress starts the next segment without user input", async () => {
     let now = 1_000;
     let calls = 0;
