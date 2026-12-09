@@ -1,0 +1,160 @@
+import { MAX_ATTACHMENTS, MIN_ATTACHMENT_MS, type AttachmentEvidence, type SelectorLoopResult } from "../selector-loop";
+import { renderStateCard, setPlan, type StateCardBudget, type WorkLedger } from "../work-ledger";
+import { passingCount, recordDecision } from "./ledger";
+import { evaluateMove } from "./decide";
+import { renderStageReport } from "./deliver";
+import type { StageDecision, StageName } from "./types";
+import { QUALITY_CORE } from "./quality";
+
+export interface StageLoopInput {
+  request: string; signal: AbortSignal; deadlineAt: number; liveDeadlineAt?: () => number; now?: () => number;
+  ledger: () => WorkLedger; onState(update: (ledger: WorkLedger) => WorkLedger): void;
+  contentHash: () => Promise<string>; gaps: readonly string[];
+  runAttachment(harnessId: "planner" | "worker", brief: string): Promise<AttachmentEvidence>;
+  review(card: string): Promise<{ action: "deliver" | "continue" | "stop_blocked"; next?: string; needsUser?: string } | undefined>;
+  trace(stage: StageName, inputRefs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number }): void;
+  planAtStart: boolean;
+  qualityCore: boolean;
+}
+
+export const STAGE_WORKER_GUIDE = [
+  "Run checks yourself with `run_check` whenever a step should be testable.",
+  "Fix located errors at their file and line.",
+  "Read only the lines you need with `read_file` offset and limit, then change them with `edit_lines`, using the `sha8` from the read footer.",
+  "Create new files with `write_file`; never re-read a file you just wrote or edited, because the result shows the new lines and `sha8`.",
+  "Finish with exactly one move.",
+  "Use `review` only when every criterion has a passing run on the current files.",
+  "When stuck, use `deliver_partial` with a cause (record id, criterion id or gap).",
+  "Use `ask` only for a permission, credential or fact only the owner can give.",
+  "Criteria: id · method · text. Methods: command (`run_check`), browser_probe, file_present, judged_at_review.",
+  "Contract commands: use the supplied command IDs and argv exactly as listed in the state card; do not invent commands.",
+].join("\n");
+
+export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopResult> {
+  const now = input.now ?? Date.now;
+  let attachments = 0;
+  let replans = 0;
+  let reviewSendBacks = 0;
+  let lastDecision: StageDecision | null = null;
+  let lastRefusal = "";
+  let changedFiles: string[] = [];
+  let reviewFlags: string[] = [];
+  let currentHash = "";
+  const deadline = () => {
+    const live = input.liveDeadlineAt?.();
+    return typeof live === "number" && Number.isFinite(live) ? live : input.deadlineAt;
+  };
+  const trace = (stage: StageName, refs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number }) =>
+    input.trace(stage, refs, output, usage);
+  const finish = (outcome: "done" | "partial", cause: string | null, final: boolean, code?: string): SelectorLoopResult => {
+    const ledger = input.ledger();
+    const text = renderStageReport({ ledger, currentHash, outcome, cause, decision: lastDecision, changedFiles, reviewFlags });
+    return { kind: "done", subtype: outcome === "done" ? "success" : "partial", text, final, ...(code ? { code, reason: code } : {}) };
+  };
+  const stateCard = (audience: "maker" | "review") => {
+    const remaining = Math.max(0, deadline() - now());
+    const budget: StateCardBudget = { segmentsLeft: 1, segmentMsLeft: remaining, sessionMsLeft: remaining, attachmentsLeft: MAX_ATTACHMENTS - attachments };
+    return renderStateCard(input.ledger(), { audience, budget });
+  };
+  const attach = async (harnessId: "planner" | "worker", firstLine = ""): Promise<AttachmentEvidence | null> => {
+    if (input.signal.aborted || now() >= deadline()) return null;
+    if (attachments >= MAX_ATTACHMENTS || deadline() - now() < MIN_ATTACHMENT_MS) return null;
+    const ledger = input.ledger();
+    const criteria = (ledger.criteria ?? []).map((criterion) => {
+      const method = criterion.method.kind === "command" ? `command:${criterion.method.commandId}` : criterion.method.kind;
+      return `${criterion.id} · ${method} · ${criterion.text}`;
+    });
+    const commands = (ledger.commands ?? []).map((command) => `${command.id}: ${JSON.stringify(command.argv)}`);
+    const contract = [
+      criteria.length > 0 ? `Criteria (id · method · text):\n${criteria.join("\n")}` : "Criteria: none",
+      commands.length > 0 ? `Contract commands:\n${commands.join("\n")}` : "Contract commands: none",
+    ].join("\n");
+    const brief = [firstLine, harnessId === "worker" && input.qualityCore ? QUALITY_CORE : "", STAGE_WORKER_GUIDE,
+      contract, stateCard("maker"), `Request: ${input.request}`].filter(Boolean).join("\n\n");
+    const evidence = await input.runAttachment(harnessId, brief);
+    attachments += 1;
+    if (evidence.written_paths) changedFiles = [...new Set([...changedFiles, ...evidence.written_paths])];
+    if (harnessId === "planner" && evidence.narrative?.trim()) input.onState((current) => setPlan(current, evidence.narrative!.trim()));
+    trace("build", evidence.written_paths ?? [], evidence);
+    return evidence;
+  };
+
+  try {
+    if (input.planAtStart) {
+      const plan = await attach("planner");
+      if (!plan) return finish("partial", "The turn deadline was reached.", false, "segment_budget");
+      trace("plan", [], { narrative: plan.narrative ?? "" });
+    }
+    while (attachments < MAX_ATTACHMENTS) {
+      if (input.signal.aborted) return finish("partial", "The turn was cancelled.", false, "cancelled");
+      if (now() >= deadline() || deadline() - now() < MIN_ATTACHMENT_MS) return finish("partial", "The turn deadline was reached.", false, "segment_budget");
+      const evidence = await attach("worker", lastRefusal ? `Your last move was refused: ${lastRefusal}` : "");
+      if (!evidence) return finish("partial", "The turn deadline was reached.", false, "segment_budget");
+      const decision = evidence.decision ?? {
+        move: "next_step", reason: "Continue work", causeRef: "", question: "", ownerOnly: "none", summary: "", howToUse: "",
+      } satisfies StageDecision;
+      lastDecision = decision;
+      const before = input.ledger();
+      currentHash = await input.contentHash();
+      const verdict = evaluateMove(decision, { ledger: before, currentHash, gaps: input.gaps });
+      const accepted = verdict.accept;
+      const refusal = accepted ? null : verdict.refusal;
+      const entry = { ...decision, accepted, refusal, recordCount: before.records?.length ?? 0,
+        passingCount: passingCount(before, currentHash) };
+      input.onState((ledger) => recordDecision(ledger, entry));
+      trace("decide", [decision.causeRef].filter(Boolean), { decision, verdict });
+      if (!accepted) {
+        lastRefusal = refusal ?? "Move refused";
+        if ("forced" in verdict && verdict.forced === "deliver_partial") {
+          trace("deliver", [], { outcome: "partial", cause: verdict.cause });
+          return finish("partial", verdict.cause, true);
+        }
+        continue;
+      }
+      lastRefusal = "";
+      switch (verdict.move) {
+        case "next_step": case "fix": continue;
+        case "replan": {
+          replans += 1;
+          input.onState((ledger) => ({ ...ledger, replans }));
+          const plan = await attach("planner");
+          if (!plan) return finish("partial", "The turn deadline was reached.", false, "segment_budget");
+          trace("plan", [], { narrative: plan.narrative ?? "" });
+          continue;
+        }
+        case "deliver_partial": {
+          trace("deliver", [], { outcome: "partial", cause: decision.causeRef });
+          return finish("partial", decision.causeRef, true);
+        }
+        case "ask": {
+          const report = finish("partial", decision.question, true, "user_blocked");
+          return { ...report, text: `${report.text}\nLeft: ${decision.question}` };
+        }
+        case "review": {
+          const card = stateCard("review");
+          const result = await input.review(card);
+          trace("review", [], result ?? { action: "continue" });
+          if (!result || result.action === "continue") {
+            reviewSendBacks += 1;
+            input.onState((ledger) => ({ ...ledger, reviewSendBacks }));
+            if (reviewSendBacks >= 2) {
+              trace("deliver", [], { outcome: "partial", cause: "review sent the work back twice" });
+              return finish("partial", "review sent the work back twice", true);
+            }
+            lastRefusal = result?.next ?? "Review requested changes";
+            continue;
+          }
+          if (result.action === "stop_blocked") {
+            trace("deliver", [], { outcome: "partial", cause: result.needsUser ?? "Blocked" });
+            return finish("partial", result.needsUser ?? "Blocked", true);
+          }
+          trace("deliver", [], { outcome: "done" });
+          return { ...finish("done", null, true), completionGate: { ok: true } };
+        }
+      }
+    }
+    return finish("partial", "The attachment cap was reached.", false, "attachment_cap");
+  } catch (error) {
+    return finish("partial", error instanceof Error ? error.message : String(error), false, "stage_failed");
+  }
+}

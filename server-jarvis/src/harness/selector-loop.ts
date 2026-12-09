@@ -86,6 +86,7 @@ export interface SelectorLoopResult {
   ledger?: WorkLedger;
   /** The last runtime-owned completion decision made for this workspace state. */
   completionGate?: { ok: true } | { ok: false; refusal: string };
+  final?: boolean;
 }
 
 export async function runSelectorLoop(input: SelectorLoopInput): Promise<SelectorLoopResult> {
