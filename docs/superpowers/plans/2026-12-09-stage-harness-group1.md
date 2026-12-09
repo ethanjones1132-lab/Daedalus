@@ -1,5 +1,14 @@
 # Stage Harness, Group 1 Implementation Plan
 
+> **Status: DEFERRED, do not execute.** Superseded on 2026-12-09 by `2026-12-09-phase0-quick-fixes.md`, after a whole-plan review approved by the owner (spec §8, revised).
+> - This plan becomes the starting point for **Step 1**: the stage machine together with the S4 Build mechanics, re-planned after Phase 0's probe results.
+> - When re-planning, reuse Phase 0's modules instead of the duplicates here:
+>   - `harness/locate-errors.ts` replaces this plan's `stages/locate.ts`;
+>   - Phase 0's approval clock and `requestWithReason` replace Task 7's versions;
+>   - Phase 0's F1 fix replaces Task 3;
+>   - Phase 0's probe kit replaces Task 13's runner.
+> - Split Task 12 before executing it.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Land the stage engine's first group behind a `stageEngine` switch. It covers four pieces:

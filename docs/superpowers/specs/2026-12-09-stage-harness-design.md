@@ -232,14 +232,16 @@ Reference bar, the held-out B library as delivered: a `"` in a link URL breaks o
 
 ## 8. Rollout and measurement
 
-Groups land in this order, by measured cost in the 2026-12-08 round. Each group is built in full before the next starts.
+**Revised 2026-12-09 (owner-approved), after a whole-plan review.** Most of the first group's direct value is cheap to get in today's engine, while the stage machine is infrastructure whose payoff comes later. So the cheap fixes land first and are measured. Then the stage machine lands together with the build mechanics, because cold rereading and whole-file rewrites are the largest time sink.
 
-| Group | Stages | Main failure modes addressed |
+| Step | Contents | Main failure modes addressed |
 |---|---|---|
-| 1 | S5 Experiment, S7 Decide, S9 Deliver, the stage machine skeleton, traces, F1 fix, permissions and minimal command detection (5.3) | B5, B6, A1, A3, A4, A5, E1, D3, F1 |
-| 2 | S4 Build mechanics | C1–C5, D1, D2, E2 |
-| 3 | S1 Frame, S2 Survey, S3 Plan, quality core | A1, A2, E3 |
-| 4 | S6 Analyze, S8 Review, the three packs | B1, B2, B3, B4 |
+| 0 | **Quick fixes in today's engine**, behind the flags `quickFixes` and `midWorkChecks` (default off until measured): checks for Python package layouts; requirements no check can observe are reported instead of blocking; refusals name the real blocker; `Open … none` is parsed correctly; a refused completion dispatches the fix; check errors are located and complete; mid-work checks through the existing sensor tool; paged reads that cover the whole file unlock edits; approval waits off the session clock; timeout re-prompt; F1 | A1–A5, B5, B6 (partly), C2, E1, D3, F1 |
+| 1 | **Stage machine** with S5 Experiment, S7 Decide, S9 Deliver **and** S4 Build mechanics, plus traces, ledger v3 and permissions (5.3). The quality core (7.1) is tried alongside as a measured prompt experiment and kept only if it shows a gain. Ends with one full end-to-end run (8.2). | B5, B6, A3–A5, C1–C5, D1, D2, D3, E1–E3 |
+| 2 | S1 Frame, S2 Survey, S3 Plan | A1, A2, E3 |
+| 3 | S6 Analyze, S8 Review, the three packs | B1, B2, B3, B4 |
+
+**Naming:** where sections 5–7 and 8.1 say "group 1" or "group 2", read Step 1; "group 3" is Step 2; "group 4" is Step 3. Step 0's fixes to today's engine are carried into the stage engine where they apply (located errors, command detection, the approval clock, F1).
 
 ### 8.1 Interim behaviour while later groups are missing
 
@@ -261,22 +263,30 @@ Owner decision (2026-12-09): **no full-task runs.** Each group is measured only 
 - Two sources of probes per group:
   - **Replays** cut from real moments of the 2026-12-08 round, where the failure actually happened (e.g. trial 5 at its first refused completion; held-out B at its `bun_test` "Unterminated string literal" with the error in `tests/render.test.mts`; held-out A at segment 1 with no checks).
   - **Sealed probes** written by a separate agent before the group's build starts, kept from the builder until measurement (measure, not target). At least as many sealed probes as replays.
-- **Baseline** is the same probe on the old engine where the old engine can express it; where it cannot (e.g. it has no experiment tool), the baseline is the recorded outcome of the original moment.
-- **Repeats:** each probe runs 3 times per engine. Runs are minutes long, so this estimates run-to-run noise cheaply.
-- Probes run headless through the acceptance harness, which pre-accepts the session-start grant with a recorded flag (5.3).
+- **Baseline** is today's behaviour on the same probe: flags off for Step 0, and the old engine for Step 1 onwards.
+- **Measures are absolute outcomes that both arms can produce,** so nothing favours the new code by construction:
+  - whether the probe reached its target state within budget, checked independently by the runner re-running the check after the run;
+  - requests, prompt tokens and wall time to get there;
+  - whether the first edit after a failing check targeted the right file;
+  - refused-completion loops;
+  - false completions.
+  Stage-specific measures (below) are reported alongside, but the verdict rests on the absolute ones.
+- **Repeats:** each probe runs 3 times per arm. Runs are minutes long, so this estimates run-to-run noise cheaply.
+- Probes run headless with their own runner, which drives the same server code as the app. Approvals are decided by a fixed rule, identical for both arms and recorded per run. Once the session grant exists (Step 1), the runner pre-accepts it with a recorded flag (5.3).
 
 **What each group measures**
 
-| Group | Probe examples | Measures |
+| Step | Probe examples | Measures |
 |---|---|---|
-| 1 | A located test error in the wrong file; a Python package layout; a ledger where every criterion passes; a ledger with a "none" open item; a stuck state that should deliver partial | S5: requests and prompt tokens to the first passing record, errors located correctly. S7: the chosen move matches the move the sealed author labelled correct for that state; no repeated identical move. S9: every report status matches the ledger; zero overclaims |
-| 2 | Edit a region of a 15 KB file; edit after a paged read; a second edit after a write | S4: requests and prompt tokens per successful edit, reread rate, edit failure rate, read-backs after writes (target 0) |
-| 3 | Fresh requests of each kind (game, CLI, library) | S1–S3, checked by the app: every criterion has a method and at least one is executable; commands detected for the layout; step 1 runnable; every step has a prediction; plus a few specific notes from a reviewer on whether the contract captures the request |
-| 4 | A deliberately flaky check; a "check is wrong" case; delivered workspaces with seeded defects (a shallow click test, held-out B's `href` quote injection, a plain untreated page) | S6: fault class matches the label; `unstable` detected. S8: share of seeded defects caught; flags are specific |
+| 0 | Replays of held-out A (package layout, shadowing bug), held-out B (unterminated string in the test file; unobservable `R-cli`), trial 5 (all green with `Open D6: none`) | Absolute measures only; plus refusal text names the real blocker |
+| 1 (as group 1) | A located test error in the wrong file; a Python package layout; a ledger where every criterion passes; a ledger with a "none" open item; a stuck state that should deliver partial | S5: requests and prompt tokens to the first passing record, errors located correctly. S7: the chosen move matches the move the sealed author labelled correct for that state; no repeated identical move. S9: every report status matches the ledger; zero overclaims |
+| 1 (as group 2) | Edit a region of a 15 KB file; edit after a paged read; a second edit after a write | S4: requests and prompt tokens per successful edit, reread rate, edit failure rate, read-backs after writes (target 0) |
+| 2 | Fresh requests of each kind (game, CLI, library) | S1–S3, checked by the app: every criterion has a method and at least one is executable; commands detected for the layout; step 1 runnable; every step has a prediction; plus a few specific notes from a reviewer on whether the contract captures the request |
+| 3 | A deliberately flaky check; a "check is wrong" case; delivered workspaces with seeded defects (a shallow click test, held-out B's `href` quote injection, a plain untreated page) | S6: fault class matches the label; `unstable` detected. S8: share of seeded defects caught; flags are specific |
 
-**Pass rule (light):** the targeted measures improve beyond the spread of the 3 repeats, false completions and overclaims stay at 0, and wall time per probe does not grow without a quality gain. A group that fails is reworked or reverted before the next group starts.
+**Pass rule (light):** the absolute measures improve beyond the spread of the 3 repeats on the probes a step targets, and do not regress on the others. False completions and overclaims stay at 0. Wall time per probe does not grow without a quality gain. A step that fails is reworked or reverted before the next starts.
 
-**Not measured:** full end-to-end builds. Whether to run one after group 4 is the owner's call at that point.
+**One full end-to-end run after Step 1:** a fresh build task, not a probe, on both engines, to check that the pieces add up. Further full runs are the owner's call.
 
 ## 9. Open items to check first
 
