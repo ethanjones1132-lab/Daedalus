@@ -48,6 +48,28 @@ test("quickFixes: a named source without a marker joins the root families", () =
   expect(plain.gaps).toContain("src/helper.py");
 });
 
+test("quickFixes: a fresh Python build gets a Python check from the first segment", () => {
+  const message = "Build a tally CLI as a package with tally/__init__.py and tally/__main__.py and a unittest suite under tests/";
+  const plan = buildCheckPlan(ROOT, message, files({}), false, false, { quickFixes: true });
+  expect(plan.requiredIds).toContain("python_unittest");
+  expect(plan.gaps).not.toContain("tally/__init__.py");
+  expect(plan.gaps).not.toContain("tally/__main__.py");
+});
+
+test("without quickFixes: a fresh Python build still treats named files as gaps", () => {
+  const message = "Build a tally CLI as a package with tally/__init__.py and tally/__main__.py and a unittest suite under tests/";
+  const plan = buildCheckPlan(ROOT, message, files({}), false, false);
+  expect(plan.requiredIds).toEqual([]);
+  expect(plan.gaps).toContain("tally/__init__.py");
+  expect(plan.gaps).toContain("tally/__main__.py");
+});
+
+test("quickFixes: a non-empty workspace without a marker still treats a named file as a gap", () => {
+  const plan = buildCheckPlan(ROOT, "fix tool.py", files({ "README.md": "" }), false, false, { quickFixes: true });
+  expect(plan.gaps).toContain("tool.py");
+  expect(plan.requiredIds).toEqual([]);
+});
+
 test("quickFixes: a tests package keeps the ordinary unittest command", () => {
   const workspace = files({
     "tally/__init__.py": "",

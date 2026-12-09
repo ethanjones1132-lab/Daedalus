@@ -30,7 +30,7 @@ export function buildCheckPlan(root: string, message: string, files: WorkspaceFi
     for (const file of named) {
       const nearest = nearestMarker(files, file);
       if (nearest === undefined) {
-        if (quickFixes && rootFamilies.length > 0) {
+        if (quickFixes && (rootFamilies.length > 0 || files.files().length === 0)) {
           families.add(familyOf(file));
           continue;
         }
