@@ -102,6 +102,8 @@ export interface HarnessMakerInput {
   codeMode?: boolean;
   /** Opt-in mid-work checks; the app does not run all checks only after this turn. */
   midWorkChecks?: boolean;
+  /** Per-run Phase 0 quick fixes, including the paged-read edit unlock. */
+  quickFixes?: boolean;
   /** The selector's own check runner, so a mid-work run is recorded as a check. */
   runSensors?: HarnessControllerInput["sensors"];
   onModelOutput?: (snapshot: import("./inkling-maker").LocalModelOutput) => void | Promise<void>;

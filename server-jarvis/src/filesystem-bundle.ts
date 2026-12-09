@@ -217,6 +217,70 @@ function resolutionWasRead(resolution: { path: string; canonicalPath: string }):
   return hasFileBeenRead(resolution.path) || hasFileBeenRead(resolution.canonicalPath);
 }
 
+// ── Paged read unlock (Phase 0 C2) ──────────────────────────────────────────────
+// An opted-in bundle records each read_file line window against the hash of the
+// bytes it came from, keyed by canonical path. A different hash discards the
+// old windows, so pages read before an on-disk change cannot count afterwards.
+// When the windows cover lines 1..N, the file is marked read through the same
+// markResolutionRead a whole-file read uses — no second read-flag is added.
+interface PagedReadRange {
+  from: number;
+  to: number;
+}
+
+interface PagedReadRecord {
+  sha256: string;
+  totalLines: number;
+  ranges: PagedReadRange[];
+  complete: boolean;
+}
+
+type PagedReadTracker = Map<string, PagedReadRecord>;
+
+function rangesCoverWholeFile(ranges: PagedReadRange[], totalLines: number): boolean {
+  let coveredThrough = 0;
+  for (const range of [...ranges].sort((a, b) => a.from - b.from)) {
+    if (range.from > coveredThrough + 1) break;
+    coveredThrough = Math.max(coveredThrough, range.to);
+    if (coveredThrough >= totalLines) return true;
+  }
+  return false;
+}
+
+/** True when this page completes coverage at the current hash. */
+function notePagedRead(
+  tracker: PagedReadTracker | undefined,
+  canonicalPath: string,
+  sha256: string,
+  totalLines: number,
+  from: number,
+  to: number,
+): boolean {
+  if (!tracker || to < from) return false;
+  let record = tracker.get(canonicalPath);
+  if (!record || record.sha256 !== sha256 || record.totalLines !== totalLines) {
+    record = { sha256, totalLines, ranges: [], complete: false };
+    tracker.set(canonicalPath, record);
+  }
+  if (record.complete) return false;
+  record.ranges.push({ from, to });
+  if (!rangesCoverWholeFile(record.ranges, totalLines)) return false;
+  record.complete = true;
+  return true;
+}
+
+/** A write through this bundle knows its full content, so no read-back is needed. */
+function noteBundleWrite(
+  tracker: PagedReadTracker | undefined,
+  canonicalPath: string,
+  sha256: string,
+  totalLines: number,
+): boolean {
+  if (!tracker) return false;
+  tracker.set(canonicalPath, { sha256, totalLines, ranges: [], complete: true });
+  return true;
+}
+
 /**
  * DD-112: read_file must never slurp a whole huge file into memory or into the
  * model's context. Bound the returned content to a prefix, and cap how many
@@ -507,7 +571,11 @@ export function readFileContext(output: string, budgetChars = READ_PAGE_BUDGET_C
   return combined.length <= budgetChars ? combined : fitted.text;
 }
 
-async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionContext): Promise<string> {
+async function handleReadFile(
+  args: Record<string, unknown>,
+  ctx: ExecutionContext,
+  pages?: PagedReadTracker,
+): Promise<string> {
   const resolution = resolveFilesystemPath(args.path, ctx);
   const path = resolution.canonicalPath;
   const offset = (args.offset as number) || 1;
@@ -548,6 +616,12 @@ async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionConte
     }
 
     const numbered = lines.slice(start, end).map((line, i) => `${(start + i + 1).toString().padStart(6)} | ${capLineChars(line)}`);
+    // A byte-capped prefix is only a partial view of the file, so it can never
+    // contribute to whole-file coverage even when its line count looks complete.
+    if (!coversWholeFile && !byteTruncated &&
+        notePagedRead(pages, path, sha256, lines.length, start + 1, start + numbered.length)) {
+      markResolutionRead(resolution);
+    }
     const fingerprint = { path, exists: true, bytes: totalBytes, sha256 };
     ctx.onFileFingerprint?.(fingerprint);
     if (coversWholeFile && ctx.onWholeFileRead && lines.every((line) => line.length <= READ_FILE_MAX_LINE_CHARS)) {
@@ -597,7 +671,11 @@ async function handleReadFile(args: Record<string, unknown>, ctx: ExecutionConte
  */
 export { stripLineNumberGutter };
 
-async function handleWriteFile(args: Record<string, unknown>, ctx: ExecutionContext): Promise<string> {
+async function handleWriteFile(
+  args: Record<string, unknown>,
+  ctx: ExecutionContext,
+  pages?: PagedReadTracker,
+): Promise<string> {
   const resolution = resolveFilesystemPath(args.path, ctx, true);
   const path = resolution.canonicalPath;
   const content = args.content as string;
@@ -619,6 +697,7 @@ async function handleWriteFile(args: Record<string, unknown>, ctx: ExecutionCont
   const after = await fingerprintFile(path);
   recordWriteEffect(ctx, { toolName: "write_file", path: resolution.path, before, after });
   const lines = content.split("\n").length;
+  if (noteBundleWrite(pages, path, contentSha256(content), lines)) markResolutionRead(resolution);
   return `Wrote ${lines} lines to ${args.path}`;
 }
 
@@ -1004,10 +1083,19 @@ async function assertSearchDirectory(path: string): Promise<void> {
 
 // ── Registration ────────────────────────────────────────────────────────────────
 
+export interface RegisterFilesystemBundleOptions {
+  /** Record read_file line windows per content hash; a full union unlocks edits. */
+  pagedReadUnlock?: boolean;
+}
+
 /** Register all 7 filesystem tools (chat/agent surfaces). */
-export function registerFilesystemBundle(rt: ToolRuntime): void {
-  rt.register(READ_FILE_DEF, (a, c) => handleReadFile(a, c));
-  rt.register(WRITE_FILE_DEF, (a, c) => handleWriteFile(a, c));
+export function registerFilesystemBundle(
+  rt: ToolRuntime,
+  options: RegisterFilesystemBundleOptions = {},
+): void {
+  const pages: PagedReadTracker | undefined = options.pagedReadUnlock === true ? new Map() : undefined;
+  rt.register(READ_FILE_DEF, (a, c) => handleReadFile(a, c, pages));
+  rt.register(WRITE_FILE_DEF, (a, c) => handleWriteFile(a, c, pages));
   rt.register(EDIT_FILE_DEF, (a, c) => handleEditFile(a, c));
   rt.register(MULTI_EDIT_DEF, (a, c) => handleMultiEdit(a, c));
   rt.register(APPLY_PATCH_DEF, (a, c) => handleApplyPatch(a, c));

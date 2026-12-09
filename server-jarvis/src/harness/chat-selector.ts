@@ -292,6 +292,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           conversation: makerConversation,
           chat_authority: true,
           ...(flags.midWorkChecks ? { midWorkChecks: true, runSensors: runChecks } : {}),
+          ...(flags.quickFixes ? { quickFixes: true } : {}),
           lastConfirmedEffect: () => {
             const latest = (latestWrittenPath
               ? ledger.files.find((file) => file.path === latestWrittenPath && file.written)

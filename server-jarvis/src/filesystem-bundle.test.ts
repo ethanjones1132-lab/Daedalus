@@ -42,6 +42,12 @@ function makeRuntime(): ToolRuntime {
   return rt;
 }
 
+function makePagedReadRuntime(): ToolRuntime {
+  const rt = createToolRuntime();
+  registerFilesystemBundle(rt, { pagedReadUnlock: true });
+  return rt;
+}
+
 function makeCtx(workspace: string, surface: ExecutionContext["surface"] = "chat"): ExecutionContext {
   const cfg = defaultConfig();
   cfg.jarvis_path = workspace;
@@ -687,6 +693,104 @@ describe("FilesystemBundle > read_file continuation note (2026-07-18)", () => {
     expect(hasFileBeenRead(resolved)).toBe(true);
     expect(fingerprints.map(({ sha256 }) => sha256)).toEqual([hash, hash]);
     expect(wholeFileReads.map(({ sha256 }) => sha256)).toEqual([hash]);
+  });
+});
+
+describe("FilesystemBundle > paged reads unlock edits (C2)", () => {
+  const PAGED_SOURCE = Array.from({ length: 300 }, (_, index) => `line ${index + 1}`).join("\n");
+  const PAGED_PAGES = [[1, 120], [121, 120], [241, 120]] as const;
+
+  async function readPages(rt: ToolRuntime, ctx: ExecutionContext, pages: ReadonlyArray<readonly [number, number]>) {
+    for (const [offset, limit] of pages) {
+      const result = await rt.execute(call("read_file", { path: "paged.txt", offset, limit }), ctx);
+      expect(result.is_error).toBe(false);
+      const metadata = readFilePageMetadata(result.output)!;
+      expect(metadata.from).toBe(offset);
+      expect(metadata.to).toBe(Math.min(offset + limit - 1, 300));
+    }
+  }
+
+  test("pages covering every line unlock edit_file when pagedReadUnlock is on", async () => {
+    const ws = makeTempWorkspace();
+    writeFileSync(join(ws, "paged.txt"), PAGED_SOURCE);
+    const rt = makePagedReadRuntime();
+    const ctx = makeCtx(ws);
+    const resolved = resolve(ws, "paged.txt");
+
+    await readPages(rt, ctx, PAGED_PAGES.slice(0, 2));
+    expect(hasFileBeenRead(resolved)).toBe(false);
+
+    await readPages(rt, ctx, PAGED_PAGES.slice(2));
+    expect(hasFileBeenRead(resolved)).toBe(true);
+    const edit = await rt.execute(
+      call("edit_file", { path: "paged.txt", old_string: "line 241", new_string: "LINE 241" }),
+      ctx,
+    );
+    expect(edit.is_error).toBe(false);
+    expect(readFileSync(join(ws, "paged.txt"), "utf-8")).toContain("LINE 241");
+  });
+
+  test("the same pages without pagedReadUnlock keep today's refusal", async () => {
+    const ws = makeTempWorkspace();
+    writeFileSync(join(ws, "paged.txt"), PAGED_SOURCE);
+    const rt = makeRuntime();
+    const ctx = makeCtx(ws);
+
+    await readPages(rt, ctx, PAGED_PAGES);
+    expect(hasFileBeenRead(resolve(ws, "paged.txt"))).toBe(false);
+    const edit = await rt.execute(
+      call("edit_file", { path: "paged.txt", old_string: "line 241", new_string: "LINE 241" }),
+      ctx,
+    );
+    expect(edit.is_error).toBe(true);
+    expect(edit.error).toBe(`Error: File "paged.txt" has not been read yet in this conversation. Call read_file on "paged.txt" first, then retry your edit with the exact content you see.`);
+    expect(readFileSync(join(ws, "paged.txt"), "utf-8")).toContain("line 241");
+  });
+
+  test("pages read before a change on disk never count at the new hash", async () => {
+    const ws = makeTempWorkspace();
+    const file = join(ws, "paged.txt");
+    writeFileSync(file, PAGED_SOURCE);
+    const rt = makePagedReadRuntime();
+    const ctx = makeCtx(ws);
+    const resolved = resolve(ws, "paged.txt");
+
+    await readPages(rt, ctx, PAGED_PAGES.slice(0, 2));
+    writeFileSync(file, PAGED_SOURCE.replace("line 200", "LINE 200"));
+    await readPages(rt, ctx, PAGED_PAGES.slice(2));
+    expect(hasFileBeenRead(resolved)).toBe(false);
+    const blocked = await rt.execute(
+      call("edit_file", { path: "paged.txt", old_string: "line 241", new_string: "LINE 241" }),
+      ctx,
+    );
+    expect(blocked.is_error).toBe(true);
+    expect(blocked.error).toContain("has not been read yet");
+
+    await readPages(rt, ctx, PAGED_PAGES.slice(0, 2));
+    expect(hasFileBeenRead(resolved)).toBe(true);
+    const edit = await rt.execute(
+      call("edit_file", { path: "paged.txt", old_string: "line 241", new_string: "LINE 241" }),
+      ctx,
+    );
+    expect(edit.is_error).toBe(false);
+  });
+
+  test("write_file through the bundle unlocks edit_file without a read", async () => {
+    const ws = makeTempWorkspace();
+    const rt = makePagedReadRuntime();
+    const ctx = makeCtx(ws);
+
+    const write = await rt.execute(
+      call("write_file", { path: "written.txt", content: "alpha\nbeta\ngamma" }),
+      ctx,
+    );
+    expect(write.is_error).toBe(false);
+    const edit = await rt.execute(
+      call("edit_file", { path: "written.txt", old_string: "beta", new_string: "BETA" }),
+      ctx,
+    );
+    expect(edit.is_error).toBe(false);
+    expect(readFileSync(join(ws, "written.txt"), "utf-8")).toBe("alpha\nBETA\ngamma");
   });
 });
 

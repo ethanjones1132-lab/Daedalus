@@ -63,6 +63,8 @@ export interface HarnessMakerToolOptions {
   onFileEvidence?: HarnessMakerInput["onFileEvidence"];
   /** Chat turns that check during the work get run_sensors and located evidence. */
   midWorkChecks?: boolean;
+  /** Phase 0 quick fixes, including paged reads that cover a whole file. */
+  quickFixes?: boolean;
   /** Journal hook. The filesystem handler calls it when a write settles. */
   onWriteIntent?: ExecutionContext["onWriteIntent"];
   onWriteSettled?: ExecutionContext["onWriteSettled"];
@@ -83,7 +85,11 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
   const allowed = readOnly ? READ_ONLY_PROJECT_TOOLS
     : input.chat_authority ? new Set([...PROJECT_TOOLS, "multi_edit"]) : PROJECT_TOOLS;
   const runtime = createToolRuntime();
-  registerFilesystemBundle(runtime);
+  if (input.quickFixes === true) {
+    registerFilesystemBundle(runtime, { pagedReadUnlock: true });
+  } else {
+    registerFilesystemBundle(runtime);
+  }
   const ctx = makeExecutionContext(chatApproval ? "chat" : "agent", {
     ...config, jarvis_path: projectRoot,
     tools: { ...config.tools, sandbox_mode: "strict", allowed_roots: [] },

@@ -842,7 +842,8 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     manifest, round, signal, briefValues, instructions, stateCard, continueConversation, conversation,
     read_only, audit, budget_left, requestApproval, chat_authority, codeMode, onFileEvidence, onWriteIntent, onWriteSettled,
     resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle,
-    workDeadlineAt, lastConfirmedEffect, alreadySeen, openRequirements, midWorkChecks, runSensors: recordedSensors,
+    workDeadlineAt, lastConfirmedEffect, alreadySeen, openRequirements, midWorkChecks, quickFixes,
+    runSensors: recordedSensors,
   }) => {
     const readOnly = read_only === true;
     const local = localMakerFor(manifest, signal);
@@ -889,6 +890,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
           ...(requestApproval ? { requestApproval } : {}),
           ...(chat_authority ? { chat_authority } : {}),
           ...(midWorkChecks === true ? { midWorkChecks: true } : {}),
+          ...(quickFixes === true ? { quickFixes: true } : {}),
           ...(onFileEvidence ? { onFileEvidence } : {}),
           ...(onWriteIntent ? { onWriteIntent } : {}),
           ...(onWriteSettled ? { onWriteSettled } : {}),
