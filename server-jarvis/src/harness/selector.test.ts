@@ -2100,6 +2100,39 @@ test("a green pricing suite does not close a missing README", async () => {
   expect(choices).toBe(3);
 });
 
+test("quickFixes: a successful report names a requirement no check can observe", async () => {
+  const request = "Build a tally CLI with bun_test";
+  const contract = deriveContract({ request, audit: false, readOnly: false, requiredVerifierIds: ["bun_test"] });
+  expect(contract.requirements.map((requirement) => requirement.id)).toEqual(["R-bun_test", "R-cli"]);
+  const note = "R-cli: no check can observe this; not verified";
+  const run = (quickFixes?: boolean) => {
+    let choices = 0;
+    return runSelectorLoop({
+      request, readOnly: false, planning: false, gaps: [], requiredIds: ["bun_test"],
+      contract, ...(quickFixes === true ? { quickFixes: true } : {}),
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      choose: async () => {
+        choices += 1;
+        return JSON.stringify({ choice: choices === 1 ? "worker" : "request_complete" });
+      },
+      runAttachment: async (): Promise<AttachmentEvidence> => ({
+        harnessId: "worker", run_id: "r", stop_reason: "passed", rounds: 1,
+        narrative: "Done D1: implemented the tally CLI",
+        written_paths: ["cli.ts"],
+        sensors: { counter_vector: { bun_test: 0 }, sensors: [passed("bun_test")] },
+      }),
+    });
+  };
+
+  const fixed = await run(true);
+  expect(fixed.subtype).toBe("success");
+  expect(fixed.text).toContain(note);
+
+  const plain = await run();
+  expect(plain.subtype).toBe("partial");
+  expect(plain.text).not.toContain(note);
+});
+
 test("the finalization window checks settled work instead of starting another harness", async () => {
   let clock = 0;
   let started = 0;

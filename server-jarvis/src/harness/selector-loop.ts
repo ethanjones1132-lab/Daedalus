@@ -103,6 +103,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
   let primedRead = "";
   let missingWorkRecoveryUsed = false;
   let recoveryDirective: string | undefined;
+  let unobservableNotes: string[] = [];
   let lastCompletionGate: SelectorLoopResult["completionGate"];
   const requested = input.audit ? requestedScope(input.request) : [];
   let fallbackLedger = createLedger({ workId: "loop", sessionId: "loop", objective: input.request, workspace: "" });
@@ -383,6 +384,9 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
           ...(input.browserFiles ? { fingerprint: fingerprintTextFiles(input.browserFiles()) } : {}),
         }, [...receiptsFromSensors(input.contract, sensors), ...browserReceipts], { quickFixes: input.quickFixes === true })
       : undefined;
+    unobservableNotes = input.quickFixes === true && contractDecision?.terminal === "success"
+      ? contractDecision.visible.filter((line) => line.endsWith(": no check can observe this; not verified"))
+      : [];
     if (contractDecision && contractDecision.terminal !== "success") {
       const visible = contractDecision.visible.length > 0 ? ` Visible: ${contractDecision.visible.join("; ")}.` : "";
       let causes = contractDecision.gaps;
@@ -438,7 +442,8 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       const refusal = "No workspace write was recorded for a requested deliverable.";
       return finish("partial", finalText(input, deliverables, paths, sensors, refusal, "missing_deliverable", lastReport), "missing_deliverable");
     }
-    const report = finalText(input, deliverables, paths, sensors, undefined, undefined, lastReport);
+    const notes = input.quickFixes === true && unobservableNotes.length > 0 ? `\n${unobservableNotes.join("\n")}` : "";
+    const report = finalText(input, deliverables, paths, sensors, undefined, undefined, lastReport) + notes;
     return finish("success", input.artifact
       ? `${report.replace("Checks: none ran.", "Command checks: none required.")}\nVerified read-back: ${input.artifact.path}.`
       : report);
