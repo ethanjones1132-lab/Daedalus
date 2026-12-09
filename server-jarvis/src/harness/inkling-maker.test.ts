@@ -57,10 +57,11 @@ function fakeMaker(replies: unknown[], fails: string[] = [], intercept?: (call: 
     },
   }));
   const signal = new AbortController().signal;
-  const run = (round = 1, audit = false) => runInklingMaker({
+  const run = (round = 1, audit = false, options: { stageFinish?: boolean; onAction?: (action: { kind: "tool_call"; tool: string } | { kind: "finish" }) => void } = {}) => runInklingMaker({
     audit,
     prompt: "Fix the scratch project", backend: { base_url: "http://127.0.0.1:8080/v1", model },
     signal, round, tools,
+    ...options,
     recordEvent: (event) => { events.push(event); },
     request: async (_url, init) => {
       requests.push(JSON.parse(String(init.body)));
@@ -509,6 +510,53 @@ describe("Inkling maker tool loop", () => {
     expect(format.json_schema.strict).toBe(true);
     expect(format.json_schema.schema.anyOf[1].properties).toMatchObject({
       tool: { const: "read_file" }, arguments: { required: ["path"], additionalProperties: false },
+    });
+  });
+
+  test("stage finish maps its structured fields to a decision and preserves the summary narrative", async () => {
+    const maker = fakeMaker([{
+      action: "finish", move: "ask", reason: "Need user input", cause_ref: "sensor:missing", question: "Which account?",
+      owner_only: "credential", summary: "Waiting for account access.", how_to_use: "Provide a test account.",
+    }]);
+    expect(await maker.run(1, false, { stageFinish: true })).toEqual({
+      ok: true,
+      narrative: "Waiting for account access.",
+      decision: {
+        move: "ask", reason: "Need user input", causeRef: "sensor:missing", question: "Which account?",
+        ownerOnly: "credential", summary: "Waiting for account access.", howToUse: "Provide a test account.",
+      },
+    });
+    expect(maker.requests[0]!.response_format.json_schema.schema.anyOf[0].required)
+      .toEqual(["action", "move", "reason", "cause_ref", "question", "owner_only", "summary", "how_to_use"]);
+  });
+
+  test("stage finish missing move uses the ordinary invalid-action correction", async () => {
+    const maker = fakeMaker([
+      { action: "finish", reason: "Need input", cause_ref: "", question: "", owner_only: "none", summary: "Retry", how_to_use: "" },
+      { action: "finish", move: "next_step", reason: "Ready", cause_ref: "", question: "", owner_only: "none", summary: "Done", how_to_use: "" },
+    ]);
+    expect(await maker.run(1, false, { stageFinish: true })).toMatchObject({ ok: true, narrative: "Done" });
+    expect(maker.requests).toHaveLength(2);
+    expect(maker.requests[1]!.messages.at(-1)?.content).toBe("No complete maker action was returned. Send one complete JSON action.");
+  });
+
+  test("onAction reports accepted tool calls then finish", async () => {
+    const actions: Array<{ kind: "tool_call"; tool: string } | { kind: "finish" }> = [];
+    const maker = fakeMaker([read("a.ts"), { action: "finish", move: "review", reason: "Checked", cause_ref: "", question: "", owner_only: "none", summary: "Done", how_to_use: "" }]);
+    await maker.run(1, false, { stageFinish: true, onAction: action => actions.push(action) });
+    expect(actions).toEqual([{ kind: "tool_call", tool: "read_file" }, { kind: "finish" }]);
+  });
+
+  test("without stageFinish the response schema remains unchanged", async () => {
+    const maker = fakeMaker([finish]);
+    await maker.run();
+    expect(maker.requests[0]!.response_format).toEqual({
+      type: "json_schema",
+      json_schema: { name: "harness_maker_action", strict: true, schema: { anyOf: [
+        { type: "object", properties: { action: { const: "finish" }, summary: { type: "string" } }, required: ["action", "summary"], additionalProperties: false },
+        { type: "object", properties: { action: { const: "tool_call" }, tool: { const: "read_file" }, arguments: { type: "object", properties: { path: { type: "string", description: "path" } }, required: ["path"], additionalProperties: false } }, required: ["action", "tool", "arguments"], additionalProperties: false },
+        { type: "object", properties: { action: { const: "tool_call" }, tool: { const: "shell" }, arguments: { type: "object", properties: { command: { type: "string", description: "command" } }, required: ["command"], additionalProperties: false } }, required: ["action", "tool", "arguments"], additionalProperties: false },
+      ] } },
     });
   });
 

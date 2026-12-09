@@ -83,6 +83,27 @@ test("worker reproduces today's loop", async () => {
   expect(await runEngine(capped.input)).toMatchObject({ stop_reason: "max_rounds", rounds: 2 });
 });
 
+test("structured maker decision and action observer reach the harness run result", async () => {
+  const decision = {
+    move: "ask" as const, reason: "Credential required", causeRef: "sensor:tests", question: "Provide access?",
+    ownerOnly: "credential" as const, summary: "Waiting for credentials.", howToUse: "Supply a test credential.",
+  };
+  const actions: unknown[] = [];
+  const { input } = setup({
+    stageFinish: true,
+    onAction: (action) => { actions.push(action); },
+    runMaker: async (makerInput) => {
+      expect(makerInput.stageFinish).toBe(true);
+      makerInput.onAction?.({ kind: "tool_call", tool: "read_file" });
+      makerInput.onAction?.({ kind: "finish" });
+      return { decision };
+    },
+  });
+
+  expect(await runEngine(input)).toMatchObject({ decision });
+  expect(actions).toEqual([{ kind: "tool_call", tool: "read_file" }, { kind: "finish" }]);
+});
+
 test("round 2 sees round 1's report, writes and failed edit", async () => {
   let ledger = createLedger({ workId: "loop", sessionId: "loop", objective: "Update the handler", workspace: "/workspace/project" });
   const prompts: string[] = [];

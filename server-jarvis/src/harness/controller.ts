@@ -5,6 +5,7 @@ import type { HarnessManifest } from "./manifest";
 import type { RunBudget } from "./module";
 import type { HarnessRoundInput, HarnessStore } from "./store";
 import type { HarnessMakerConversation, HarnessMakerTool } from "./inkling-maker";
+import type { StageDecision } from "./stages/types";
 
 export { MAX_DEADLINE_MS } from "./engine";
 
@@ -35,6 +36,8 @@ export interface HarnessRunResult {
   maker_failure?: HarnessMakerFailure;
   /** Basenames successfully read during this attachment. */
   reads?: string[];
+  /** Structured decision returned by a stage-enabled maker finish. */
+  decision?: StageDecision;
 }
 
 /** A mutating chat tool the turn cannot retry through another role. */
@@ -93,6 +96,10 @@ export interface HarnessMakerInput {
   read_only?: boolean;
   /** A report of observed defects and later changes, with no workspace writes. */
   audit?: boolean;
+  /** Opt into the stage-specific structured finish contract. */
+  stageFinish?: boolean;
+  /** Called once for each accepted model action. */
+  onAction?: (action: { kind: "tool_call"; tool: string } | { kind: "finish" }) => void;
   /**
    * Chat selector turns use the session's own tool authority. Harness-page
    * runs leave this unset and keep the pre-authorized maker gate.
@@ -231,6 +238,7 @@ export interface HarnessControllerInput {
       narrative?: string;
       written_paths?: string[];
       write_block?: WriteBlock;
+      decision?: StageDecision;
     } & HarnessMakerUsage & HarnessMakerFailure) | void>;
   /** The actual model for a maker that runs outside the delegate pool. */
   localMakerModel?: (input: { manifest: HarnessManifest; signal: AbortSignal }) => string | undefined;
@@ -239,6 +247,10 @@ export interface HarnessControllerInput {
   agents?: readonly OrchestratorAgent[];
   /** Pre-generated run id so a caller can address the run before the loop settles. */
   run_id?: string;
+  /** Opt into the stage finish action shape for every maker round. */
+  stageFinish?: boolean;
+  /** Observer for accepted maker actions; used by stage coordination. */
+  onAction?: HarnessMakerInput["onAction"];
   /** Values for this run's brief template, threaded into its maker and checker prompts. */
   briefValues?: HarnessBriefValues;
   /**

@@ -11,6 +11,7 @@ import type {
   HarnessStopReason,
   WriteBlock,
 } from "./controller";
+import type { StageDecision } from "./stages/types";
 import {
   assessEscalationPlan, noteConsultation, reportSelfReportedStuck, resetEscalation, runConsultation,
 } from "./escalation";
@@ -236,6 +237,7 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
   let lastRoundFocused = false;
   let skippedSensors = false;
   let writeBlock: WriteBlock | undefined;
+  let stageDecision: StageDecision | undefined;
   const narratives: string[] = [];
   const writtenPaths: string[] = [];
   const history: EngineEvent[] = [];
@@ -429,6 +431,8 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
           ...(policy.instructions && !input.audit ? { instructions: policy.instructions } : {}),
           ...(readOnly ? { read_only: true } : {}),
           ...(readOnly && input.audit ? { audit: true } : {}),
+          ...(input.stageFinish ? { stageFinish: true } : {}),
+          ...(input.onAction ? { onAction: input.onAction } : {}),
           workDeadlineAt: currentDeadline,
         }));
       } catch (error) {
@@ -444,6 +448,7 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
       const roundCost = maker?.cost_usd;
       if (typeof roundCost === "number" && Number.isFinite(roundCost) && roundCost > 0) chargeReported(roundCost);
       if (maker?.write_block) writeBlock = maker.write_block;
+      if (maker?.decision) stageDecision = maker.decision;
       if (typeof maker?.narrative === "string" && maker.narrative.trim()) narratives.push(maker.narrative.trim());
       if (Array.isArray(maker?.written_paths)) {
         for (const written of maker.written_paths) {
@@ -704,5 +709,6 @@ export async function runEngine(input: EngineInput): Promise<HarnessRunResult> {
     ...(skippedSensors ? { skipped_sensors: true } : {}),
     ...(writeBlock ? { write_block: writeBlock } : {}),
     ...(makerFailure ? { maker_failure: makerFailure } : {}),
+    ...(stageDecision ? { decision: stageDecision } : {}),
   };
 }

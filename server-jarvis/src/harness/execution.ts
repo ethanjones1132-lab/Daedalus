@@ -83,7 +83,7 @@ export interface HarnessMakerTurnInput {
  * measured. Every optional stays optional so a value nobody reported reaches
  * the run record as absent, never as an invented zero.
  */
-export type HarnessMakerTurnResult = { ok: boolean; narrative?: string; cost_usd?: number } &
+export type HarnessMakerTurnResult = { ok: boolean; narrative?: string; decision?: import("./stages/types").StageDecision; cost_usd?: number } &
   HarnessMakerUsage & HarnessMakerFailure;
 
 /**
@@ -840,7 +840,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
 
   const runMaker: HarnessControllerInput["runMaker"] = async ({
     manifest, round, signal, briefValues, instructions, stateCard, continueConversation, conversation,
-    read_only, audit, budget_left, requestApproval, chat_authority, codeMode, onFileEvidence, onWriteIntent, onWriteSettled,
+    read_only, audit, stageFinish, onAction, budget_left, requestApproval, chat_authority, codeMode, onFileEvidence, onWriteIntent, onWriteSettled,
     resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle,
     workDeadlineAt, lastConfirmedEffect, alreadySeen, openRequirements, midWorkChecks, quickFixes, extraTools,
     runSensors: recordedSensors,
@@ -881,6 +881,8 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
           stopOnWriteDenial: true,
         } : {}),
         ...(readOnly && audit ? { audit: true } : {}),
+        ...(stageFinish ? { stageFinish: true } : {}),
+        ...(onAction ? { onAction } : {}),
         ...(profile ? { profile } : {}),
         ...(workDeadlineAt !== undefined ? { workDeadlineAt } : {}),
         tools: createHarnessMakerTools({
@@ -914,6 +916,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
       const makerReport = {
         cost_usd: 0,
         ...(turn.narrative ? { narrative: turn.narrative } : {}),
+        ...(turn.ok && turn.decision ? { decision: turn.decision } : {}),
         ...(writtenPaths.length > 0 ? { written_paths: [...writtenPaths] } : {}),
         ...(!turn.ok && turn.writeBlock ? { write_block: turn.writeBlock } : {}),
       };
@@ -1045,7 +1048,10 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     }
     const cost = typeof turn.cost_usd === "number" ? { cost_usd: turn.cost_usd } : {};
     const usage = makerUsageOf(turn);
-    const report = turn.narrative ? { narrative: turn.narrative } : {};
+    const report = {
+      ...(turn.narrative ? { narrative: turn.narrative } : {}),
+      ...(turn.ok && turn.decision ? { decision: turn.decision } : {}),
+    };
     return turn.ok ? { ...usage, ...cost, ...report } : { failed: true, ...makerFailureOf(turn), ...usage, ...cost, ...report };
   };
 
