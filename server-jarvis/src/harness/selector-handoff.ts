@@ -1,7 +1,13 @@
 import type { HarnessSensorBatch } from "./controller";
+import { locateErrors, renderLocated } from "./locate-errors";
 import { sensorPassed } from "./selector-gate";
 
-export function renderSensorEvidence(batch: HarnessSensorBatch | undefined, diagnostic = false): string {
+export function renderSensorEvidence(
+  batch: HarnessSensorBatch | undefined,
+  diagnostic = false,
+  options?: { located?: { root: string } },
+): string {
+  const located = options?.located;
   if (!batch || batch.sensors.length === 0) return "";
   return batch.sensors.map((sensor) => {
     const output = `${sensor.stdout ?? ""}\n${sensor.stderr ?? ""}`;
@@ -18,7 +24,12 @@ export function renderSensorEvidence(batch: HarnessSensorBatch | undefined, diag
     ].filter(Boolean);
     const head = `${sensor.sensor_id}: ${status}${counts.length ? ` (${counts.join(", ")})` : ""}`;
     if (!diagnostic || passed) return head;
-    const excerpt = failureExcerpt(output);
+    const excerpt = located
+      ? (() => {
+          const found = locateErrors(output, located.root);
+          return found.errors.length ? renderLocated(found.errors, found.omitted) : failureExcerpt(output);
+        })()
+      : failureExcerpt(output);
     return excerpt ? `${head}. ${excerpt}` : head;
   }).join("\n");
 }

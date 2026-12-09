@@ -176,7 +176,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     const browserCheck = summary.match(/^(Browser (?:entry|dependencies|interaction|layout)) · (?:pass|fail|missing|stale) · /);
     if (browserCheck) browserChecks.set(browserCheck[1]!, summary);
     const check = parseLedgerCheck(summary, fingerprint);
-    if (check) ledger = recordLedgerCheck(ledger, excerpt ? { ...check, excerpt: excerpt.slice(0, 500) } : check);
+    if (check) ledger = recordLedgerCheck(ledger, excerpt ? { ...check, excerpt: excerpt.slice(0, flags.quickFixes ? 1_500 : 500) } : check);
     journal?.record({ kind: "check", eventKey: `${source}:${attachmentCount}:${summary}`, payload: { summary } });
     await input.onCheck?.(summary);
   };
@@ -273,7 +273,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           if (checkAudit) auditBatch = batch;
           for (const sensor of batch.sensors) {
             const diagnostic = sensor.status === "nonzero" || sensor.status === "failed"
-              ? renderSensorEvidence({ counter_vector: {}, sensors: [sensor] }, true)
+              ? renderSensorEvidence({ counter_vector: {}, sensors: [sensor] }, true,
+                flags.quickFixes ? { located: { root: input.workspace } } : undefined)
               : undefined;
             await recordCheck(sensor.sensor_id + " · " + sensor.status, null, "check", diagnostic);
           }
