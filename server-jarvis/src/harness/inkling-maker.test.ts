@@ -7,6 +7,7 @@ import { runInklingMaker, type HarnessMakerActivityEvent, type HarnessMakerConve
 import { stableMakerProfile } from "./maker-profile";
 import { createHarnessMakerTools, isScratchProbePath } from "./maker-tools";
 import { inferenceMetricsSnapshot } from "../inference-metrics";
+import { createEditLinesTool } from "./stages/edit-lines-tool";
 
 const read = (path: unknown) => ({ action: "tool_call", tool: "read_file", arguments: { path } });
 const finish = { action: "finish", summary: "Done" };
@@ -510,6 +511,29 @@ describe("Inkling maker tool loop", () => {
     expect(format.json_schema.strict).toBe(true);
     expect(format.json_schema.schema.anyOf[1].properties).toMatchObject({
       tool: { const: "read_file" }, arguments: { required: ["path"], additionalProperties: false },
+    });
+  });
+
+  test("preserves edit_lines strict item schema and batch cap in response_format", async () => {
+    const tool = createEditLinesTool({
+      root: process.cwd(), seen: () => true, ask: async () => true, onEdited: () => {}, signal: new AbortController().signal,
+    });
+    const requests: Array<Record<string, any>> = [];
+    await runInklingMaker({
+      prompt: "edit a file", backend: { base_url: "http://127.0.0.1:8080/v1", model: "qwen" }, round: 1,
+      signal: new AbortController().signal, tools: [tool], recordEvent: () => {},
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(finish) } }] });
+      },
+    });
+    expect(requests[0]!.response_format.json_schema.schema.anyOf[1].properties.arguments.properties.edits).toEqual({
+      type: "array", description: "Non-overlapping line edits.", maxItems: 12,
+      items: {
+        type: "object",
+        properties: { from: { type: "integer" }, to: { type: "integer" }, replacement: { type: "string" } },
+        required: ["from", "to", "replacement"], additionalProperties: false,
+      },
     });
   });
 

@@ -1,7 +1,8 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { contentSha256 } from "../../orchestration/content-fingerprint";
 import type { HarnessMakerTool } from "../inkling-maker";
+import type { ToolParameter } from "../../tool-types";
 import type { ApprovalRequest } from "./grant";
 
 export interface EditLinesToolInput {
@@ -13,6 +14,20 @@ export interface EditLinesToolInput {
 }
 
 interface LineEdit { from: number; to: number; replacement: string }
+
+// ToolParameter models only a subset of JSON Schema; retain the complete strict
+// item schema at runtime for the maker's response_format.
+const EDITS_PARAMETER = {
+  type: "array",
+  description: "Non-overlapping line edits.",
+  maxItems: 12,
+  items: {
+    type: "object",
+    properties: { from: { type: "integer" }, to: { type: "integer" }, replacement: { type: "string" } },
+    required: ["from", "to", "replacement"],
+    additionalProperties: false,
+  },
+} as unknown as ToolParameter;
 
 function lineCount(text: string): string[] {
   return text.split(/\r?\n/);
@@ -32,7 +47,7 @@ export function createEditLinesTool(input: EditLinesToolInput): HarnessMakerTool
         properties: {
           path: { type: "string", description: "File path, resolved against the workspace root." },
           sha8: { type: "string", description: "First 8 hex characters of the SHA-256 from read_file or the previous edit_lines result." },
-          edits: { type: "array", description: "Non-overlapping line edits.", items: { type: "object", description: "A 1-based inclusive range and replacement text." } },
+          edits: EDITS_PARAMETER,
         },
         required: ["path", "sha8", "edits"],
       },
@@ -45,7 +60,13 @@ export function createEditLinesTool(input: EditLinesToolInput): HarnessMakerTool
         return invalid("Provide a path, an 8-character sha8, and one or more edits with integer from/to lines and replacement text.");
       }
       const edits = args.edits as LineEdit[];
-      const target = resolve(input.root, args.path);
+      const root = resolve(input.root);
+      const normalizedInputPath = args.path.replace(/\\/g, "/");
+      const target = resolve(root, normalizedInputPath);
+      const relativeTarget = relative(root, target);
+      const insideRoot = relativeTarget !== "" && relativeTarget !== ".." &&
+        !relativeTarget.startsWith(`..${sep}`) && !isAbsolute(relativeTarget);
+      const displayPath = insideRoot ? relativeTarget.replace(/\\/g, "/") : target;
       let bytes: Buffer;
       try { bytes = await readFile(target); }
       catch (error) {
@@ -85,7 +106,6 @@ export function createEditLinesTool(input: EditLinesToolInput): HarnessMakerTool
           if (conflict) return invalid("Edits overlap or insert at the same line; submit non-overlapping ranges.");
         }
       }
-      const displayPath = args.path;
       for (const edit of edits) {
         const insertion = edit.to === edit.from - 1;
         const wasSeen = insertion

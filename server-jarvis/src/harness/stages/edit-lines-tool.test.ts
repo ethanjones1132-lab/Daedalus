@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { contentSha256 } from "../../orchestration/content-fingerprint";
@@ -68,7 +68,7 @@ test("rejects stale hashes and unseen ranges before approval without changing th
     expect(stale.output).toContain(`${f.path} changed since you read it (now ${contentSha256(source).slice(0, 8)}). Re-read lines 2-2 and retry.`);
     const unseen = await tool.execute({ path: f.path, sha8: contentSha256(source).slice(0, 8), edits: [{ from: 2, to: 2, replacement: "changed" }] });
     expect(unseen).toMatchObject({ ok: false, errorCode: "edit_precondition" });
-    expect(unseen.output).toContain(`Read lines 2-2 of ${f.path} before editing them.`);
+    expect(unseen.output).toContain("Read lines 2-2 of file.txt before editing them.");
     expect(asks).toHaveLength(0);
     expect(await readFile(f.path, "utf8")).toBe(source);
   } finally { await f.cleanup(); }
@@ -111,8 +111,33 @@ test("preserves CRLF and asks before editing outside the root", async () => {
     const { tool, asks } = setup(f.root);
     const result = await tool.execute({ path: outside, sha8: contentSha256(source).slice(0, 8), edits: [{ from: 2, to: 2, replacement: "updated" }] });
     expect(result.ok).toBe(true);
+    expect(result.path).toBe(outside);
     expect(await readFile(outside, "utf8")).toBe("one\r\nupdated\r\nthree");
     expect(asks).toHaveLength(1);
     await rm(resolve(outside, ".."), { recursive: true, force: true });
   } finally { await f.cleanup(); }
+});
+
+test("uses canonical workspace-relative paths for seen ranges and edit events", async () => {
+  const root = await mkdtemp(join(tmpdir(), "jarvis relative edit "));
+  const file = join(root, "src", "a.ts");
+  await mkdir(join(root, "src"));
+  await writeFile(file, "one\ntwo\nthree");
+  try {
+    const seenPaths: string[] = [];
+    const editedPaths: string[] = [];
+    const { tool, asks } = setup(root, {
+      seen: (path) => { seenPaths.push(path); return true; },
+      onEdited: (event) => { editedPaths.push(event.path); },
+    });
+    for (const path of ["./src/a.ts", "src\\a.ts", file]) {
+      const current = await readFile(file, "utf8");
+      const result = await tool.execute({ path, sha8: contentSha256(current).slice(0, 8), edits: [{ from: 1, to: 1, replacement: "one" }] });
+      expect(result.ok).toBe(true);
+      expect(result.path).toBe("src/a.ts");
+    }
+    expect(seenPaths).toEqual(["src/a.ts", "src/a.ts", "src/a.ts"]);
+    expect(editedPaths).toEqual(["src/a.ts", "src/a.ts", "src/a.ts"]);
+    expect(asks.map((request) => (request as { arguments: { path: string } }).arguments.path)).toEqual(["src/a.ts", "src/a.ts", "src/a.ts"]);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
