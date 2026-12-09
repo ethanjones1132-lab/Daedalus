@@ -1,4 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { execFile, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { HARNESS_COMMANDS, getHarnessCommand, type HarnessCommand } from "./commands";
 
 /**
@@ -163,4 +168,73 @@ describe("test runner summary parsing", () => {
     const stdout = [" Test Files  3 passed (3)", "      Tests  12 passed (12)"].join("\n");
     expect(commandById("vitest_run").parse(stdout, "", 0)).toEqual({ ok: true, counter: 0 });
   });
+});
+
+describe("Python unittest commands", () => {
+  test("Python checks use a launchable interpreter and no -3 selector", () => {
+    for (const commandId of ["python_unittest", "python_unittest_dir"]) {
+      const command = commandById(commandId);
+      const expectedExecutable = process.platform === "win32" ? "python" : "python3";
+      expect(command.executable, `${commandId} must use ${expectedExecutable}`).toBe(expectedExecutable);
+      expect(command.fixed_args, `${commandId} must not pass -3`).not.toContain("-3");
+    }
+  });
+});
+
+/**
+ * Probe a known-good interpreter rather than the catalogue's executable: a
+ * Windows Store `py` alias cannot be spawned, and that must make the test go
+ * RED, not silently skip. Only a machine with no runnable Python skips.
+ */
+const pythonProbe = process.platform === "win32" ? "python" : "python3";
+const pythonAvailable = (() => {
+  try {
+    const probe = spawnSync(pythonProbe, ["--version"], { encoding: "utf8" });
+    return !probe.error && probe.status === 0;
+  } catch {
+    return false;
+  }
+})();
+
+test.skipIf(!pythonAvailable)("python_unittest_dir runs a non-package tests/ directory", async () => {
+  const command = commandById("python_unittest_dir");
+  const workdir = mkdtempSync(join(tmpdir(), "jarvis-unittest-dir-"));
+  try {
+    mkdirSync(join(workdir, "pkg"));
+    mkdirSync(join(workdir, "tests"));
+    writeFileSync(join(workdir, "pkg", "__init__.py"), "def add(a, b):\n    return a + b\n");
+    writeFileSync(
+      join(workdir, "tests", "test_core.py"),
+      [
+        "import unittest",
+        "from pkg import add",
+        "",
+        "",
+        "class CoreTest(unittest.TestCase):",
+        "    def test_add(self):",
+        "        assert add(1, 2) == 3",
+        "",
+      ].join("\n"),
+    );
+
+    let stdout = "";
+    let stderr = "";
+    let exitCode = 0;
+    try {
+      const result = await promisify(execFile)(command.executable, command.fixed_args, { cwd: workdir });
+      stdout = String(result.stdout);
+      stderr = String(result.stderr);
+    } catch (error) {
+      const failure = error as { message?: unknown; stdout?: unknown; stderr?: unknown; code?: unknown };
+      stdout = String(failure.stdout ?? "");
+      stderr = String(failure.stderr ?? failure.message ?? "");
+      exitCode = typeof failure.code === "number" ? failure.code : -1;
+    }
+
+    const output = `${stdout}\n${stderr}`;
+    expect(exitCode, output).toBe(0);
+    expect(output).toContain("Ran 1 test");
+  } finally {
+    rmSync(workdir, { recursive: true, force: true });
+  }
 });

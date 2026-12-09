@@ -1828,7 +1828,7 @@ test("unittest parser requires a real run", () => {
   const command = getHarnessCommand("python_unittest");
   expect(command?.fixed_args).toContain("unittest");
   expect(command?.fixed_args).toContain("discover");
-  expect(command?.executable).toBe(process.platform === "win32" ? "py" : "python3");
+  expect(command?.executable).toBe(process.platform === "win32" ? "python" : "python3");
 });
 
 test("a failing unittest refuses completion and a later full pass accepts it", () => {

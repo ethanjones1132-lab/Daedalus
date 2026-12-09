@@ -66,5 +66,5 @@ test("python_unittest_dir reuses the unittest command and only adds the tests di
   expect(directed?.executable).toBe(original?.executable);
   expect(directed?.default_timeout_ms).toBe(original?.default_timeout_ms);
   expect(directed?.parse).toBe(original?.parse);
-  expect(directed?.fixed_args).toEqual([...(original?.fixed_args ?? []), "-s", "tests", "-t", "."]);
+  expect(directed?.fixed_args).toEqual([...(original?.fixed_args ?? []), "-s", "tests"]);
 });

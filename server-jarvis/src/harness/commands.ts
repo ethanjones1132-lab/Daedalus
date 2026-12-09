@@ -139,20 +139,18 @@ export const HARNESS_COMMANDS: readonly HarnessCommand[] = [
   { command_id: "cargo_test", executable: "cargo", fixed_args: ["test"], args_schema: optionalFilter, default_timeout_ms: 600_000, parse: parseCounter },
   {
     command_id: "python_unittest",
-    executable: process.platform === "win32" ? "py" : "python3",
-    fixed_args: process.platform === "win32"
-      ? ["-3", "-B", "-m", "unittest", "discover"]
-      : ["-B", "-m", "unittest", "discover"],
+    // On Windows `py` is often a Store app alias that execFile cannot launch.
+    executable: process.platform === "win32" ? "python" : "python3",
+    fixed_args: ["-B", "-m", "unittest", "discover"],
     args_schema: noArgs,
     default_timeout_ms: 180_000,
     parse: parsePythonUnittest,
   },
   {
     command_id: "python_unittest_dir",
-    executable: process.platform === "win32" ? "py" : "python3",
-    fixed_args: process.platform === "win32"
-      ? ["-3", "-B", "-m", "unittest", "discover", "-s", "tests", "-t", "."]
-      : ["-B", "-m", "unittest", "discover", "-s", "tests", "-t", "."],
+    executable: process.platform === "win32" ? "python" : "python3",
+    // No `-t .`: with Python 3.14 it makes a non-package tests/ dir unimportable.
+    fixed_args: ["-B", "-m", "unittest", "discover", "-s", "tests"],
     args_schema: noArgs,
     default_timeout_ms: 180_000,
     parse: parsePythonUnittest,
