@@ -4,6 +4,7 @@ import path, { dirname } from "node:path";
 import { contentSha256 } from "../orchestration/content-fingerprint";
 import type { RouteDecision, UnfinishedWork } from "./selector-gate";
 import { serverStateDbPath } from "./store";
+import { migrateStageTraces } from "./stages/traces";
 import { createLedger, observeFile, renderStateCard, type SeenRange, type WorkLedger } from "./work-ledger";
 
 const JOURNAL_VERSION = 2;
@@ -150,6 +151,7 @@ export function migrateSelectorJournal(db: Database): void {
       PRIMARY KEY (session_id, seq)
     );
   `);
+  migrateStageTraces(db);
   const version = db.query("SELECT version FROM selector_journal_meta").get() as { version: number } | null;
   if (!version) db.run("INSERT INTO selector_journal_meta (version) VALUES (?)", [JOURNAL_VERSION]);
   else if (version.version < JOURNAL_VERSION) {
