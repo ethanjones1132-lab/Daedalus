@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import path from "node:path";
 import type { CheckReceipt } from "./selector-contract";
 
 const MAX_BROWSER_MS = 15_000;
+export const STAGE_BROWSER_MAX_MS = 45_000;
 const MAX_FILES = 96;
 const MAX_FILE_BYTES = 256_000;
 const MAX_TOTAL_BYTES = 2_000_000;
@@ -29,6 +30,8 @@ export interface BrowserRuntimeReceipts {
   interaction: CheckReceipt;
   layout: CheckReceipt;
   errorSource?: { path: string; line: number; column: number };
+  screenshots?: string[];
+  timings?: Record<string, number>;
 }
 
 export interface BrowserLayoutElement {
@@ -42,6 +45,7 @@ export interface BrowserLayoutElement {
 
 export interface BrowserLayoutMeasurement {
   visualWidth: number;
+  clientWidth?: number;
   deviceScaleFactor: number;
   scrollWidth: number;
   elements: readonly BrowserLayoutElement[];
@@ -54,6 +58,7 @@ export interface BrowserRuntimeInput {
   signal?: AbortSignal;
   /** Test seam; production resolves only an installed Edge or Chromium binary. */
   browserPath?: string;
+  stage?: { maxMs: number; screenshotDir?: string };
 }
 
 interface SafeFile {
@@ -348,7 +353,7 @@ async function openCdpSocket(url: string, timeoutMs: number, deadline: number): 
   endpoint.hostname = "127.0.0.1";
   const socket = new WebSocket(endpoint);
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => { socket.close(); reject(new Error("Timed out connecting to browser DevTools.")); }, timeoutMs);
+    const timer = setTimeout(() => { socket.close(); reject(new Error("Timed out connecting to browser DevTools.")); }, Math.max(1, timeoutMs));
     socket.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
     socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error("Could not connect to browser DevTools.")); }, { once: true });
   });
@@ -474,7 +479,7 @@ async function readMobileLayout(cdp: CdpSession): Promise<BrowserLayoutMeasureme
       });
     }
     return {
-      visualWidth: window.visualViewport?.width ?? window.innerWidth, deviceScaleFactor: window.devicePixelRatio,
+      visualWidth: window.visualViewport?.width ?? window.innerWidth, clientWidth: document.documentElement.clientWidth, deviceScaleFactor: window.devicePixelRatio,
       scrollWidth: document.documentElement.scrollWidth, elements,
     };
   })())`);
@@ -572,6 +577,31 @@ function visibleChange(idleA: PageState, idleB: PageState, afterA: PageState, af
   return changedSemantic || changesAfterInput > threshold;
 }
 
+function stageVisibleChange(idle: readonly PageState[], afterA: PageState, afterB: PageState): boolean {
+  const reference = idle[0]!;
+  const stableText = idle.every((state) => state.text === reference.text);
+  const stableControls = reference.controls.map((control, index) => {
+    const keys = Object.keys(control).filter((key) =>
+      idle.every((state) => JSON.stringify(state.controls[index]?.[key]) === JSON.stringify(control[key])));
+    return keys;
+  });
+  const semantic = (state: PageState) => JSON.stringify({
+    ...(stableText ? { text: state.text } : {}),
+    controls: state.controls.map((control, index) => Object.fromEntries(
+      (stableControls[index] ?? []).filter((key) => key in control).map((key) => [key, control[key]]),
+    )),
+  });
+  const baseline = semantic(reference);
+  const changedSemantic = semantic(afterA) === semantic(afterB) && semantic(afterA) !== baseline;
+  let idleMotion = 0;
+  for (let left = 0; left < idle.length; left++) for (let right = left + 1; right < idle.length; right++) {
+    idleMotion = Math.max(idleMotion, canvasDistance(idle[left]!, idle[right]!));
+  }
+  const threshold = Math.max(2 / 144, idleMotion * 1.5 + 1 / 144);
+  const changesAfterInput = Math.min(...idle.flatMap((state) => [canvasDistance(state, afterA), canvasDistance(state, afterB)]));
+  return changedSemantic || changesAfterInput > threshold;
+}
+
 async function clickAt(cdp: CdpSession, target: ClickTarget): Promise<void> {
   const x = Math.max(1, Math.min(Math.max(1, target.viewportWidth - 1), target.x));
   const y = Math.max(1, Math.min(Math.max(1, target.viewportHeight - 1), target.y));
@@ -600,14 +630,17 @@ async function tryVisibleInput(
   idleB: PageState,
   setActiveControl: (value: string | undefined) => void,
   deadline: number,
+  stageMode = false,
+  idleSamples: readonly PageState[] = [idleA, idleB],
 ): Promise<string | undefined> {
   const targets = await readVisibleTargets(cdp);
   for (const target of targets.slice(0, 4)) {
     if (Date.now() >= deadline) break;
-    setActiveControl(`mouse control "${targetLabel(target)}"`);
+    if (!stageMode) setActiveControl(`mouse control "${targetLabel(target)}"`);
     try {
       const positioned = await prepareTarget(cdp, target);
       if (!positioned) continue;
+      if (stageMode) setActiveControl(`mouse control "${targetLabel(target)}"`);
       await clickAt(cdp, positioned);
       if (positioned.tag === "input" && !["checkbox", "radio", "button", "submit", "reset", "range"].includes(positioned.type)) {
         await pressKey(cdp, "a", "KeyA", 65);
@@ -617,7 +650,7 @@ async function tryVisibleInput(
         await pressKey(cdp, "Enter", "Enter", 13);
       }
       const after = await sampleAfterInput(cdp);
-      if (after && visibleChange(idleA, idleB, after[0], after[1])) {
+      if (after && (stageMode ? stageVisibleChange(idleSamples, after[0], after[1]) : visibleChange(idleA, idleB, after[0], after[1]))) {
         const kind = positioned.tag === "canvas" ? "canvas" : positioned.tag;
         return `${kind} input changed the visible page state`;
       }
@@ -634,6 +667,8 @@ async function tryKeyboardInput(
   idleB: PageState,
   setActiveControl: (value: string | undefined) => void,
   deadline: number,
+  stageMode = false,
+  idleSamples: readonly PageState[] = [idleA, idleB],
 ): Promise<string | undefined> {
   const keys: Array<[string, string, number]> = [
     ["ArrowLeft", "ArrowLeft", 37], ["ArrowRight", "ArrowRight", 39], ["Space", "Space", 32], ["Enter", "Enter", 13],
@@ -644,7 +679,7 @@ async function tryKeyboardInput(
     try {
       await pressKey(cdp, key === "Space" ? " " : key, code, keyCode);
       const after = await sampleAfterInput(cdp);
-      if (after && visibleChange(idleA, idleB, after[0], after[1])) return `${key} input changed the visible page state`;
+      if (after && (stageMode ? stageVisibleChange(idleSamples, after[0], after[1]) : visibleChange(idleA, idleB, after[0], after[1]))) return `${key} input changed the visible page state`;
     } finally {
       setActiveControl(undefined);
     }
@@ -705,6 +740,7 @@ async function tryTouchOnlyButtons(
   setActiveControl: (value: string | undefined) => void,
   pageErrorCount: () => number,
   deadline: number,
+  stageMode = false,
 ): Promise<{ tested: string[]; changed: string[]; unreachable: string[]; total: number }> {
   const allTouchTargets = (await readVisibleTargets(cdp))
     .filter((target) => isButtonTarget(target) && !desktopTargetKeys.has(targetKey(target)));
@@ -715,10 +751,11 @@ async function tryTouchOnlyButtons(
   for (const target of touchTargets) {
     if (Date.now() >= deadline) break;
     const label = targetLabel(target);
-    setActiveControl(`touch control "${label}"`);
+    if (!stageMode) setActiveControl(`touch control "${label}"`);
     try {
       const positioned = await prepareTarget(cdp, target);
       if (!positioned) { unreachable.push(label); continue; }
+      if (stageMode) setActiveControl(`touch control "${label}"`);
       const traceStart = await inputTraceLength(cdp);
       const errorsBeforeInput = pageErrorCount();
       await touchAt(cdp, positioned);
@@ -782,15 +819,30 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
   const browserPath = input.browserPath ?? findBrowserExecutable();
   if (!browserPath || !existsSync(browserPath)) return unavailable("No installed Edge or Chromium browser; browser interaction is unverified.");
   if (input.signal?.aborted) return unavailable("Browser check was cancelled before launch; interaction is unverified.");
-  const budgetMs = Math.min(MAX_BROWSER_MS, Math.max(0, input.budgetMs));
-  if (budgetMs < 500) return unavailable("No browser check budget remained; interaction is unverified.");
+  const budgetMs = input.stage
+    ? Math.min(Math.max(0, input.stage.maxMs), Math.max(0, input.budgetMs))
+    : Math.min(MAX_BROWSER_MS, Math.max(0, input.budgetMs));
+  if (budgetMs < 500) {
+    const missing = unavailable("No browser check budget remained; interaction is unverified.");
+    if (input.stage) {
+      missing.interaction = receipt("browser_interaction", "R-interaction", input.fingerprint, "missing", "Input was not attempted before the deadline.");
+      missing.timings = { total: 0 };
+    }
+    return missing;
+  }
   const deadline = Date.now() + budgetMs;
+  const stageTimings: Record<string, number> = {};
+  const stageScreenshots: string[] = [];
+  const markStage = (name: string, startedAt: number) => { if (input.stage) stageTimings[name] = Date.now() - startedAt; };
+  const stageExtras = () => input.stage ? { timings: { ...stageTimings, total: Date.now() - stageStartedAt }, ...(stageScreenshots.length ? { screenshots: [...stageScreenshots] } : {}) } : {};
+  const stageStartedAt = Date.now();
 
   let server: Server | undefined;
   let profile: string | undefined;
   let browser: ChildProcess | undefined;
   let cdp: CdpSession | undefined;
   try {
+    const startupStartedAt = Date.now();
     server = createOfflineServer(snapshot.files, snapshot.entry);
     await new Promise<void>((resolve, reject) => {
       server!.once("error", reject);
@@ -825,7 +877,11 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
 
     const pageErrors: { text: string; source?: BrowserRuntimeReceipts["errorSource"]; control?: string }[] = [];
     let activeControl: string | undefined;
-    const setActiveControl = (value: string | undefined) => { activeControl = value; };
+    const attempted = new Set<string>();
+    const setActiveControl = (value: string | undefined) => {
+      activeControl = value;
+      if (input.stage && value) attempted.add(value.includes("keyboard") ? "keyboard" : value.includes("touch") ? "touch" : "pointer");
+    };
     let blockedRequests = 0;
     let failedResources = 0;
     const allowedOrigin = origin;
@@ -890,11 +946,13 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
       try { if (navigator.serviceWorker) Object.defineProperty(navigator.serviceWorker, 'register', { value: () => Promise.reject(new DOMException('Workers are disabled.', 'NotAllowedError')) }); } catch {}
     })()` });
     const load = cdp.once("Page.loadEventFired", Math.max(1, Math.min(4_000, deadline - Date.now())));
+    void load.catch(() => {});
     const encodedEntry = snapshot.entry.split("/").map(encodeURIComponent).join("/");
     const entryUrl = `${origin}/${encodedEntry}`;
     await cdp.send("Page.navigate", { url: entryUrl }, Math.min(3_000, deadline - Date.now()));
     await load;
     await delay(Math.min(250, Math.max(0, deadline - Date.now())));
+    markStage("startup", startupStartedAt);
     input.signal?.throwIfAborted();
 
     const documentState = await evaluate(cdp, `JSON.stringify({ready: document.readyState, path: location.pathname, hasBody: Boolean(document.body)})`);
@@ -908,12 +966,30 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
       entryLoaded ? "pass" : "fail",
       entryLoaded ? `Loaded ${snapshot.entry} in an isolated local ${path.basename(browserPath)} page.` : "The selected index.html did not load as the active page.",
     );
-    let layoutReceipt = receipt("browser_layout", "R-layout", input.fingerprint, "missing", "The 390px mobile layout was not inspected.");
-    if (!entryLoaded) return {
-      entry: entryReceipt,
-      interaction: receipt("browser_interaction", "R-interaction", input.fingerprint, "missing", "Browser entry did not load; interaction was not verified."),
-      layout: layoutReceipt,
+    const desktopScreenshot = input.stage?.screenshotDir
+      ? path.join(input.stage.screenshotDir, `${input.fingerprint.slice(0, 8)}-desktop.png`) : undefined;
+    const mobileScreenshot = input.stage?.screenshotDir
+      ? path.join(input.stage.screenshotDir, `${input.fingerprint.slice(0, 8)}-390.png`) : undefined;
+    const captureScreenshot = async (destination: string | undefined) => {
+      if (!destination || !input.stage) return;
+      await mkdir(input.stage.screenshotDir!, { recursive: true });
+      const capture = await cdp!.send("Page.captureScreenshot", { format: "png", fromSurface: true });
+      if (typeof capture.data !== "string") throw new Error("Browser screenshot did not return image data.");
+      await writeFile(destination, Buffer.from(capture.data, "base64"));
+      stageScreenshots.push(destination);
     };
+    const desktopStartedAt = Date.now();
+    if (entryLoaded) await captureScreenshot(desktopScreenshot);
+    let layoutReceipt = receipt("browser_layout", "R-layout", input.fingerprint, "missing", "The 390px mobile layout was not inspected.");
+    if (!entryLoaded) {
+      markStage("desktopPass", desktopStartedAt);
+      return {
+        entry: entryReceipt,
+        interaction: receipt("browser_interaction", "R-interaction", input.fingerprint, "missing", "Browser entry did not load; interaction was not verified."),
+        layout: layoutReceipt,
+        ...stageExtras(),
+      };
+    }
 
     // Browsers can load an HTML page without executing an unterminated script
     // and emit no exception. Report the source boundary to the repair worker.
@@ -927,18 +1003,20 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
 
     const desktopTargets = await readVisibleTargets(cdp);
     const desktopTargetKeys = new Set(desktopTargets.map(targetKey));
+    markStage("desktopPass", desktopStartedAt);
     let touchCheck: { tested: string[]; changed: string[]; unreachable: string[]; total: number } = {
       tested: [], changed: [], unreachable: [], total: 0,
     };
     let touchVerificationError: string | undefined;
     const hasTouchControls = sourceHasCoarsePointerControls(snapshot.files);
+    const mobileStartedAt = Date.now();
     if (Date.now() >= deadline - 600) {
       layoutReceipt = receipt("browser_layout", "R-layout", input.fingerprint, "missing", "390px mobile layout was not checked before the browser verification deadline.");
       if (hasTouchControls) touchVerificationError = "Touch controls were not checked because the browser verification deadline was near.";
     } else {
       try {
         // Mobile layout mode can widen the CSS viewport to fit the page.
-        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: false });
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: Boolean(input.stage) });
         await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
         if (await evaluate(cdp, "matchMedia('(pointer: coarse)').matches") !== true) {
           await cdp.send("Emulation.setEmulatedMedia", { features: [
@@ -948,6 +1026,7 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
           ] });
         }
         const mobileLoad = cdp.once("Page.loadEventFired", Math.max(1, Math.min(2_500, deadline - Date.now())));
+        void mobileLoad.catch(() => {});
         await cdp.send("Page.navigate", { url: entryUrl }, Math.min(2_000, deadline - Date.now()));
         await mobileLoad;
         await delay(Math.min(100, Math.max(0, deadline - Date.now())));
@@ -955,6 +1034,11 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
         layoutReceipt = measurement
           ? browserLayoutReceipt(input.fingerprint, measurement)
           : receipt("browser_layout", "R-layout", input.fingerprint, "missing", "The visible elements could not be measured at 390px.");
+        if (input.stage && measurement) layoutReceipt = {
+          ...layoutReceipt,
+          evidenceRef: `measured ${formatLayoutNumber(measurement.clientWidth ?? measurement.visualWidth)}px of 390px requested; ${layoutReceipt.evidenceRef}`.slice(0, 500),
+        };
+        await captureScreenshot(mobileScreenshot);
         if (hasTouchControls) {
           const touchIdleA = await readPageState(cdp);
           await delay(Math.min(120, Math.max(0, deadline - Date.now())));
@@ -962,7 +1046,7 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
           if (touchIdleA && touchIdleB) {
             await installInputTrace(cdp);
             touchCheck = await tryTouchOnlyButtons(
-              cdp, desktopTargetKeys, touchIdleA, touchIdleB, setActiveControl, () => pageErrors.length, deadline,
+              cdp, desktopTargetKeys, touchIdleA, touchIdleB, setActiveControl, () => pageErrors.length, deadline, Boolean(input.stage),
             );
           } else touchVerificationError = "Touch controls could not be inspected before input.";
         }
@@ -978,6 +1062,7 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
         if (Date.now() < deadline) {
           try {
             const desktopLoad = cdp.once("Page.loadEventFired", Math.max(1, Math.min(2_500, deadline - Date.now())));
+            void desktopLoad.catch(() => {});
             await cdp.send("Page.navigate", { url: entryUrl }, Math.min(2_000, deadline - Date.now()));
             await desktopLoad;
           } catch (error) {
@@ -986,25 +1071,37 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
         }
       }
     }
+    markStage("mobilePass", mobileStartedAt);
 
     if (unclosedScriptLine !== undefined) return {
       entry: entryReceipt,
       interaction: receipt("browser_interaction", "R-interaction", input.fingerprint, "fail",
         `${snapshot.entry} ends inside an unclosed <script> at line ${unclosedScriptLine}. Complete the missing code and initialization at the end of the file and close the script.`),
       layout: layoutReceipt,
+      ...stageExtras(),
     };
 
+    const idleStartedAt = Date.now();
     const idleA = await readPageState(cdp);
     await delay(Math.min(120, Math.max(0, deadline - Date.now())));
     const idleB = await readPageState(cdp);
-    if (!idleA || !idleB) return {
+    let idleC: PageState | undefined;
+    if (input.stage) {
+      await delay(Math.min(250, Math.max(0, deadline - Date.now())));
+      idleC = await readPageState(cdp);
+    }
+    markStage("idle", idleStartedAt);
+    if (!idleA || !idleB || (input.stage && !idleC)) return {
       entry: entryReceipt,
       interaction: receipt("browser_interaction", "R-interaction", input.fingerprint, "fail", "The browser could not inspect the visible page state."),
       layout: layoutReceipt,
     };
+    const inputStartedAt = Date.now();
     let changedBy: string | undefined;
-    if (Date.now() < deadline) changedBy = await tryVisibleInput(cdp, idleA, idleB, setActiveControl, deadline);
-    if (!changedBy && Date.now() < deadline) changedBy = await tryKeyboardInput(cdp, idleA, idleB, setActiveControl, deadline);
+    const idleSamples = input.stage ? [idleA, idleB, idleC!] : [idleA, idleB];
+    if (Date.now() < deadline) changedBy = await tryVisibleInput(cdp, idleA, idleB, setActiveControl, deadline, Boolean(input.stage), idleSamples);
+    if (!changedBy && Date.now() < deadline) changedBy = await tryKeyboardInput(cdp, idleA, idleB, setActiveControl, deadline, Boolean(input.stage), idleSamples);
+    markStage("input", inputStartedAt);
     await delay(Math.min(150, Math.max(0, deadline - Date.now())));
 
     const error = pageErrors.find((candidate) => candidate.control) ?? pageErrors[0];
@@ -1015,21 +1112,37 @@ export async function runBrowserInteractionVerifier(input: BrowserRuntimeInput):
         ? `Touch controls were only partially tested (${attemptedTouchControls}/${touchCheck.total}) before the verifier bound.` : undefined)
       ?? (touchCheck.tested.length > 0 && touchCheck.changed.length === 0
         ? `No tested touch-only controls changed the visible page state (${touchCheck.tested.length} checked).` : undefined);
-    const outcome: CheckReceipt["outcome"] = error || blockedRequests > 0 || failedResources > 0 || (!changedBy && !touchCheck.changed.length) || touchFailure ? "fail" : "pass";
+    const idleAnimation = Boolean(input.stage && idleC && (
+      semanticState(idleA) !== semanticState(idleB) || semanticState(idleB) !== semanticState(idleC) ||
+      canvasDistance(idleA, idleB) > 0 || canvasDistance(idleB, idleC) > 0
+    ));
+    const noInputAttempted = Boolean(input.stage && attempted.size === 0);
+    const outcome: CheckReceipt["outcome"] = noInputAttempted || (idleAnimation && !changedBy && !touchCheck.changed.length)
+      ? "missing" : error || blockedRequests > 0 || failedResources > 0 || (!changedBy && !touchCheck.changed.length) || touchFailure ? "fail" : "pass";
     const detail = error
       ? `Browser captured a page error${error.control ? ` during ${error.control}` : ""}: ${error.text}${error.source ? ` at ${error.source.path}:${error.source.line}:${error.source.column}` : ""}`
       : blockedRequests > 0
         ? `Browser blocked ${blockedRequests} non-local network request(s); interaction is not accepted offline.`
         : failedResources > 0
           ? `Browser failed to load ${Math.min(failedResources, 99)} local resource(s).`
-          : touchFailure ?? changedBy ?? (touchCheck.changed.length ? `Touch input changed the visible page using "${touchCheck.changed[0]}".` : "No visible page state changed after real pointer and keyboard input.");
+          : noInputAttempted ? "Input was not attempted before the deadline."
+            : idleAnimation && !changedBy && !touchCheck.changed.length ? "The page animates while idle, so the effect of input could not be isolated."
+              : touchFailure ?? changedBy ?? (touchCheck.changed.length ? `Touch input changed the visible page using "${touchCheck.changed[0]}".` : "No visible page state changed after real pointer and keyboard input.");
     const touchSummary = touchCheck.tested.length
       ? ` Coarse-pointer controls exercised: ${touchCheck.tested.slice(0, 6).join(", ")}${touchCheck.tested.length > 6 ? ` (+${touchCheck.tested.length - 6} more)` : ""}.`
       : "";
+    const attemptedSummary = input.stage && attempted.size && !changedBy && !touchCheck.changed.length ? ` (attempted: ${["pointer", "keyboard", "touch"].filter((kind) => attempted.has(kind)).join(", ")})` : "";
     const interactionReceipt = receipt("browser_interaction", "R-interaction", input.fingerprint, outcome,
-      `${detail}${touchSummary}; blocked=${blockedRequests}; resourceErrors=${Math.min(failedResources, 99)}.`);
-    return { entry: entryReceipt, interaction: interactionReceipt, layout: layoutReceipt, ...(error?.source ? { errorSource: error.source } : {}) };
+      `${detail}${attemptedSummary}${touchSummary}; blocked=${blockedRequests}; resourceErrors=${Math.min(failedResources, 99)}.`);
+    markStage("totalBeforeCleanup", stageStartedAt);
+    return { entry: entryReceipt, interaction: interactionReceipt, layout: layoutReceipt, ...(error?.source ? { errorSource: error.source } : {}), ...stageExtras() };
   } catch (error) {
+    if (input.stage && (Date.now() >= deadline || /Timed out waiting for Page\.loadEventFired|verification budget|full verification budget/.test(String(error)))) {
+      const missing = missingReceipts(input.fingerprint, "Browser verification budget ended before inspection completed.");
+      missing.interaction = receipt("browser_interaction", "R-interaction", input.fingerprint, "missing", "Input was not attempted before the deadline.");
+      stageTimings["totalBeforeCleanup"] = Date.now() - stageStartedAt;
+      return { ...missing, ...stageExtras() };
+    }
     const reason = input.signal?.aborted
       ? "Browser check was cancelled; interaction is unverified."
       : `Browser runtime unavailable; interaction is unverified (${boundedError(error)}).`;

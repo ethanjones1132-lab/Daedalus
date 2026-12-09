@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { fingerprintTextFiles, runBrowserInteractionVerifier } from "./selector-verify";
 import { browserLayoutReceipt } from "./selector-browser-runtime";
 import { runSelectorLoop } from "./selector-loop";
@@ -47,6 +48,14 @@ document.querySelector('#rotate-left').addEventListener('pointerdown',e=>{e.prev
 const overflowPage = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="margin:0"><main id="wide-board" class="board play-area" style="width:458px;height:80px">Wide board</main></body></html>`;
 
+const idleAnimationPage = `<!doctype html><html><body><output id="counter">0</output><script>
+let count = 0; setInterval(() => document.querySelector('#counter').textContent = String(++count), 80);
+</script></body></html>`;
+
+const keyboardPage = `<!doctype html><html><body><output id="state">Idle</output><script>
+document.addEventListener('keydown', event => { if (event.key === 'ArrowLeft') document.querySelector('#state').textContent = 'Moved'; });
+</script></body></html>`;
+
 test("layout receipt rejects an element wider than a 390-pixel viewport", () => {
   const result = browserLayoutReceipt("fingerprint", {
     visualWidth: 390,
@@ -78,6 +87,65 @@ test("layout receipts use the measured visual width without requiring an exact 3
 });
 
 describe("isolated browser runtime verifier", () => {
+  test("stage absent preserves the existing interaction receipt text", async () => {
+    const files = [{ path: "index.html", text: brokenPage }];
+    const result = await runBrowserInteractionVerifier({ files, fingerprint: fingerprintTextFiles(files), budgetMs: 12_000 });
+    expect(result.interaction.evidenceRef).toBe("No visible page state changed after real pointer and keyboard input.; blocked=0; resourceErrors=0.");
+    expect(result.screenshots).toBeUndefined();
+    expect(result.timings).toBeUndefined();
+  }, 20_000);
+
+  test.skipIf(!hasInstalledBrowser())("stage mode reports budget, idle animation, actual keyboard input, measured width and screenshots", async () => {
+    const animatedFiles = [{ path: "index.html", text: idleAnimationPage }];
+    const animated = await runBrowserInteractionVerifier({
+      files: animatedFiles, fingerprint: fingerprintTextFiles(animatedFiles), budgetMs: 12_000, stage: { maxMs: 12_000 },
+    });
+    expect(animated.interaction.outcome).toBe("missing");
+    expect(animated.interaction.evidenceRef).toContain("The page animates while idle, so the effect of input could not be isolated.");
+    expect(animated.timings).toBeDefined();
+    expect(Object.values(animated.timings!).every((duration) => duration >= 0)).toBe(true);
+
+    const keyboardFiles = [{ path: "index.html", text: keyboardPage }];
+    const keyboard = await runBrowserInteractionVerifier({
+      files: keyboardFiles, fingerprint: fingerprintTextFiles(keyboardFiles), budgetMs: 12_000, stage: { maxMs: 12_000 },
+    });
+    expect(keyboard.interaction.outcome).toBe("pass");
+    expect(keyboard.interaction.evidenceRef).toContain("ArrowLeft input changed the visible page state");
+
+    const inertFiles = [{ path: "index.html", text: brokenPage }];
+    const inert = await runBrowserInteractionVerifier({
+      files: inertFiles, fingerprint: fingerprintTextFiles(inertFiles), budgetMs: 12_000, stage: { maxMs: 12_000 },
+    });
+    expect(inert.interaction.outcome).toBe("fail");
+    expect(inert.interaction.evidenceRef).toMatch(/No visible page state changed after real pointer and keyboard input\. \(attempted: (pointer, keyboard|keyboard)\);/);
+
+    const tallFiles = [{ path: "index.html", text: `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;height:2000px">Tall page</body></html>` }];
+    const screenshotDir = await mkdtemp(path.join(tmpdir(), "jarvis-stage-screenshots-"));
+    try {
+      const fingerprint = fingerprintTextFiles(tallFiles);
+      const tall = await runBrowserInteractionVerifier({
+        files: tallFiles, fingerprint, budgetMs: 12_000, stage: { maxMs: 12_000, screenshotDir },
+      });
+      expect(tall.layout.evidenceRef).toContain("measured 390px of 390px requested");
+      expect(tall.layout.outcome).toBe("pass");
+      expect(tall.timings).toEqual(expect.objectContaining({ startup: expect.any(Number), desktopPass: expect.any(Number), mobilePass: expect.any(Number), idle: expect.any(Number), input: expect.any(Number), total: expect.any(Number) }));
+      expect(tall.screenshots).toEqual([
+        path.join(screenshotDir, `${fingerprint.slice(0, 8)}-desktop.png`),
+        path.join(screenshotDir, `${fingerprint.slice(0, 8)}-390.png`),
+      ]);
+      for (const screenshot of tall.screenshots!) expect((await readFile(screenshot)).subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    } finally { await rm(screenshotDir, { recursive: true, force: true }); }
+  }, 60_000);
+
+  test.skipIf(!hasInstalledBrowser())("stage deadline reports input not attempted as missing", async () => {
+    const files = [{ path: "index.html", text: workingPage }];
+    const result = await runBrowserInteractionVerifier({
+      files, fingerprint: fingerprintTextFiles(files), budgetMs: 12_000, stage: { maxMs: 500 },
+    });
+    expect(result.interaction.outcome).toBe("missing");
+    expect(result.interaction.evidenceRef).toContain("Input was not attempted before the deadline.");
+  }, 20_000);
+
   test("a missing browser leaves both browser requirements explicitly unverified", async () => {
     const files = [{ path: "index.html", text: workingPage }];
     const receipts = await runBrowserInteractionVerifier({
