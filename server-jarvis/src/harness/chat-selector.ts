@@ -81,7 +81,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   const audit = isAuditTurn(input.message) && !isPlanningRequest(input.message);
   const readOnly = input.readOnly ?? isReadOnlyTurn(input.message);
   const files = input.files ?? diskFiles(input.workspace);
-  const plan = buildCheckPlan(input.workspace, input.message, files, readOnly, audit);
+  const plan = buildCheckPlan(input.workspace, input.message, files, readOnly, audit, { quickFixes: flags.quickFixes });
   const newWorkspaceBuild = !readOnly && !audit && !isPlanningRequest(input.message) && isArtifactRequest(input.message) && files.files().length === 0;
   let startWithWorker = newWorkspaceBuild;
   const checkAudit = audit && plan.manifest.sensors.length > 0;

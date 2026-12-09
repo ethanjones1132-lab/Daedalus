@@ -201,6 +201,29 @@ test("a current artifact proof satisfies the requirement and a stale pass does n
   expect(empty.states["R-python_unittest"]).toBe("unverified");
 });
 
+test("quickFixes: a requirement no check can observe does not block a verified suite", () => {
+  const contract: TaskContract = {
+    revision: 1,
+    request: "Build a tally CLI with tests",
+    requirements: [
+      { id: "R-cli", text: "Verify the requested CLI behavior", source: "request", mode: "implementation", verifierIds: ["cli_behavior"] },
+      { id: "R-bun_test", source: "request", mode: "implementation", verifierIds: ["bun_test"] },
+    ],
+  };
+  const checkpoint = { writes: ["cli.ts"], reads: [], findings: "" };
+  const receipts = [pass("bun_test", ["R-bun_test"])];
+  const plain = evaluateContract(contract, checkpoint, receipts);
+  expect(plain.states["R-cli"]).toBe("unverified");
+  expect(plain.terminal).toBe("partial");
+  expect(plain.gaps).toContain("R-cli is unverified");
+
+  const fixed = evaluateContract(contract, checkpoint, receipts, { quickFixes: true });
+  expect(fixed.states["R-cli"]).toBe("unverified");
+  expect(fixed.terminal).toBe("success");
+  expect(fixed.gaps).toEqual([]);
+  expect(fixed.visible).toContain("R-cli: no check can observe this; not verified");
+});
+
 test("an explicit desktop-only browser request has no narrow-layout requirement", () => {
   const ids = (request: string) => deriveBrowserContract(request)?.requirements.map((requirement) => requirement.id);
   expect(ids("Build a desktop-only browser dashboard for the shop")).toEqual(["R-entry", "R-deps", "R-interaction"]);

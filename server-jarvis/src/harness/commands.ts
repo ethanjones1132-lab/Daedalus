@@ -147,6 +147,16 @@ export const HARNESS_COMMANDS: readonly HarnessCommand[] = [
     default_timeout_ms: 180_000,
     parse: parsePythonUnittest,
   },
+  {
+    command_id: "python_unittest_dir",
+    executable: process.platform === "win32" ? "py" : "python3",
+    fixed_args: process.platform === "win32"
+      ? ["-3", "-B", "-m", "unittest", "discover", "-s", "tests", "-t", "."]
+      : ["-B", "-m", "unittest", "discover", "-s", "tests", "-t", "."],
+    args_schema: noArgs,
+    default_timeout_ms: 180_000,
+    parse: parsePythonUnittest,
+  },
 ];
 
 export function getHarnessCommand(commandId: string): HarnessCommand | undefined {

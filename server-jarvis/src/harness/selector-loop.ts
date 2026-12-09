@@ -381,7 +381,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
             ...(input.artifact && paths.length === 1 && await input.artifact.verified() ? [baseName(input.artifact.path)] : []),
           ],
           ...(input.browserFiles ? { fingerprint: fingerprintTextFiles(input.browserFiles()) } : {}),
-        }, [...receiptsFromSensors(input.contract, sensors), ...browserReceipts])
+        }, [...receiptsFromSensors(input.contract, sensors), ...browserReceipts], { quickFixes: input.quickFixes === true })
       : undefined;
     if (contractDecision && contractDecision.terminal !== "success") {
       const visible = contractDecision.visible.length > 0 ? ` Visible: ${contractDecision.visible.join("; ")}.` : "";

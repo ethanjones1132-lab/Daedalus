@@ -17,17 +17,23 @@ export interface CheckPlan {
   artifactPath?: string;
 }
 
-export function buildCheckPlan(root: string, message: string, files: WorkspaceFiles, readOnly: boolean, audit = false): CheckPlan {
+export function buildCheckPlan(root: string, message: string, files: WorkspaceFiles, readOnly: boolean, audit = false, options?: { quickFixes?: boolean }): CheckPlan {
+  const quickFixes = options?.quickFixes === true;
+  const rootFamilies = markersAt(files, "", quickFixes);
   const artifactPath = readOnly || wantsChecks(message) ? undefined : standaloneArtifactPath(message);
   const named = artifactPath ? [] : namedSources(message);
   const families = new Set<Family>();
   const gaps: string[] = [];
   if (!artifactPath && named.length === 0) {
-    for (const family of markersAt(files, "")) families.add(family);
+    for (const family of rootFamilies) families.add(family);
   } else {
     for (const file of named) {
       const nearest = nearestMarker(files, file);
       if (nearest === undefined) {
+        if (quickFixes && rootFamilies.length > 0) {
+          families.add(familyOf(file));
+          continue;
+        }
         gaps.push(file);
         continue;
       }
@@ -47,7 +53,10 @@ export function buildCheckPlan(root: string, message: string, files: WorkspaceFi
     if (families.has("rust")) sensors.push(commandSensor("cargo_fmt_check"), commandSensor("cargo_check"), commandSensor("cargo_test"));
     if (families.has("typescript")) sensors.push(...typescriptSensors(files, gaps));
     if (families.has("python")) {
-      sensors.push(commandSensor("python_unittest", "Python unittest must pass with at least one executed test."));
+      const hasTestsDir = files.files().some((file) => file.startsWith("tests/"));
+      const commandId = quickFixes && hasTestsDir && !files.has("tests/__init__.py")
+        ? "python_unittest_dir" : "python_unittest";
+      sensors.push(commandSensor(commandId, "Python unittest must pass with at least one executed test."));
     }
     if (families.size === 0 && !browserDeliverable) gaps.push("this workspace has no supported check");
   }
@@ -85,7 +94,7 @@ function familyOf(file: string): Family {
   return "typescript";
 }
 
-function markersAt(files: WorkspaceFiles, directory: string): Family[] {
+function markersAt(files: WorkspaceFiles, directory: string, quickFixes = false): Family[] {
   const prefix = directory ? `${directory.replace(/\/+$/, "")}/` : "";
   const found: Family[] = [];
   if (files.has(`${prefix}Cargo.toml`)) found.push("rust");
@@ -93,6 +102,11 @@ function markersAt(files: WorkspaceFiles, directory: string): Family[] {
   if (files.has(`${prefix}pyproject.toml`) || files.has(`${prefix}requirements.txt`) ||
     files.files().some((file) => file.startsWith(prefix) && file.endsWith(".py") && !file.slice(prefix.length).includes("/"))) {
     found.push("python");
+  }
+  if (quickFixes && directory === "" && !found.includes("python")) {
+    const paths = files.files();
+    if (paths.some((file) => /^[^/]+\/__init__\.py$/.test(file)) ||
+      paths.some((file) => /^tests\/test[^/]*\.py$/.test(file))) found.push("python");
   }
   return found;
 }

@@ -133,14 +133,24 @@ export function evaluateContract(
   contract: TaskContract,
   checkpoint: ContractCheckpoint,
   receipts: readonly CheckReceipt[] = [],
+  options?: { quickFixes?: boolean },
 ): ContractDecision {
   const states: Record<string, RequirementState> = {};
   const gaps: string[] = [];
   const visible: string[] = [];
+  const observable: Requirement[] = [];
   const proven = new Set((checkpoint.provenBasenames ?? []).map((name) => name.toLowerCase()));
   const writes = checkpoint.writes.map((file) => file.toLowerCase());
 
   for (const requirement of contract.requirements) {
+    // No registered sensor or receipt source can produce one of these ids, so
+    // waiting for a check can never settle the requirement.
+    if (options?.quickFixes === true && requirement.verifierIds.every((id) => !isSupportedVerifierId(id))) {
+      states[requirement.id] = "unverified";
+      visible.push(`${requirement.id}: no check can observe this; not verified`);
+      continue;
+    }
+    observable.push(requirement);
     const matching = receipts.filter((receipt) =>
       receipt.requirementIds.includes(requirement.id) && requirement.verifierIds.includes(receipt.verifierId));
     for (const receipt of matching) {
@@ -154,7 +164,7 @@ export function evaluateContract(
     }
   }
 
-  const terminal = contract.requirements.length > 0 && contract.requirements.every((item) => states[item.id] === "verified")
+  const terminal = observable.length > 0 && observable.every((item) => states[item.id] === "verified")
     ? "success"
     : "partial";
   return { states, terminal, gaps, visible };
