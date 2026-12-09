@@ -14,8 +14,8 @@ import { loadConfig } from "../../src/config";
 import { getHarnessCommand } from "../../src/harness/commands";
 import { runChatHarnessSelector, choiceUrl } from "../../src/harness/chat-selector";
 import type { HarnessSensorBatch } from "../../src/harness/controller";
-import { createHarnessMakerTools } from "../../src/harness/maker-tools";
-import { runInklingMaker, type HarnessMakerActivityEvent } from "../../src/harness/inkling-maker";
+import { createHarnessExecution } from "../../src/harness/execution";
+import type { HarnessMakerActivityEvent } from "../../src/harness/inkling-maker";
 import { manifestHash, validateManifest, type HarnessManifest } from "../../src/harness/manifest";
 import { runSensors, type SensorSpawn, type SensorSpawnResult } from "../../src/harness/sensors";
 import { requestSegmentReview } from "../../src/harness/segment-review";
@@ -23,6 +23,7 @@ import { saveLedger as saveLedgerRecord } from "../../src/harness/selector-check
 import { createLedger, type WorkLedger } from "../../src/harness/work-ledger";
 import { HarnessStore } from "../../src/harness/store";
 import { runWorkSession, type WorkSessionResult } from "../../src/harness/work-session";
+import { assertMakerStateCard, makerRequestMessages } from "./maker-state-card-check";
 import { loadProbes, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
 
 interface Options {
@@ -137,6 +138,11 @@ const spawnCommand: SensorSpawn = ({ executable, args, cwd, signal }) =>
     signal.addEventListener("abort", onAbort, { once: true });
   });
 
+/** The local Inkling maker never reaches the delegate or checker boundaries. */
+const notUsedByLocalProbeMakers = (): never => {
+  throw new Error("not used by local probe makers");
+};
+
 interface ApprovalDecision {
   name: string;
   target: string;
@@ -221,6 +227,8 @@ async function runOne(input: {
   let firstEditFile: string | null = null;
   let sawFailedCheck = false;
   let requestCount = 0;
+  let firstMakerMessages: readonly unknown[] | undefined;
+  let makerStateCardFailure: string | undefined;
   let completionGate: { ok: true } | { ok: false; refusal: string } | undefined;
   const controller = new AbortController();
 
@@ -249,6 +257,19 @@ async function runOne(input: {
   };
   const makerRequest = async (_url: URL, init: RequestInit): Promise<Response> => {
     countRequest();
+    if (options.fakeModel && !firstMakerMessages) {
+      const messages = makerRequestMessages(init);
+      if (messages) {
+        firstMakerMessages = messages;
+        try {
+          assertMakerStateCard(messages);
+          console.log(`${sessionId}: fake-model maker state card: ok`);
+        } catch (error) {
+          makerStateCardFailure = error instanceof Error ? error.message : String(error);
+          controller.abort("probe_maker_state_card");
+        }
+      }
+    }
     if (options.fakeModel) return fakeReply({ action: "finish", summary: "Done D1: probe smoke test." });
     return fetch(_url, { ...init, signal: init.signal ?? controller.signal });
   };
@@ -328,6 +349,17 @@ async function runOne(input: {
       if (relative) firstEditFile = relative;
     };
 
+    const execution = createHarnessExecution({
+      store: new HarnessStore({ dbPath: sensorDb }),
+      getConfig: () => ({ ...config, tools: { ...config.tools, enabled: true } }),
+      requestMaker: makerRequest,
+      spawn: spawnCommand,
+      agents: config.orchestrator.agents,
+      makerDelegate: { config: notUsedByLocalProbeMakers, isAvailable: notUsedByLocalProbeMakers },
+      runMakerTurn: notUsedByLocalProbeMakers,
+      callModel: notUsedByLocalProbeMakers,
+    });
+
     const seedPromptTokens = ledger.usage.promptTokens ?? 0;
     let selected: WorkSessionResult = { kind: "direct" };
     let resultError: string | undefined;
@@ -375,39 +407,7 @@ async function runOne(input: {
               midWorkChecks: quickFixes,
             },
             sensors,
-            runMaker: async (maker) => {
-              const tools = createHarnessMakerTools({
-                config: { ...config, tools: { ...config.tools, enabled: true } },
-                projectRoot: workspace,
-                signal: maker.signal,
-                read_only: maker.read_only,
-                chat_authority: maker.chat_authority,
-                readBundle: maker.readBundle,
-                quickFixes: maker.quickFixes,
-                midWorkChecks: maker.midWorkChecks,
-                requestApproval,
-                onFileEvidence: maker.onFileEvidence,
-                runSensors: () => maker.runSensors
-                  ? maker.runSensors({ manifest: maker.manifest, signal: maker.signal })
-                  : sensors({ manifest: maker.manifest, signal: maker.signal }),
-              });
-              const reply = await runInklingMaker({
-                prompt: maker.briefValues?.task ?? spec.request,
-                backend: { base_url: baseUrl, model },
-                round: maker.round,
-                signal: maker.signal,
-                tools,
-                recordEvent: () => {},
-                onActivity: maker.onActivity,
-                onModelOutput: maker.onModelOutput,
-                request: makerRequest,
-              });
-              return {
-                cost_usd: 0,
-                ...(reply.narrative ? { narrative: reply.narrative } : {}),
-                ...(!reply.ok ? { failed: true } : {}),
-              };
-            },
+            runMaker: execution.runMaker,
             requestApproval,
             onActivity,
             onCheck: (summary) => {
@@ -441,6 +441,7 @@ async function runOne(input: {
       resultError = error instanceof Error ? error.message : String(error);
       if (!controller.signal.aborted) throw error;
     }
+    if (makerStateCardFailure) throw new Error(makerStateCardFailure);
 
     const endedBy = selected.kind === "direct" ? "direct" : selected.code;
     const finalLedger = selected.kind === "done" ? selected.ledger : ledger;
