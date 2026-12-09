@@ -235,7 +235,7 @@ function closedObject(properties: JsonObject, required = Object.keys(properties)
   return { type: "object", properties, required, additionalProperties: false };
 }
 
-const MUTATING_TOOLS = new Set(["write_file", "edit_file", "multi_edit"]);
+const MUTATING_TOOLS = new Set(["write_file", "edit_file", "multi_edit", "edit_lines"]);
 const REPEATABLE_INSPECTION_TOOLS = new Set(["grep", "glob", "list_directory", "read_bundle"]);
 const LARGE_WRITE_HISTORY_BYTES = 2_048;
 const WRITE_DENIALS = new Set(["approval_required", "approval_unavailable", "approval_rejected", "policy_denied"]);
