@@ -618,7 +618,7 @@ export function recoverLegacyWorkspace(input: {
 }
 
 function isWorkLedger(value: WorkHandoff | WorkLedger): value is WorkLedger {
-  return "version" in value && value.version === 2 && "requirements" in value;
+  return "version" in value && (value.version === 2 || value.version === 3) && "requirements" in value;
 }
 
 function inspectLegacyWorkspaceFiles(workspace: string): Array<{ path: string; sha256: string; text?: string }> {

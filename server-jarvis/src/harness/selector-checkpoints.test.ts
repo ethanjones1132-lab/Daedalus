@@ -4,10 +4,10 @@ import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { contentSha256 } from "../orchestration/content-fingerprint";
-import { createTurnJournal, loadLedger, recoverCheckpoint, recordWorkHandoff, resumeWorkWrite, saveLedger } from "./selector-checkpoints";
+import { createTurnJournal, loadLedger, projectWorkHandoff, recoverCheckpoint, recordWorkHandoff, resumeWorkWrite, saveLedger } from "./selector-checkpoints";
 import { addRecord, recordDecision, toStageLedger } from "./stages/ledger";
 import type { ContractCommand, Criterion, RecordDraft } from "./stages/types";
-import { createLedger, recordWrite } from "./work-ledger";
+import { createLedger, recordWrite, renderStateCard, setRequirements } from "./work-ledger";
 
 test("a settled write is recovered once and a prepared intent proves nothing", () => {
   const journal = createTurnJournal({ sessionId: "s", turnId: "t" });
@@ -198,4 +198,18 @@ test("a v3 stage ledger round-trips with records and decisions while v2 still lo
   expect(loadedLegacy).toEqual(legacy);
   expect(loadedLegacy?.version).toBe(2);
   expect(loadedLegacy?.engine).toBeUndefined();
+});
+
+test("a version-3 stage ledger is projected as a work ledger, not a v1 handoff", () => {
+  let staged = toStageLedger(
+    createLedger({ workId: "stage-handoff", sessionId: "session", objective: "Ship the parser", workspace: "C:/w" }),
+    { criteria: [], commands: [] },
+  );
+  staged = setRequirements(staged, [{ id: "r1", text: "parser works", state: "open", evidence: null }]);
+  const expected = `${renderStateCard(staged, {
+    audience: "selector",
+    budget: { segmentsLeft: 1, segmentMsLeft: 0, sessionMsLeft: 0 },
+  })}\nTool calls: ${staged.usage.toolCalls}`;
+
+  expect(projectWorkHandoff(staged).rendered).toBe(expected);
 });
