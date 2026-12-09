@@ -75,6 +75,8 @@ export interface HarnessMakerToolOptions {
   readBundle?: boolean;
   /** Stage-specific tools, offered after the maker's standard tools. */
   extraTools?: HarnessMakerTool[];
+  /** Use the stage-specific filesystem policy and guarded whole-file writes. */
+  stageTools?: boolean;
 }
 
 /** Compose the maker's tool list. DD-181 can add its code-mode tool here. */
@@ -84,14 +86,16 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
   const codeMode = input.codeMode ?? codeModeEnabled(config);
   const chatApproval = input.chat_authority === true || input.requestApproval !== undefined;
   if (!config.tools.enabled) return input.extraTools ?? [];
-  const allowed = readOnly ? READ_ONLY_PROJECT_TOOLS
+  const baseAllowed = readOnly ? READ_ONLY_PROJECT_TOOLS
     : input.chat_authority ? new Set([...PROJECT_TOOLS, "multi_edit"]) : PROJECT_TOOLS;
+  const allowed = input.stageTools === true
+    ? new Set([...baseAllowed].filter((name) => name !== "edit_file" && name !== "multi_edit"))
+    : baseAllowed;
   const runtime = createToolRuntime();
-  if (input.quickFixes === true) {
-    registerFilesystemBundle(runtime, { pagedReadUnlock: true });
-  } else {
-    registerFilesystemBundle(runtime);
-  }
+  registerFilesystemBundle(runtime, {
+    ...(input.quickFixes === true ? { pagedReadUnlock: true } : {}),
+    ...(input.stageTools === true ? { writeOverwriteGuard: true } : {}),
+  });
   const ctx = makeExecutionContext(chatApproval ? "chat" : "agent", {
     ...config, jarvis_path: projectRoot,
     tools: { ...config.tools, sandbox_mode: "strict", allowed_roots: [] },

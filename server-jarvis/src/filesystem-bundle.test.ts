@@ -48,6 +48,12 @@ function makePagedReadRuntime(): ToolRuntime {
   return rt;
 }
 
+function makeOverwriteGuardRuntime(): ToolRuntime {
+  const rt = createToolRuntime();
+  registerFilesystemBundle(rt, { writeOverwriteGuard: true });
+  return rt;
+}
+
 function makeCtx(workspace: string, surface: ExecutionContext["surface"] = "chat"): ExecutionContext {
   const cfg = defaultConfig();
   cfg.jarvis_path = workspace;
@@ -279,6 +285,48 @@ describe("FilesystemBundle > read_file", () => {
 });
 
 describe("FilesystemBundle > write_file", () => {
+  test("the overwrite guard refuses replacing an existing file without explicit overwrite", async () => {
+    const ws = makeTempWorkspace();
+    const file = join(ws, "existing.txt");
+    writeFileSync(file, "before\n");
+
+    const result = await makeOverwriteGuardRuntime().execute(
+      call("write_file", { path: "existing.txt", content: "after\n" }),
+      makeCtx(ws),
+    );
+
+    expect(result.is_error).toBe(true);
+    expect(result.error).toBe("File exists: existing.txt. Use edit_lines for changes; pass overwrite: true only to replace the whole file.");
+    expect(readFileSync(file, "utf-8")).toBe("before\n");
+  });
+
+  test("overwrite true replaces an existing file and returns its sha8", async () => {
+    const ws = makeTempWorkspace();
+    const file = join(ws, "existing.txt");
+    writeFileSync(file, "before\n");
+
+    const result = await makeOverwriteGuardRuntime().execute(
+      call("write_file", { path: "existing.txt", content: "after\n", overwrite: true }),
+      makeCtx(ws),
+    );
+
+    expect(result.is_error).toBe(false);
+    expect(readFileSync(file, "utf-8")).toBe("after\n");
+    expect(result.output).toEndWith(` · sha8 ${fingerprintBytes("after\n").sha256.slice(0, 8)}`);
+  });
+
+  test("the overwrite guard allows creating a new file", async () => {
+    const ws = makeTempWorkspace();
+
+    const result = await makeOverwriteGuardRuntime().execute(
+      call("write_file", { path: "new.txt", content: "created\n" }),
+      makeCtx(ws),
+    );
+
+    expect(result.is_error).toBe(false);
+    expect(readFileSync(join(ws, "new.txt"), "utf-8")).toBe("created\n");
+  });
+
   test("writes content and creates parent directories", async () => {
     const ws = makeTempWorkspace();
     const result = await makeRuntime().execute(

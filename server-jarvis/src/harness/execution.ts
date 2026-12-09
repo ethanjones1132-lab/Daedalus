@@ -842,7 +842,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     manifest, round, signal, briefValues, instructions, stateCard, continueConversation, conversation,
     read_only, audit, stageFinish, onAction, budget_left, requestApproval, chat_authority, codeMode, onFileEvidence, onWriteIntent, onWriteSettled,
     resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle,
-    workDeadlineAt, lastConfirmedEffect, alreadySeen, openRequirements, midWorkChecks, quickFixes, extraTools,
+    workDeadlineAt, lastConfirmedEffect, alreadySeen, openRequirements, midWorkChecks, quickFixes, extraTools, stageTools,
     runSensors: recordedSensors,
   }) => {
     const readOnly = read_only === true;
@@ -900,6 +900,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
           ...(onResumeWriteConflict ? { onResumeWriteConflict } : {}),
           ...(readBundle ? { readBundle: true } : {}),
           ...(extraTools ? { extraTools } : {}),
+          ...(stageTools === true ? { stageTools: true } : {}),
           ...(workDeadlineAt !== undefined ? {
             wallDeadlineAt: () => typeof workDeadlineAt === "function" ? workDeadlineAt() : workDeadlineAt,
           } : {}),

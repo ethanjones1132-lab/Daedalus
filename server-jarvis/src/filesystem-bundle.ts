@@ -675,6 +675,7 @@ async function handleWriteFile(
   args: Record<string, unknown>,
   ctx: ExecutionContext,
   pages?: PagedReadTracker,
+  overwriteGuard = false,
 ): Promise<string> {
   const resolution = resolveFilesystemPath(args.path, ctx, true);
   const path = resolution.canonicalPath;
@@ -682,6 +683,9 @@ async function handleWriteFile(
   resolution.revalidate();
   const before = await fingerprintFile(path);
   resolution.revalidate();
+  if (overwriteGuard && before.exists && args.overwrite !== true) {
+    throw new Error(`File exists: ${args.path}. Use edit_lines for changes; pass overwrite: true only to replace the whole file.`);
+  }
   const requested = fingerprintBytes(content, path);
   if (before.exists && before.sha256 === requested.sha256) {
     throw new Error(`wrote identical content — file unchanged: ${args.path}`);
@@ -698,7 +702,8 @@ async function handleWriteFile(
   recordWriteEffect(ctx, { toolName: "write_file", path: resolution.path, before, after });
   const lines = content.split("\n").length;
   if (noteBundleWrite(pages, path, contentSha256(content), lines)) markResolutionRead(resolution);
-  return `Wrote ${lines} lines to ${args.path}`;
+  const result = `Wrote ${lines} lines to ${args.path}`;
+  return overwriteGuard ? `${result} · sha8 ${contentSha256(content).slice(0, 8)}` : result;
 }
 
 async function handleEditFile(args: Record<string, unknown>, ctx: ExecutionContext): Promise<string> {
@@ -1086,6 +1091,8 @@ async function assertSearchDirectory(path: string): Promise<void> {
 export interface RegisterFilesystemBundleOptions {
   /** Record read_file line windows per content hash; a full union unlocks edits. */
   pagedReadUnlock?: boolean;
+  /** Require explicit whole-file replacement and return the written content hash. */
+  writeOverwriteGuard?: boolean;
 }
 
 /** Register all 7 filesystem tools (chat/agent surfaces). */
@@ -1094,8 +1101,25 @@ export function registerFilesystemBundle(
   options: RegisterFilesystemBundleOptions = {},
 ): void {
   const pages: PagedReadTracker | undefined = options.pagedReadUnlock === true ? new Map() : undefined;
+  const overwriteGuard = options.writeOverwriteGuard === true;
+  const writeFileDefinition: ToolDefinition = overwriteGuard
+    ? {
+      ...WRITE_FILE_DEF,
+      function: {
+        ...WRITE_FILE_DEF.function,
+        description: "Write content to a file. Creates the file if it doesn't exist. Replacing an existing file requires overwrite: true. Automatically creates parent directories.",
+        parameters: {
+          ...WRITE_FILE_DEF.function.parameters,
+          properties: {
+            ...WRITE_FILE_DEF.function.parameters.properties,
+            overwrite: { type: "boolean", description: "Set true only to replace the entire contents of an existing file" },
+          },
+        },
+      },
+    }
+    : WRITE_FILE_DEF;
   rt.register(READ_FILE_DEF, (a, c) => handleReadFile(a, c, pages));
-  rt.register(WRITE_FILE_DEF, (a, c) => handleWriteFile(a, c, pages));
+  rt.register(writeFileDefinition, (a, c) => handleWriteFile(a, c, pages, overwriteGuard));
   rt.register(EDIT_FILE_DEF, (a, c) => handleEditFile(a, c));
   rt.register(MULTI_EDIT_DEF, (a, c) => handleMultiEdit(a, c));
   rt.register(APPLY_PATCH_DEF, (a, c) => handleApplyPatch(a, c));

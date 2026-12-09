@@ -334,6 +334,31 @@ test("midWorkChecks offers run_sensors to a chat maker without changing the flag
   expect(names({ read_only: true, midWorkChecks: true })).not.toContain("run_sensors");
 });
 
+test("stage tools omit exact-text editors, retain write_file, and append stage extras", () => {
+  const extraTools: HarnessMakerTool[] = ["run_check", "edit_lines"].map((name) => ({
+    definition: { name, description: name, parameters: { type: "object", properties: {}, required: [] } },
+    execute: async () => ({ ok: true, output: "" }),
+  }));
+  const defaults = makerTools(import.meta.dir, { codeMode: false, chat_authority: true });
+  const stage = makerTools(import.meta.dir, {
+    codeMode: false, chat_authority: true, stageTools: true, extraTools,
+  });
+  const names = (tools: HarnessMakerTool[]) => tools.map(({ definition }) => definition.name);
+
+  expect(names(defaults)).toEqual([
+    "read_file", "write_file", "edit_file", "multi_edit", "glob", "grep", "list_directory",
+  ]);
+  expect(names(stage)).toEqual([
+    "read_file", "write_file", "glob", "grep", "list_directory", "run_check", "edit_lines",
+  ]);
+  expect((stage.find(({ definition }) => definition.name === "write_file")!.definition.parameters as {
+    properties: Record<string, unknown>;
+  }).properties).toHaveProperty("overwrite");
+  expect((defaults.find(({ definition }) => definition.name === "write_file")!.definition.parameters as {
+    properties: Record<string, unknown>;
+  }).properties).not.toHaveProperty("overwrite");
+});
+
 test("mid-work run_sensors renders located failure evidence instead of raw JSON", async () => {
   const tools = makerTools(import.meta.dir, {
     chat_authority: true, midWorkChecks: true, codeMode: false,

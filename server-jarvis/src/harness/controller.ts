@@ -137,6 +137,8 @@ export interface HarnessMakerInput {
   readBundle?: boolean;
   /** Optional tools supplied by an opt-in harness stage. */
   extraTools?: HarnessMakerTool[];
+  /** Enable the stage-specific filesystem tool set. */
+  stageTools?: boolean;
   /** Stop admitting another model reply after a write once this time is reached. */
   workDeadlineAt?: number | (() => number);
   /** Chat approval hook. Present only when this turn can prompt the user. */
