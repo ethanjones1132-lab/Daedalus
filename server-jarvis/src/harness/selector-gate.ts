@@ -288,22 +288,41 @@ export interface Deliverable {
   status: "open" | "done";
 }
 
+/** Strip bullets, emphasis and a parenthetical after the id from a report line. */
+function normalizeReportLine(line: string): string {
+  return line.replace(
+    /^[ \t]*(?:[-*•]|\d+\.)?[ \t]*[*_]*(Done|Open)\b[*_]*(?:[ \t]+(D\d+)(?:[ \t]*\([^)]*\))?[*_]*)?([ \t]*:)?[ \t]*[*_]*/i,
+    (_whole, status: string, id: string | undefined, colon: string | undefined) =>
+      `${status}${id ? ` ${id}` : ""}${colon?.trim() ?? ""} `,
+  );
+}
+
 /** Fold one maker report into the deliverable list. Reports are data, not authority. */
-export function applyReport(current: Deliverable[], narrative: string | undefined): Deliverable[] {
+export function applyReport(current: Deliverable[], narrative: string | undefined, options?: { quickFixes?: boolean }): Deliverable[] {
+  const quickFixes = options?.quickFixes === true;
   const text = narrative?.trim() ?? "";
   if (!text) return current;
+  const source = quickFixes ? text.split("\n").map(normalizeReportLine).join("\n") : text;
   const result = new Map(current.map((item) => [item.id, item]));
   const absorb = (status: string, id: string | undefined, body: string) => {
     const item = body.trim().slice(0, 400);
     if (!item) return;
-    const key = id?.toUpperCase() ?? item.toLowerCase();
+    if (quickFixes && status.toLowerCase() === "open" && /^(?:none|nothing|n\/a|no\s+(?:remaining|open))\b/i.test(item)) {
+      if (id) {
+        const key = id.toUpperCase();
+        const existing = result.get(key);
+        if (existing) result.set(key, { ...existing, status: "done" });
+      }
+      return;
+    }
+    const key = id?.toUpperCase() ?? (quickFixes ? item.slice(0, 80).toLowerCase() : item.toLowerCase());
     result.set(key, { id: key, text: item, status: status.toLowerCase() === "done" ? "done" : "open" });
   };
-  for (const match of text.matchAll(/^[ \t]*(?:[-*][ \t]+)?(Done|Open)(?:[ \t]+(D\d+))?:[ \t]*(.+)$/gim)) {
+  for (const match of source.matchAll(/^[ \t]*(?:[-*][ \t]+)?(Done|Open)(?:[ \t]+(D\d+))?:[ \t]*(.+)$/gim)) {
     absorb(match[1]!, match[2], match[3]!);
   }
   if (result.size === current.length) {
-    for (const match of text.matchAll(/(?:^|\s)(Done|Open)(?:[ \t]+(D\d+))?:[ \t]*([\s\S]*?)(?=(?:\s(?:Done|Open)(?:[ \t]+D\d+)?:)|$)/gi)) {
+    for (const match of source.matchAll(/(?:^|\s)(Done|Open)(?:[ \t]+(D\d+))?:[ \t]*([\s\S]*?)(?=(?:\s(?:Done|Open)(?:[ \t]+D\d+)?:)|$)/gi)) {
       absorb(match[1]!, match[2], match[3]!);
     }
   }

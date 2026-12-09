@@ -1660,6 +1660,37 @@ test("a later report cannot erase an unresolved deliverable", () => {
   expect(later.some((item) => item.status === "open" && item.text === "confirm vendor names")).toBe(true);
 });
 
+test("quickFixes report parsing does not record an 'Open D6: none' line as open work", () => {
+  const report = "Open D6: none — no requested behavior remains unimplemented";
+  expect(applyReport([], report)).toEqual([
+    { id: "D6", text: "none — no requested behavior remains unimplemented", status: "open" },
+  ]);
+  expect(applyReport([], report, { quickFixes: true })).toEqual([]);
+});
+
+test("quickFixes report parsing keys a bold bulleted item by its id", () => {
+  expect(applyReport([], "- **Open D5 (critical):** fix the parser", { quickFixes: true })).toEqual([
+    { id: "D5", text: "fix the parser", status: "open" },
+  ]);
+});
+
+test("quickFixes report parsing closes an existing deliverable on 'n/a'", () => {
+  const current = [{ id: "D2", text: "still open", status: "open" as const }];
+  expect(applyReport(current, "Open D2: n/a", { quickFixes: true })).toEqual([
+    { id: "D2", text: "still open", status: "done" },
+  ]);
+});
+
+test("quickFixes report parsing keys an id-less item by its first 80 characters", () => {
+  const body = "wire up the CLI flag parsing for -o and --version";
+  expect(applyReport([], `Open: ${body}`, { quickFixes: true })).toEqual([
+    { id: body.toLowerCase(), text: body, status: "open" },
+  ]);
+  const long = "x".repeat(100);
+  expect(applyReport([], `Open: ${long}`, { quickFixes: true })[0]?.id).toBe("x".repeat(80));
+  expect(applyReport([], `Open: ${long}`)[0]?.id).toBe(long.toLowerCase());
+});
+
 test("an empty length-limited role reply reaches the correction path", async () => {
   const raw = await requestHarnessChoice({
     url: "http://127.0.0.1:1/v1/chat/completions", model: "fixture", system: "pick", snapshot: "state", allowed: ["worker"],

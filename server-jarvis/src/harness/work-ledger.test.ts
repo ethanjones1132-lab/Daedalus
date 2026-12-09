@@ -198,6 +198,16 @@ test("applyMakerReport merges by deliverable id and never reopens a done item fr
   expect(initial.deliverables[0]?.text).toBe("existing completed item");
 });
 
+test("applyMakerReport with quickFixes ignores a 'none' Open line", () => {
+  const report = "Open D6: none — no requested behavior remains unimplemented";
+  const updated = applyMakerReport(frozen(makeLedger()), report, { quickFixes: true });
+  expect(updated.deliverables).toEqual([]);
+  expect(updated.lastReport).toBe(report);
+  expect(applyMakerReport(frozen(makeLedger()), report).deliverables).toEqual([
+    { id: "D6", text: "none — no requested behavior remains unimplemented", status: "open" },
+  ]);
+});
+
 test("ledgerProgress recognizes a new written hash, a verified requirement and a new pass", () => {
   const beforeWrite = frozen(observeFile(frozen(makeLedger()), { path: "src/a.ts", text: "const a = 1;" }));
   const afterWrite = frozen(recordWrite(beforeWrite, { path: "src/a.ts", text: "const a = 2;" }));

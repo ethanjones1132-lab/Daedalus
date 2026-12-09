@@ -310,9 +310,9 @@ export function recordWriteConflict(ledger: WorkLedger, path: string): WorkLedge
   return { ...ledger, writeConflicts: [...previous.filter((item) => item !== path), path] };
 }
 
-export function applyMakerReport(ledger: WorkLedger, narrative: string | undefined): WorkLedger {
+export function applyMakerReport(ledger: WorkLedger, narrative: string | undefined, options?: { quickFixes?: boolean }): WorkLedger {
   const next = cloneLedger(ledger);
-  const parsed = applyReport(ledger.deliverables, narrative);
+  const parsed = applyReport(ledger.deliverables, narrative, options);
   const priorById = new Map(ledger.deliverables.map((item) => [item.id.toUpperCase(), item]));
   next.deliverables = parsed.map((item) => ({
     ...item,

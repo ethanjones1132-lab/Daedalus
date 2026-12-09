@@ -204,6 +204,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     provenBasenames: () => [...proven],
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
+    quickFixes: flags.quickFixes,
     allowAnswer: input.allowAnswer === true,
     ...(input.cardBudget ? { cardBudget: input.cardBudget } : {}),
     ...(input.sessionDeadlineAt !== undefined ? { sessionDeadlineAt: input.sessionDeadlineAt } : {}),
@@ -444,7 +445,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           ...(input.requestApproval ? { requestApproval: input.requestApproval } : {}),
         }).then((makerResult) => {
           // Model reports update deliverables and report context only. Contract requirement state is set from runtime receipts below.
-          ledger = applyMakerReport(ledger, makerResult?.narrative);
+          ledger = applyMakerReport(ledger, makerResult?.narrative, { quickFixes: flags.quickFixes });
           return makerResult;
         }),
         runChecker: async () => { throw new Error("selector does not run a checker"); },
@@ -463,7 +464,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         budget: { max_rounds: 5, max_ms: remaining, max_cloud_usd: 0 },
       });
       latestAttachment = result;
-      ledger = applyMakerReport(ledger, result.narrative);
+      ledger = applyMakerReport(ledger, result.narrative, { quickFixes: flags.quickFixes });
       if (result.write_block) {
         ledger = recordBlocker(ledger, {
           kind: "approval_denied",

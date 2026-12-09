@@ -69,6 +69,8 @@ export interface SelectorLoopInput {
   /** Session-wide budget provided by the work-session owner. */
   cardBudget?: StateCardBudget;
   sessionDeadlineAt?: number;
+  /** Opt-in parsing fixes for maker deliverable reports. */
+  quickFixes?: boolean;
   readFile?(filePath: string): Promise<string>;
 }
 
@@ -159,7 +161,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         if (deliverables.length > 0) {
           snapshotLedger = applyMakerReport(snapshotLedger, deliverables.map((item) =>
             `${item.status === "done" ? "Done" : "Open"}${/^D\d+$/.test(item.id) ? ` ${item.id}` : ""}: ${item.text}`,
-          ).join("\n"));
+          ).join("\n"), { quickFixes: input.quickFixes });
         }
         stateCard = renderStateCard(snapshotLedger, { audience: "selector", budget: cardBudget });
       }
@@ -272,7 +274,7 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         const plan = evidence.narrative?.trim();
         if (plan) updateState((ledger) => setPlan(ledger, plan.slice(0, 1_500)));
       } else {
-        deliverables = applyReport(deliverables, evidence.narrative);
+        deliverables = applyReport(deliverables, evidence.narrative, { quickFixes: input.quickFixes });
       }
       if (evidence.sensors) sensors = evidence.sensors;
       if (!input.stateCard && evidence.sensors) {
