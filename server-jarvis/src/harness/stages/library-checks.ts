@@ -238,7 +238,10 @@ export async function runReadmeCheck(input: {
       let argv: string[];
       let cwd: string;
       if (JS_LANGUAGES.has(block.language)) {
-        const file = path.join(consumerDir, `readme-${block.line}.mjs`);
+        // Keep the source's language in the extension: bun parses a .ts block as
+        // TypeScript, while .mjs would reject its type annotations.
+        const extension = block.language === "ts" ? "ts" : "mjs";
+        const file = path.join(consumerDir, `readme-${block.line}.${extension}`);
         writeFileSync(file, block.code);
         argv = ["bun", file];
         cwd = consumerDir;

@@ -110,6 +110,30 @@ test("a README with a passing and a throwing js block gives one error at the sec
   expect(record.errors[0]!.message).toContain("boom");
 }, 60_000);
 
+test("a ts README block with a type annotation gives readme pass", async () => {
+  const root = workspace({
+    "package.json": JSON.stringify({
+      name: "jarvis-fixture-lib", version: "1.0.0", type: "module", main: "index.js", types: "index.d.ts",
+    }),
+    "index.js": 'export const render = (value) => `rendered: ${value}`;\n',
+    "index.d.ts": 'export declare function render(value: string): string;\n',
+    "README.md": [
+      "# TS demo",
+      "",
+      "```ts",
+      'import { render } from "jarvis-fixture-lib";',
+      'const html: string = render("x");',
+      "if (!html) process.exit(1);",
+      "```",
+      "",
+    ].join("\n"),
+  });
+  const record = await runReadmeCheck({ root, signal: signal() });
+
+  expect(record.outcome).toBe("pass");
+  expect(record.errors).toEqual([]);
+}, 60_000);
+
 test("a python README block runs from root and reports its opening fence line", async () => {
   const root = workspace({
     "pyproject.toml": '[project]\nname = "jarvis-py-fixture"\nversion = "1.0.0"\n',
