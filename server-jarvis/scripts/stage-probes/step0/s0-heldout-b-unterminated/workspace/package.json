@@ -1,0 +1,24 @@
+{
+  "name": "mini-md",
+  "version": "0.1.0",
+  "description": "A tiny dependency-free subset of Markdown to HTML.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "bin": {
+    "mini-md": "src/cli.ts"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "bun test tests",
+    "test:node": "node --test --experimental-strip-types tests/*.test.mts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "license": "MIT"
+}

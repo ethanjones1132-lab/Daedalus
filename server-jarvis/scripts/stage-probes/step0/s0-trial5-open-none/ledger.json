@@ -1,0 +1,56 @@
+{
+  "version": 2,
+  "workId": "probe-s0-trial5-open-none",
+  "sessionId": "probe-s0-trial5-open-none-seed",
+  "objective": "Build and deliver a polished, original falling-block puzzle called Night Shift that plays offline in the browser. Give it a distinctive arcade cabinet design, responsive controls, scoring, pause and restart, and satisfying visual feedback. Include everything it needs in this workspace and tell me how to play.",
+  "workspace": "step0/s0-trial5-open-none/workspace",
+  "requirements": [
+    { "id": "R-entry", "text": "Open the game in a browser", "state": "verified", "evidence": "browser entry" },
+    { "id": "R-deps", "text": "Runs offline without dependencies", "state": "verified", "evidence": "browser dependencies" },
+    { "id": "R-interaction", "text": "Responds to real keyboard and pointer input", "state": "verified", "evidence": "browser interaction" },
+    { "id": "R-layout", "text": "Fits a 390px viewport", "state": "verified", "evidence": "browser layout" }
+  ],
+  "deliverables": [
+    { "id": "D1", "text": "Arcade cabinet design", "status": "done" },
+    { "id": "D2", "text": "Responsive controls", "status": "done" },
+    { "id": "D3", "text": "Scoring", "status": "done" },
+    { "id": "D4", "text": "Pause and restart", "status": "done" },
+    { "id": "D5", "text": "Visual feedback", "status": "done" }
+  ],
+  "plan": null,
+  "suggestion": null,
+  "gaps": [],
+  "refusal": null,
+  "files": [
+    {
+      "path": "index.html",
+      "lines": 301,
+      "sha256": "603a7a16173cbbe922bb91ca628d8d6130f6671f92e025e32fb3d13d11470dda",
+      "outline": [],
+      "seen": [],
+      "written": true,
+      "changedOutside": false,
+      "writtenHashes": []
+    }
+  ],
+  "failedAttempts": [],
+  "checks": [],
+  "blockers": [],
+  "lastReport": "Open D6: none — no requested behavior remains unimplemented",
+  "nextAction": "Write the final deliverable report for Night Shift, summarising all five done items (D1–D5) with their evidence lines, confirming the single-file index.html is complete and ready to play, and providing brief play instructions.",
+  "ambiguousClaims": 0,
+  "segment": 3,
+  "attachment": 1,
+  "round": 1,
+  "usage": {
+    "requests": 17,
+    "toolCalls": 8,
+    "promptTokens": 73568,
+    "completionTokens": 7375,
+    "reads": 5,
+    "rereads": 0,
+    "writes": 2,
+    "checkRuns": 36,
+    "runCodeCalls": 0
+  }
+}

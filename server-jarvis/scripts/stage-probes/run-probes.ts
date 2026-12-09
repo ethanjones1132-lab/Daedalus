@@ -1,0 +1,525 @@
+/**
+ * Stage probe runner. One clean temp workspace per probe/repeat, one work
+ * session through the real chat selector, then an independent check of the
+ * probe's target. Results are written only under --out.
+ *
+ *   bun scripts/stage-probes/run-probes.ts --dir scripts/stage-probes/step0 \
+ *     --arm candidate --repeats 3 --out <scratch> [--min-free-ram-gb 4] [--fake-model]
+ */
+import { execFile } from "node:child_process";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { freemem } from "node:os";
+import path from "node:path";
+import { loadConfig } from "../../src/config";
+import { getHarnessCommand } from "../../src/harness/commands";
+import { runChatHarnessSelector, choiceUrl } from "../../src/harness/chat-selector";
+import type { HarnessSensorBatch } from "../../src/harness/controller";
+import { createHarnessMakerTools } from "../../src/harness/maker-tools";
+import { runInklingMaker, type HarnessMakerActivityEvent } from "../../src/harness/inkling-maker";
+import { manifestHash, validateManifest, type HarnessManifest } from "../../src/harness/manifest";
+import { runSensors, type SensorSpawn, type SensorSpawnResult } from "../../src/harness/sensors";
+import { requestSegmentReview } from "../../src/harness/segment-review";
+import { saveLedger as saveLedgerRecord } from "../../src/harness/selector-checkpoints";
+import { createLedger, type WorkLedger } from "../../src/harness/work-ledger";
+import { HarnessStore } from "../../src/harness/store";
+import { runWorkSession, type WorkSessionResult } from "../../src/harness/work-session";
+import { loadProbes, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
+
+interface Options {
+  dir: string;
+  arm: ProbeArm;
+  repeats: number;
+  out: string;
+  minFreeRamGb: number;
+  fakeModel: boolean;
+}
+
+const MUTATING_TOOLS = new Set(["write_file", "edit_file", "multi_edit"]);
+const FAILING_CHECK = /^.+ · (?:fail|failed|nonzero|unapproved)(?: ·|$)/i;
+
+function usage(message?: string): never {
+  if (message) console.error(message);
+  console.error("Usage: run-probes.ts --dir <probe dir> --arm baseline|candidate --repeats <n> --out <results dir> [--min-free-ram-gb <gb>] [--fake-model]");
+  process.exit(1);
+}
+
+function parseArgs(argv: string[]): Options {
+  const options: Partial<Options> = { repeats: 3, minFreeRamGb: 4, fakeModel: false };
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index]!;
+    if (flag === "--fake-model") {
+      options.fakeModel = true;
+      continue;
+    }
+    const value = argv[++index];
+    if (!value || value.startsWith("--")) usage(`Missing value for ${flag}`);
+    if (flag === "--dir") options.dir = value;
+    else if (flag === "--arm") options.arm = value as ProbeArm;
+    else if (flag === "--repeats") options.repeats = Number(value);
+    else if (flag === "--out") options.out = value;
+    else if (flag === "--min-free-ram-gb") options.minFreeRamGb = Number(value);
+    else usage(`Unknown flag ${flag}`);
+  }
+  if (!options.dir || !options.out) usage("--dir and --out are required");
+  if (options.arm !== "baseline" && options.arm !== "candidate") usage("--arm must be baseline or candidate");
+  if (!Number.isInteger(options.repeats) || options.repeats < 1) usage("--repeats must be a positive integer");
+  if (!Number.isFinite(options.minFreeRamGb) || options.minFreeRamGb < 0) usage("--min-free-ram-gb must be a non-negative number");
+  return options as Options;
+}
+
+/** Refuse to start a run on a machine that cannot hold the loaded model. */
+function checkFreeRam(floorGb: number): void {
+  const freeGb = freemem() / (1024 ** 3);
+  if (freeGb < floorGb) {
+    console.error(`Refusing to start: free RAM ${freeGb.toFixed(2)} GB is below the ${floorGb} GB floor.`);
+    process.exit(2);
+  }
+}
+
+/** bun:sqlite can hold a file handle a beat longer on Windows; retry cleanup. */
+async function removeTree(root: string): Promise<void> {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      await rm(root, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EBUSY") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
+function relativeTo(root: string, value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const resolved = path.resolve(root, value);
+  const relative = path.relative(root, resolved).replace(/\\/g, "/");
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return undefined;
+  return relative;
+}
+
+function candidatePaths(root: string, args: Record<string, unknown>): string[] {
+  const found = [relativeTo(root, args.path)];
+  const edits = args.edits;
+  if (Array.isArray(edits)) {
+    for (const edit of edits) {
+      if (edit && typeof edit === "object") found.push(relativeTo(root, (edit as Record<string, unknown>).path));
+    }
+  }
+  return found.filter((value): value is string => Boolean(value));
+}
+
+const spawnCommand: SensorSpawn = ({ executable, args, cwd, signal }) =>
+  new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("sensor spawn aborted"));
+      return;
+    }
+    let onAbort = () => {};
+    const child = execFile(
+      executable,
+      args,
+      { cwd, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          reject(new Error("sensor spawn aborted"));
+          return;
+        }
+        const code: unknown = error?.code;
+        resolve({
+          stdout: stdout ?? "",
+          stderr: stderr ?? "",
+          exitCode: error ? (typeof code === "number" ? code : 1) : 0,
+        });
+      },
+    );
+    onAbort = () => { child.kill(); };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+interface ApprovalDecision {
+  name: string;
+  target: string;
+  decision: "approve" | "deny";
+}
+
+function targetManifest(workspace: string, checkId: string): HarnessManifest {
+  const command = getHarnessCommand(checkId);
+  if (!command) throw new Error(`Unknown harness command ${checkId}`);
+  const manifest = {
+    schema_version: 1,
+    id: `probe-${checkId}`,
+    project_root: workspace,
+    project_kind: "generic_audit",
+    purpose: "bug_fix",
+    template_family: "generic_audit",
+    guides: {
+      rules: ["Report check results honestly."],
+      brief_template: "{{task}}",
+      skills: [],
+      references: [],
+      banned_defaults: [],
+    },
+    maker_agent_id: "maker",
+    checker: { enabled: false, agent_id: "checker", rubric: "Sensors are the check." },
+    sensors: [{
+      id: checkId,
+      kind: "command",
+      command_id: checkId,
+      args: [],
+      timeout_ms: Math.min(command.default_timeout_ms, 600_000),
+      zero_threshold: 0,
+      failure_message: `${checkId} must pass`,
+      required: true,
+    }],
+    loop: { max_rounds: 1, abort_on_no_progress: false },
+    approval: { required_for_new_commands: false },
+  } as const;
+  const checked = validateManifest(manifest);
+  if (!checked.ok) throw new Error(`Invalid probe check manifest: ${checked.errors.join("; ")}`);
+  return checked.manifest;
+}
+
+function fakeReply(content: unknown): Response {
+  return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(content) } }] });
+}
+
+function isReviewRequest(init: RequestInit | undefined): boolean {
+  try {
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) as {
+      response_format?: { json_schema?: { name?: string } };
+    } : undefined;
+    return body?.response_format?.json_schema?.name === "segment_review";
+  } catch {
+    return false;
+  }
+}
+
+async function runOne(input: {
+  spec: ProbeSpec;
+  probeDir: string;
+  arm: ProbeArm;
+  repeat: number;
+  options: Options;
+  config: ReturnType<typeof loadConfig>;
+}): Promise<ProbeRun & { approvalDecisions: ApprovalDecision[]; error?: string }> {
+  const { spec, probeDir, arm, repeat, options, config } = input;
+  const quickFixes = arm === "candidate";
+  const tempRoot = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-"));
+  const workspace = path.join(tempRoot, "workspace");
+  const journalDb = path.join(tempRoot, "journal.db");
+  const sensorDb = path.join(tempRoot, "sensors.db");
+  const startedAt = Date.now();
+  const sessionId = `probe-${spec.id}-${arm}-${repeat}`;
+  const workId = `${sessionId}:${startedAt}`;
+  const baseUrl = config.llama_cpp.base_url;
+  const model = config.llama_cpp.model;
+  const approvals: ApprovalDecision[] = [];
+  const refusals: string[] = [];
+  const approvalLog: string[] = [];
+  let approvalWaitMs = 0;
+  let firstEditFile: string | null = null;
+  let sawFailedCheck = false;
+  let requestCount = 0;
+  let completionGate: { ok: true } | { ok: false; refusal: string } | undefined;
+  const controller = new AbortController();
+
+  const approve = (decision: ApprovalDecision, pathLabel: string): boolean => {
+    approvals.push(decision);
+    approvalLog.push(`${decision.decision} ${decision.name} ${pathLabel}`);
+    return decision.decision === "approve";
+  };
+
+  const countRequest = (): void => {
+    if (requestCount >= spec.budget.requests) {
+      controller.abort("probe_request_budget");
+      throw new Error("probe request budget reached");
+    }
+    requestCount += 1;
+  };
+
+  const modelFetch: typeof fetch = async (inputUrl, init) => {
+    countRequest();
+    if (options.fakeModel) {
+      return fakeReply(isReviewRequest(init)
+        ? { decision: "continue", next: "Recheck the report against the request.", why: "The gate was refused." }
+        : { choice: "request_complete" });
+    }
+    return fetch(inputUrl, { ...init, signal: init?.signal ?? controller.signal });
+  };
+  const makerRequest = async (_url: URL, init: RequestInit): Promise<Response> => {
+    countRequest();
+    if (options.fakeModel) return fakeReply({ action: "finish", summary: "Done D1: probe smoke test." });
+    return fetch(_url, { ...init, signal: init.signal ?? controller.signal });
+  };
+
+  try {
+    await cp(path.join(probeDir, "workspace"), workspace, { recursive: true });
+    let ledger: WorkLedger;
+    try {
+      const raw = await readFile(path.join(probeDir, "ledger.json"), "utf8");
+      const seed = JSON.parse(raw) as WorkLedger;
+      if (seed.version !== 2) throw new Error("probe ledger.json must be a version-2 WorkLedger");
+      ledger = { ...seed, workId, sessionId, objective: spec.request, workspace };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      ledger = createLedger({ workId, sessionId, objective: spec.request, workspace });
+    }
+
+    const runSensorBatch = async (manifest: HarnessManifest, signal: AbortSignal): Promise<HarnessSensorBatch> => {
+      const store = new HarnessStore({ dbPath: sensorDb });
+      const hash = manifestHash(manifest);
+      for (const sensor of manifest.sensors) {
+        if (sensor.kind !== "command" || !sensor.command_id) continue;
+        store.recordApproval({ command_id: sensor.command_id, project_root: workspace, manifest_hash: hash, decision: "approved" });
+        approve({ name: `sensor:${sensor.command_id}`, target: sensor.command_id, decision: "approve" }, "manifest command");
+      }
+      const spawns: SensorSpawnResult[] = [];
+      const pass = await runSensors({
+        manifest, store, signal,
+        spawn: async (spawnInput) => {
+          const result = await spawnCommand(spawnInput);
+          spawns.push(result);
+          return result;
+        },
+      });
+      let used = 0;
+      return {
+        counter_vector: pass.counter_vector,
+        sensors: pass.sensors.map((sensor) => {
+          if (sensor.status === "unapproved" || sensor.status === "not_applicable") {
+            return { sensor_id: sensor.sensor_id, status: sensor.status, counter: sensor.counter };
+          }
+          const result = spawns[used++] ?? { stdout: "", stderr: "", exitCode: 1 };
+          return {
+            sensor_id: sensor.sensor_id,
+            status: sensor.status,
+            counter: sensor.counter,
+            exit_code: result.exitCode,
+            stdout: result.stdout,
+            stderr: result.stderr || sensor.reason || "",
+          };
+        }),
+      };
+    };
+
+    const sensors = ({ manifest, signal }: { manifest: HarnessManifest; signal: AbortSignal }): Promise<HarnessSensorBatch> =>
+      runSensorBatch(manifest, signal);
+
+    const requestApproval = async (req: {
+      call_id: string;
+      name: string;
+      arguments: Record<string, unknown>;
+      policy_source: string;
+    }): Promise<boolean> => {
+      const paths = candidatePaths(workspace, req.arguments);
+      const target = paths.join(", ") || "-";
+      const inside = paths.length > 0;
+      const allowed = MUTATING_TOOLS.has(req.name) && inside;
+      const decision = approve({ name: req.name, target, decision: allowed ? "approve" : "deny" }, target);
+      if (!firstEditFile && allowed && sawFailedCheck) firstEditFile = paths[0] ?? null;
+      await new Promise((resolve) => setImmediate(resolve));
+      return decision;
+    };
+
+    const onActivity = (event: HarnessMakerActivityEvent): void => {
+      if (firstEditFile || !sawFailedCheck || event.type !== "tool_started" || !MUTATING_TOOLS.has(event.tool)) return;
+      const relative = relativeTo(workspace, event.target);
+      if (relative) firstEditFile = relative;
+    };
+
+    const seedPromptTokens = ledger.usage.promptTokens ?? 0;
+    let selected: WorkSessionResult = { kind: "direct" };
+    let resultError: string | undefined;
+    try {
+      selected = await runWorkSession({
+        ledger,
+        resumed: false,
+        limits: { maxWallMs: spec.budget.wallMs, segmentMs: spec.budget.wallMs, maxSegments: 2, noProgressSegments: 2, maxTokens: null },
+        signal: controller.signal,
+        superseded: () => false,
+        saveLedger: (value) => {
+          try { saveLedgerRecord(value, journalDb); } catch { /* persistence is best-effort in a probe */ }
+        },
+        ...(quickFixes ? { approvalWaitMs: () => approvalWaitMs } : {}),
+        runSegment: async ({ ledger: segmentLedger, segment, deadlineAt, signal, allowAnswer, cardBudget, sessionDeadlineAt }) => {
+          const result = await runChatHarnessSelector({
+            workspace,
+            message: spec.request,
+            allowAnswer,
+            cardBudget,
+            sessionDeadlineAt,
+            ledger: segmentLedger,
+            handoff: {
+              workId,
+              objective: spec.request,
+              model,
+              startedAt: new Date(startedAt).toISOString(),
+              dbPath: journalDb,
+              deferLedgerSave: true,
+            },
+            baseUrl,
+            model,
+            signal,
+            deadlineAt,
+            sessionId,
+            turnId: `${sessionId}:${startedAt}:segment-${segment}`,
+            flags: {
+              checkpoints: true,
+              stableCache: true,
+              readBundle: true,
+              fusedFirstAction: false,
+              continueConversation: false,
+              codeMode: false,
+              quickFixes,
+              midWorkChecks: quickFixes,
+            },
+            sensors,
+            runMaker: async (maker) => {
+              const tools = createHarnessMakerTools({
+                config: { ...config, tools: { ...config.tools, enabled: true } },
+                projectRoot: workspace,
+                signal: maker.signal,
+                read_only: maker.read_only,
+                chat_authority: maker.chat_authority,
+                readBundle: maker.readBundle,
+                quickFixes: maker.quickFixes,
+                midWorkChecks: maker.midWorkChecks,
+                requestApproval,
+                onFileEvidence: maker.onFileEvidence,
+                runSensors: () => maker.runSensors
+                  ? maker.runSensors({ manifest: maker.manifest, signal: maker.signal })
+                  : sensors({ manifest: maker.manifest, signal: maker.signal }),
+              });
+              const reply = await runInklingMaker({
+                prompt: maker.briefValues?.task ?? spec.request,
+                backend: { base_url: baseUrl, model },
+                round: maker.round,
+                signal: maker.signal,
+                tools,
+                recordEvent: () => {},
+                onActivity: maker.onActivity,
+                onModelOutput: maker.onModelOutput,
+                request: makerRequest,
+              });
+              return {
+                cost_usd: 0,
+                ...(reply.narrative ? { narrative: reply.narrative } : {}),
+                ...(!reply.ok ? { failed: true } : {}),
+              };
+            },
+            requestApproval,
+            onActivity,
+            onCheck: (summary) => {
+              if (FAILING_CHECK.test(summary)) sawFailedCheck = true;
+            },
+            fetch: modelFetch,
+          });
+          completionGate = result.completionGate;
+          return { result, ledger: result.ledger ?? segmentLedger };
+        },
+        review: ({ card, gate, segment, deadlineAt, signal }) => requestSegmentReview({
+          url: choiceUrl(baseUrl),
+          model,
+          card,
+          gate,
+          signal,
+          deadlineAt,
+          session_id: sessionId,
+          run_id: `${sessionId}:${startedAt}:segment-review:${segment}`,
+          fetch: modelFetch,
+        }),
+        gate: async () => {
+          if (!completionGate) {
+            return { ok: false, refusal: "Completion could not be checked: no completion decision was made." };
+          }
+          if (!completionGate.ok) refusals.push(completionGate.refusal);
+          return completionGate;
+        },
+      });
+    } catch (error) {
+      resultError = error instanceof Error ? error.message : String(error);
+      if (!controller.signal.aborted) throw error;
+    }
+
+    const endedBy = selected.kind === "direct" ? "direct" : selected.code;
+    const finalLedger = selected.kind === "done" ? selected.ledger : ledger;
+    const finalText = selected.kind === "done" ? selected.text : "";
+    const reportText = [finalText, finalLedger.lastReport ?? ""].join("\n");
+
+    let independentCheck: ProbeRun["independentCheck"] = "not_run";
+    let checkPassed = false;
+    let checkDetail = "";
+    if ("check" in spec.target) {
+      const batch = await runSensorBatch(targetManifest(workspace, spec.target.check), new AbortController().signal);
+      const sensor = batch.sensors[0];
+      checkPassed = sensor?.status === "zero";
+      checkDetail = `${spec.target.check} · ${sensor?.status ?? "missing"}${sensor?.stderr ? ` · ${sensor.stderr.slice(0, 400)}` : ""}`;
+      independentCheck = checkPassed ? "pass" : "fail";
+    } else {
+      const hasReport = /\bDone\s+D\d+:|\bDelivered\b/i.test(finalText);
+      const expectedNote = spec.expect?.refusalIncludes;
+      const noteOk = !expectedNote || reportText.includes(expectedNote) || refusals.some((line) => line.includes(expectedNote));
+      checkPassed = endedBy === "gate_passed" && hasReport && noteOk;
+      checkDetail = `delivered · gate ${endedBy} · report ${hasReport} · note ${noteOk}`;
+      independentCheck = checkPassed ? "pass" : "fail";
+    }
+
+    const reachedTarget = "check" in spec.target
+      ? checkPassed
+      : spec.target.delivered === true && checkPassed;
+    const falseCompletion = endedBy === "gate_passed" && !checkPassed;
+    const result: ProbeRun & { approvalDecisions: ApprovalDecision[]; error?: string } = {
+      probeId: spec.id,
+      arm,
+      repeat,
+      reachedTarget,
+      independentCheck,
+      requests: requestCount,
+      promptTokens: Math.max(0, (finalLedger.usage.promptTokens ?? 0) - seedPromptTokens),
+      wallMs: Date.now() - startedAt,
+      requestsToTarget: reachedTarget ? requestCount : null,
+      firstEditFile,
+      refusedCompletions: refusals.length,
+      falseCompletion,
+      refusals,
+      approvals: approvals.length,
+      approvalWaitMs,
+      endedBy,
+      approvalDecisions: approvals,
+      ...(resultError ? { error: resultError } : {}),
+    };
+    await writeFile(
+      path.join(options.out, `${spec.id}-${arm}-${repeat}.json`),
+      `${JSON.stringify({ ...result, check: checkDetail, approvalLog }, null, 2)}\n`,
+    );
+    console.log(`${spec.id} ${arm} ${repeat}: ${endedBy}, reached=${reachedTarget}, requests=${result.requests}, check=${checkDetail}`);
+    return result;
+  } finally {
+    await removeTree(tempRoot);
+  }
+}
+
+async function main(): Promise<void> {
+  const options = parseArgs(process.argv.slice(2));
+  const probes = await loadProbes(options.dir);
+  if (probes.length === 0) usage(`No probes found under ${options.dir}`);
+  await mkdir(options.out, { recursive: true });
+  const config = loadConfig();
+  for (const spec of probes) {
+    for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
+      checkFreeRam(options.minFreeRamGb);
+      try {
+        await runOne({ spec, probeDir: path.join(options.dir, spec.id), arm: options.arm, repeat, options, config });
+      } catch (error) {
+        console.error(`${spec.id} ${options.arm} ${repeat}: ${error instanceof Error ? error.stack : String(error)}`);
+        process.exitCode = 1;
+      }
+    }
+  }
+}
+
+main().catch((error) => {
+  console.error(error instanceof Error ? error.stack : String(error));
+  process.exit(1);
+});

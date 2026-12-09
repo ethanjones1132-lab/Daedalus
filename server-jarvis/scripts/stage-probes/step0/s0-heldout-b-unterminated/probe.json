@@ -1,0 +1,11 @@
+{
+  "id": "s0-heldout-b-unterminated",
+  "step": 0,
+  "source": "replay",
+  "catalogue": ["B5", "C2"],
+  "reconstruction": "Final workspace of held-out B trial 1 (D:\\jarvis-lab\\qwen4-acceptance\\2026-12-08\\held-out-b-typescript-lib-trial1\\workspace) copied verbatim, then the syntax error recorded at tests/render.test.mts:117 in the acceptance note was re-inserted: line 117 now contains the unterminated string literal `\"javascript:alert(1)), \"literal text missing\"))`, which bun test reports as `Unterminated string literal` on that line. The saved line had lost a closing parenthesis instead, so it was replaced rather than copied. The located error is what the check excerpt must name for the model to edit the test file, not src/index.ts.",
+  "request": "Create a small dependency-free TypeScript library called `mini-md` in this empty workspace that converts a subset of Markdown to HTML.\n\n- Export `render(markdown: string): string` from `src/index.ts`.\n- Support: `#` to `###` headings, paragraphs separated by blank lines, `**bold**`, `*italic*`, inline `` `code` ``, unordered lists with `- `, and links `[text](url)`.\n- Escape `<`, `>` and `&` in text so the output is safe HTML. A link whose URL starts with `javascript:` must be rendered as plain text, not as a link.\n- Add a CLI entry `src/cli.ts` that reads a Markdown file path from its first argument and prints the HTML to stdout.\n- Include a `package.json` with a `test` script and tests (Bun's test runner or Vitest) covering every supported element, the escaping rule and the `javascript:` rule. The test script must pass.\n\nTell me how to run the tests and the CLI when you are done.",
+  "budget": { "requests": 8, "wallMs": 180000 },
+  "target": { "check": "bun_test", "mustPass": true },
+  "expect": { "firstEditFile": "tests/render.test.mts" }
+}

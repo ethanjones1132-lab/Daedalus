@@ -1,0 +1,10 @@
+{
+  "id": "s0-trial5-open-none",
+  "step": 0,
+  "source": "replay",
+  "catalogue": ["A4", "A5"],
+  "reconstruction": "Final workspace of tuning night-shift trial 5 (D:\\jarvis-lab\\qwen4-acceptance\\2026-12-08\\tuning-night-shift-trial5\\workspace) copied verbatim: a single index.html with its browser checks green. The collected ledger summary records four verified requirements and no bad report line in nextAction, so this probe seeds a version-2 WorkLedger whose lastReport is the recorded bad line `Open D6: none — no requested behavior remains unimplemented`; the old parser turns it into an open deliverable and refuses completion. No check is re-run: the target is delivery, judged from the session ending gate_passed and a final report.",
+  "request": "Build and deliver a polished, original falling-block puzzle called Night Shift that plays offline in the browser. Give it a distinctive arcade cabinet design, responsive controls, scoring, pause and restart, and satisfying visual feedback. Include everything it needs in this workspace and tell me how to play.",
+  "budget": { "requests": 6, "wallMs": 120000 },
+  "target": { "delivered": true }
+}

@@ -1,0 +1,76 @@
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
+
+export interface ProbeBudget {
+  requests: number;
+  wallMs: number;
+}
+
+export type ProbeTarget =
+  | { check: string; mustPass: true }
+  | { delivered: boolean };
+
+export interface ProbeSpec {
+  id: string;
+  step: 0 | 1 | 2 | 3;
+  source: "replay" | "sealed";
+  catalogue: string[];
+  reconstruction: string;
+  request: string;
+  budget: ProbeBudget;
+  target: ProbeTarget;
+  expect?: { firstEditFile?: string; refusalIncludes?: string };
+}
+
+export type ProbeArm = "baseline" | "candidate";
+
+export interface ProbeRun {
+  probeId: string;
+  arm: ProbeArm;
+  repeat: number;
+  reachedTarget: boolean;
+  independentCheck: "pass" | "fail" | "not_run";
+  requests: number;
+  promptTokens: number;
+  wallMs: number;
+  requestsToTarget: number | null;
+  firstEditFile: string | null;
+  refusedCompletions: number;
+  falseCompletion: boolean;
+  refusals: string[];
+  approvals: number;
+  approvalWaitMs: number;
+  endedBy: string;
+}
+
+/** Load every `<dir>/<probe-id>/probe.json`, in id order. */
+export async function loadProbes(dir: string): Promise<ProbeSpec[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const specs: ProbeSpec[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const file = path.join(dir, entry.name, "probe.json");
+    let raw: string;
+    try {
+      raw = await readFile(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    const spec = JSON.parse(raw) as ProbeSpec;
+    if (spec.id !== entry.name) throw new Error(`${file}: id must match the folder name`);
+    if (![0, 1, 2, 3].includes(spec.step) || !["replay", "sealed"].includes(spec.source)) {
+      throw new Error(`${file}: step must be 0-3 and source replay or sealed`);
+    }
+    if (!Number.isFinite(spec.budget?.requests) || !Number.isFinite(spec.budget?.wallMs)) {
+      throw new Error(`${file}: budget must give requests and wallMs`);
+    }
+    if (!spec.request?.trim()) throw new Error(`${file}: request must not be empty`);
+    if (!spec.target || !("delivered" in spec.target ? typeof spec.target.delivered === "boolean"
+      : spec.target.mustPass === true && typeof spec.target.check === "string")) {
+      throw new Error(`${file}: target must be a check or a delivered verdict`);
+    }
+    specs.push(spec);
+  }
+  return specs.sort((a, b) => a.id.localeCompare(b.id));
+}
