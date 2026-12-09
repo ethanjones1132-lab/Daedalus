@@ -237,6 +237,9 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
           return finish("partial", finalText(input, deliverables, paths, sensors, decision.refusal, "completion_refused", lastReport), "completion_refused");
         }
         attachedSinceRefusal = false;
+        if (input.quickFixes) {
+          recoveryDirective = `Completion was refused: ${decision.refusal}\n\nFix exactly what the refusal names, then report.`;
+        }
         await input.onProgress?.(decision.refusal);
         continue;
       }
@@ -250,10 +253,19 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
         ? "Return grounded findings now. For each defect, give its location and failure in one sentence, then give the later change in one sentence. Quote the exact replacement expression for a localized fix. Use supplied check evidence. Do not edit."
         : ROLE_GUIDES[choice] ?? "";
       const recoveryGuide = automaticRecovery ?? "";
+      const recoveryLeads = input.quickFixes === true && recoveryGuide.length > 0;
       const artifactGuide = input.artifact
         ? `Read back ${input.artifact.path} after writing it, and compare the content with the source data and the request.`
         : "";
-      const brief = [guide, recoveryGuide, artifactGuide, primedRead ? `Already read:\n${primedRead}` : "", !input.audit && REPORT_GUIDE, `Request: ${input.request}`].filter(Boolean).join("\n\n");
+      const brief = [
+        ...(recoveryLeads ? [recoveryGuide] : []),
+        guide,
+        ...(recoveryLeads ? [] : [recoveryGuide]),
+        artifactGuide,
+        primedRead ? `Already read:\n${primedRead}` : "",
+        !input.audit && REPORT_GUIDE,
+        `Request: ${input.request}`,
+      ].filter(Boolean).join("\n\n");
       await input.onProgress?.(`Harness: ${choice}`);
       const evidence = await input.runAttachment(choice, brief);
       attachments += 1;
@@ -373,7 +385,21 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       : undefined;
     if (contractDecision && contractDecision.terminal !== "success") {
       const visible = contractDecision.visible.length > 0 ? ` Visible: ${contractDecision.visible.join("; ")}.` : "";
-      return rememberCompletionGate({ ok: false as const, refusal: `${contractDecision.gaps.join("; ") || "A requirement is still unverified"}.${visible} Request complete was refused.` });
+      let causes = contractDecision.gaps;
+      if (input.quickFixes && causes.length === 0 && input.contract) {
+        // A contract with no requirements has no id/state to name; the check
+        // plan's gaps are the only real blockers and belong in the sentence.
+        causes = input.contract.requirements.length === 0
+          ? [`No check can verify this work: ${input.gaps.join("; ")}.`]
+          : [
+              ...input.contract.requirements
+                .filter((requirement) => contractDecision.states[requirement.id] !== "verified")
+                .map((requirement) => `${requirement.id} is ${contractDecision.states[requirement.id]}`),
+              ...input.gaps,
+            ];
+      }
+      const reason = (causes.length > 0 ? causes.join("; ") : "A requirement is still unverified").replace(/\.+$/, "");
+      return rememberCompletionGate({ ok: false as const, refusal: `${reason}.${visible} Request complete was refused.` });
     }
     if (input.audit) {
       return rememberCompletionGate(decideAuditCompletion({
