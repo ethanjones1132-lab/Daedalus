@@ -1691,6 +1691,39 @@ test("quickFixes report parsing keys an id-less item by its first 80 characters"
   expect(applyReport([], `Open: ${long}`)[0]?.id).toBe(long.toLowerCase());
 });
 
+test("quickFixes report parsing keeps emphasis that belongs to the report body", () => {
+  expect(applyReport([], "Open D2: __init__ is missing", { quickFixes: true })).toEqual([
+    { id: "D2", text: "__init__ is missing", status: "open" },
+  ]);
+  expect(applyReport([], "Open: **kwargs handling absent", { quickFixes: true })).toEqual([
+    { id: "**kwargs handling absent", text: "**kwargs handling absent", status: "open" },
+  ]);
+  expect(applyReport([], "Done: _helper wired", { quickFixes: true })).toEqual([
+    { id: "_helper wired", text: "_helper wired", status: "done" },
+  ]);
+});
+
+test("quickFixes report parsing strips only emphasis opened before the keyword", () => {
+  expect(applyReport([], "__Done D3:__ shipped it", { quickFixes: true })).toEqual([
+    { id: "D3", text: "shipped it", status: "done" },
+  ]);
+  expect(applyReport([], "**Open D5**: text", { quickFixes: true })).toEqual([
+    { id: "D5", text: "text", status: "open" },
+  ]);
+  expect(applyReport([], "- **Open D5 (critical):** fix the parser", { quickFixes: true })).toEqual([
+    { id: "D5", text: "fix the parser", status: "open" },
+  ]);
+});
+
+test("quickFixes report parsing accepts bullet and numbered report lines", () => {
+  expect(applyReport([], "• Done D4: shipped it", { quickFixes: true })).toEqual([
+    { id: "D4", text: "shipped it", status: "done" },
+  ]);
+  expect(applyReport([], "1. Open D7: remaining work", { quickFixes: true })).toEqual([
+    { id: "D7", text: "remaining work", status: "open" },
+  ]);
+});
+
 test("an empty length-limited role reply reaches the correction path", async () => {
   const raw = await requestHarnessChoice({
     url: "http://127.0.0.1:1/v1/chat/completions", model: "fixture", system: "pick", snapshot: "state", allowed: ["worker"],

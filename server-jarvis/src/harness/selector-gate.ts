@@ -288,11 +288,11 @@ export interface Deliverable {
   status: "open" | "done";
 }
 
-/** Strip bullets, emphasis and a parenthetical after the id from a report line. */
+/** Strip bullets and a parenthetical after the id; remove only emphasis opened before the keyword. */
 function normalizeReportLine(line: string): string {
   return line.replace(
-    /^[ \t]*(?:[-*•]|\d+\.)?[ \t]*[*_]*(Done|Open)\b[*_]*(?:[ \t]+(D\d+)(?:[ \t]*\([^)]*\))?[*_]*)?([ \t]*:)?[ \t]*[*_]*/i,
-    (_whole, status: string, id: string | undefined, colon: string | undefined) =>
+    /^[ \t]*(?:(?:[-•]|\d+\.)[ \t]+|\*[ \t]+)?([*_]*)(Done|Open)\b\1?(?:[ \t]+(D\d+)(?:[ \t]*\([^)]*\))?\1?)?([ \t]*:)?[ \t]*\1?/i,
+    (_whole, _emphasis: string, status: string, id: string | undefined, colon: string | undefined) =>
       `${status}${id ? ` ${id}` : ""}${colon?.trim() ?? ""} `,
   );
 }
