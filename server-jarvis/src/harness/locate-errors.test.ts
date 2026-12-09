@@ -151,14 +151,28 @@ test("at most 50 errors are kept and the rest are counted as omitted", () => {
   expect(located.errors.at(-1)!.file).toBe("src/file49.ts");
 });
 
-test("renderLocated shows at most 12 errors and the omitted count", () => {
+test("renderLocated shows at most 12 errors and counts every unshown error", () => {
   const errors: LocatedError[] = Array.from({ length: 14 }, (_, index) => ({
     file: `src/file${index}.ts`, line: index + 1, column: 2, message: `boom ${index}`,
   }));
-  const lines = renderLocated(errors, 30).split("\n");
+  const lines = renderLocated(errors, 0).split("\n");
   expect(lines).toHaveLength(13);
   expect(lines[0]).toBe("src/file0.ts:1:2 boom 0");
   expect(lines[11]).toBe("src/file11.ts:12:2 boom 11");
-  expect(lines[12]).toBe("(+30 more errors)");
+  expect(lines[12]).toBe("(+2 more errors)");
+  expect(renderLocated(errors, 30).split("\n").at(-1)).toBe("(+32 more errors)");
   expect(renderLocated(errors.slice(0, 2), 0)).toBe("src/file0.ts:1:2 boom 0\nsrc/file1.ts:2:2 boom 1");
+});
+
+test("renderLocated counts kept errors past the 12-line limit together with omitted ones", () => {
+  const output = Array.from({ length: 80 }, (_, index) =>
+    `src/file${index}.ts(1,1): error TS2322: bad value ${index}`).join("\n");
+  const located = locateErrors(output, "C:/workspace");
+  expect(located.errors).toHaveLength(50);
+  expect(located.omitted).toBe(30);
+  const lines = renderLocated(located.errors, located.omitted).split("\n");
+  expect(lines).toHaveLength(13);
+  expect(lines[0]).toBe("src/file0.ts:1:1 bad value 0");
+  expect(lines[11]).toBe("src/file11.ts:1:1 bad value 11");
+  expect(lines[12]).toBe("(+68 more errors)");
 });

@@ -126,6 +126,7 @@ export function renderLocated(errors: LocatedError[], omitted: number, limit = 1
       .join(":");
     return location ? `${location} ${error.message}` : error.message;
   });
-  if (omitted > 0) lines.push(`(+${omitted} more errors)`);
+  const unshown = Math.max(0, errors.length - limit) + omitted;
+  if (unshown > 0) lines.push(`(+${unshown} more errors)`);
   return lines.join("\n");
 }
