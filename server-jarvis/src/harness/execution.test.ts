@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
-import { runHarness } from "./controller";
+import { runHarness, type HarnessControllerInput } from "./controller";
 import { createCheckerModelCall, createDelegateMakerTurn, createHarnessExecution, makerPrompt, makerTurnFromDelegateResult, type HarnessAgentRef, type HarnessExecutionDeps, type HarnessMakerTurn, type HarnessModelCall } from "./execution";
 import { defaultConfig, type JarvisConfig } from "../config";
 import { cascadeCanReachPaidProvider, clearOpenRouterCache } from "../openrouter";
@@ -1892,4 +1892,77 @@ test("a named maker never reaches the cloud delegate when cloud helpers are off"
   });
   expect(turn).toMatchObject({ failed: true, failureDetail: expect.stringContaining("cloud helpers are off") });
   expect(state.makerTurns).toEqual([]);
+});
+
+test("midWorkChecks drops appRunsChecks and offers run_sensors only when enabled", async () => {
+  const manifest = fixtureManifest();
+  const systemOf = async (midWorkChecks: boolean) => {
+    const systems: string[] = [];
+    const { execution } = setupHarness({ manifest, initialErrors: 0, deps: {
+      agents: AGENTS,
+      getConfig: () => {
+        const config = defaultConfig(ROOT);
+        config.orchestrator.allow_cloud_helpers = false;
+        return config;
+      },
+      requestMaker: async (_url, init) => {
+        if (init.method === "GET") return Response.json({ n_ctx: 32_768 });
+        const body = JSON.parse(String(init.body));
+        systems.push(body.messages[0].content);
+        return Response.json({ choices: [{ finish_reason: "stop", message: {
+          content: JSON.stringify({ action: "finish", summary: "Done" }),
+        } }] });
+      },
+    } });
+    await execution.runMaker({
+      manifest, round: 1, signal: new AbortController().signal, chat_authority: true,
+      ...(midWorkChecks ? { midWorkChecks: true } : {}),
+      budget_left: { max_rounds: 1, max_ms: 60_000, max_cloud_usd: 0 },
+    });
+    return systems[0] ?? "";
+  };
+  const off = await systemOf(false);
+  const on = await systemOf(true);
+  expect(off).toContain("The app runs configured checks");
+  expect(off).not.toContain('"name":"run_sensors"');
+  expect(on).not.toContain("The app runs configured checks");
+  expect(on).toContain("Verify with run_sensors.");
+  expect(on).toContain('"name":"run_sensors"');
+});
+
+test("a mid-work run_sensors call uses the selector's recorded sensor runner", async () => {
+  const manifest = fixtureManifest();
+  const recordedRequests: Array<{ manifest: HarnessManifest; signal: AbortSignal }> = [];
+  const runSensors: HarnessControllerInput["sensors"] = async (request) => {
+    recordedRequests.push(request);
+    return { counter_vector: { typecheck: 0 }, sensors: [{ sensor_id: "typecheck", status: "zero", counter: 0, exit_code: 0 }] };
+  };
+  const replies = [
+    { action: "tool_call", tool: "run_sensors", arguments: {} },
+    { action: "finish", summary: "Done" },
+  ];
+  const { execution } = setupHarness({ manifest, initialErrors: 0, deps: {
+    agents: AGENTS,
+    getConfig: () => {
+      const config = defaultConfig(ROOT);
+      config.orchestrator.allow_cloud_helpers = false;
+      return config;
+    },
+    requestMaker: async (_url, init) => {
+      if (init.method === "GET") return Response.json({ n_ctx: 32_768 });
+      return Response.json({ choices: [{ finish_reason: "stop", message: {
+        content: JSON.stringify(replies.shift()),
+      } }] });
+    },
+  } });
+  const signal = new AbortController().signal;
+  const turn = await execution.runMaker({
+    manifest, round: 1, signal, chat_authority: true, midWorkChecks: true, runSensors,
+    budget_left: { max_rounds: 1, max_ms: 60_000, max_cloud_usd: 0 },
+  });
+  expect(turn).toMatchObject({ narrative: "Done" });
+  expect(turn.failed).toBeUndefined();
+  expect(recordedRequests).toHaveLength(1);
+  expect(recordedRequests[0]?.manifest).toBe(manifest);
+  expect(recordedRequests[0]?.signal).toBe(signal);
 });

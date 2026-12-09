@@ -100,6 +100,10 @@ export interface HarnessMakerInput {
   chat_authority?: boolean;
   /** Per-run rollout switch for the sandboxed code-mode wrapper. */
   codeMode?: boolean;
+  /** Opt-in mid-work checks; the app does not run all checks only after this turn. */
+  midWorkChecks?: boolean;
+  /** The selector's own check runner, so a mid-work run is recorded as a check. */
+  runSensors?: HarnessControllerInput["sensors"];
   onModelOutput?: (snapshot: import("./inkling-maker").LocalModelOutput) => void | Promise<void>;
   onActivity?: (event: import("./inkling-maker").HarnessMakerActivityEvent) => void | Promise<void>;
   /** Browser-build feedback after a changed index.html settles, before the next maker request. */

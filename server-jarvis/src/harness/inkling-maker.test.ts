@@ -1311,6 +1311,53 @@ describe("Inkling maker tool loop", () => {
     expect(await readFile(path.join(workspace, "stock.py"), "utf8")).toBe("value = 1\n");
   });
 
+  test("midWorkChecks lets the maker read located sensor evidence and continue to write_file", async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), "jarvis-midwork-"));
+    const config = defaultConfig(workspace);
+    config.tools.enabled = true;
+    const signal = new AbortController().signal;
+    const replies = [
+      { action: "tool_call", tool: "run_sensors", arguments: {} },
+      { action: "tool_call", tool: "write_file", arguments: { path: "fixed.ts", content: "export const value = 42;\n" } },
+      finish,
+    ];
+    const requests: Array<Record<string, any>> = [];
+    const tools = createHarnessMakerTools({
+      config, projectRoot: workspace, signal, chat_authority: true, midWorkChecks: true,
+      requestApproval: async () => true,
+      runSensors: async () => ({
+        counter_vector: { typecheck: 1 },
+        sensors: [{
+          sensor_id: "typecheck", status: "nonzero", counter: 1, exit_code: 1,
+          stdout: "src/broken.ts(7,3): error TS2322: Type 'string' is not assignable to type 'number'.",
+        }],
+      }),
+    });
+    try {
+      const result = await runInklingMaker({
+        prompt: "Fix the located error and continue", backend: { base_url: "http://127.0.0.1:8080/v1", model: "qwen" },
+        signal, round: 1, tools, recordEvent: () => {},
+        request: async (_url, init) => {
+          requests.push(JSON.parse(String(init.body)));
+          return actionReply(replies.shift());
+        },
+      });
+      expect(result.ok).toBe(true);
+      expect(await readFile(path.join(workspace, "fixed.ts"), "utf8")).toBe("export const value = 42;\n");
+      const messages = requests[0]?.messages as Array<{ role: string; content: string }> | undefined;
+      expect(messages?.[0]?.content).toContain("Verify with run_sensors.");
+      expect(messages?.[0]?.content).not.toContain("The app runs configured checks");
+      const sensorOutputs = requests
+        .flatMap((body) => (body.messages as Array<{ role: string; content: string }> | undefined) ?? [])
+        .map((message) => message.content)
+        .filter((content) => content.includes('"tool_result":"run_sensors"'));
+      expect(sensorOutputs.length).toBeGreaterThan(0);
+      expect(sensorOutputs.join("\n")).toContain("src/broken.ts:7:3");
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
   test("names the scratch files the maker left behind on 2026-12-05", () => {
     expect(isScratchProbePath({ path: "src/_check.ts" })).toBe(true);
     expect(isScratchProbePath({ path: "src/_verify.ts" })).toBe(true);

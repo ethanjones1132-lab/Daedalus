@@ -7,6 +7,7 @@ import type { ContentFingerprint } from "../orchestration/content-fingerprint";
 import { createToolRuntime, makeExecutionContext, toolResultModelText, type ExecutionContext } from "../tool-runtime";
 import type { HarnessMakerInput, HarnessSensorBatch } from "./controller";
 import { MAKER_TOOL_OUTPUT_MAX_CHARS, type HarnessMakerFileReadRange, type HarnessMakerReadRange, type HarnessMakerTool } from "./inkling-maker";
+import { renderSensorEvidence } from "./selector-handoff";
 import { resumeWorkWrite } from "./selector-checkpoints";
 import type { HelperLibrary } from "../code-mode/helper-types";
 import { createRunCodeTool } from "../code-mode/run-code";
@@ -15,6 +16,8 @@ import { CODE_MODE_TOOLS, isCodeModePolicyRefusal } from "../code-mode/ws-api";
 const PROJECT_TOOLS = new Set(["read_file", "list_directory", "glob", "grep", "edit_file", "write_file"]);
 /** Everything that can change the workspace through the scoped filesystem tools. */
 const MUTATING_PROJECT_TOOLS = new Set(["edit_file", "write_file", "multi_edit"]);
+/** A chat maker reads mid-work check evidence as text, not as a raw batch. */
+const MID_WORK_SENSOR_OUTPUT_MAX_CHARS = 2_500;
 
 /** Probe files the maker writes when it has no way to run a one-off script. */
 export function isScratchProbePath(args: Record<string, unknown>): boolean {
@@ -58,6 +61,8 @@ export interface HarnessMakerToolOptions {
   onMutation?: (path: string) => void;
   chat_authority?: boolean;
   onFileEvidence?: HarnessMakerInput["onFileEvidence"];
+  /** Chat turns that check during the work get run_sensors and located evidence. */
+  midWorkChecks?: boolean;
   /** Journal hook. The filesystem handler calls it when a write settles. */
   onWriteIntent?: ExecutionContext["onWriteIntent"];
   onWriteSettled?: ExecutionContext["onWriteSettled"];
@@ -160,8 +165,9 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
 
   // Sensor runs are not a workspace-mutating tool, but a read-only planning
   // round has no use for them: the engine runs the manifest's sensors after the
-  // round anyway, so the planner's surface stays reads only.
-  if (!readOnly && !input.chat_authority) {
+  // round anyway, so the planner's surface stays reads only. A chat maker with
+  // mid-work checks needs the tool before the boundary pass instead.
+  if (!readOnly && (!input.chat_authority || input.midWorkChecks)) {
     tools.push({
       definition: {
         name: "run_sensors", description: "Run this Harness's configured sensor checks and return their real results.",
@@ -169,9 +175,22 @@ export function createHarnessMakerTools(input: HarnessMakerToolOptions): Harness
       },
       execute: async () => {
         const batch = await input.runSensors();
-        // A nonzero counter is useful evidence and does not mean dispatch failed.
-        return { ok: batch.sensors.every(({ status }) => status !== "failed" && status !== "unapproved"),
-          output: JSON.stringify(batch) };
+        if (!input.midWorkChecks) {
+          // A nonzero counter is useful evidence and does not mean dispatch failed.
+          return { ok: batch.sensors.every(({ status }) => status !== "failed" && status !== "unapproved"),
+            output: JSON.stringify(batch) };
+        }
+        // A chat maker reads located failures, not a raw batch. Sensors that
+        // never ran are reported as evidence; neither failure nor non-approval
+        // is a dispatch failure, so the maker can keep working from the result.
+        const ran = batch.sensors.filter(({ status }) => status !== "unapproved" && status !== "not_applicable");
+        const output = [
+          renderSensorEvidence({ ...batch, sensors: ran }, true, { located: { root: projectRoot } }),
+          ...batch.sensors
+            .filter(({ status }) => status === "unapproved" || status === "not_applicable")
+            .map(({ sensor_id, status }) => `${sensor_id}: ${status === "unapproved" ? "not approved" : "not applicable"}`),
+        ].filter(Boolean).join("\n").slice(0, MID_WORK_SENSOR_OUTPUT_MAX_CHARS);
+        return { ok: true, output };
       },
     });
   }

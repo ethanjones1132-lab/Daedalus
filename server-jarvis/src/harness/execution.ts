@@ -842,7 +842,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
     manifest, round, signal, briefValues, instructions, stateCard, continueConversation, conversation,
     read_only, audit, budget_left, requestApproval, chat_authority, codeMode, onFileEvidence, onWriteIntent, onWriteSettled,
     resumeWork, onResumeWriteConflict, onActivity, onModelOutput, browserWriteFeedback, stableCache, readBundle,
-    workDeadlineAt, lastConfirmedEffect, alreadySeen, openRequirements,
+    workDeadlineAt, lastConfirmedEffect, alreadySeen, openRequirements, midWorkChecks, runSensors: recordedSensors,
   }) => {
     const readOnly = read_only === true;
     const local = localMakerFor(manifest, signal);
@@ -875,7 +875,10 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
         ...(onActivity ? { onActivity } : {}),
         ...(onModelOutput ? { onModelOutput } : {}),
         ...(browserWriteFeedback ? { browserWriteFeedback } : {}),
-        ...(chat_authority ? { appRunsChecks: true, stopOnWriteDenial: true } : {}),
+        ...(chat_authority ? {
+          ...(midWorkChecks === true ? {} : { appRunsChecks: true }),
+          stopOnWriteDenial: true,
+        } : {}),
         ...(readOnly && audit ? { audit: true } : {}),
         ...(profile ? { profile } : {}),
         ...(workDeadlineAt !== undefined ? { workDeadlineAt } : {}),
@@ -885,6 +888,7 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
           ...(codeMode !== undefined ? { codeMode } : {}),
           ...(requestApproval ? { requestApproval } : {}),
           ...(chat_authority ? { chat_authority } : {}),
+          ...(midWorkChecks === true ? { midWorkChecks: true } : {}),
           ...(onFileEvidence ? { onFileEvidence } : {}),
           ...(onWriteIntent ? { onWriteIntent } : {}),
           ...(onWriteSettled ? { onWriteSettled } : {}),
@@ -895,7 +899,11 @@ export function createHarnessExecution(deps: HarnessExecutionDeps): HarnessExecu
             wallDeadlineAt: () => typeof workDeadlineAt === "function" ? workDeadlineAt() : workDeadlineAt,
           } : {}),
           onMutation: (written) => { writtenPaths.push(written); },
-          runSensors: () => runSensorBatch({ manifest, signal, store: deps.store, spawn, now: deps.now }),
+          // Chat work with mid-work checks uses the selector's boundary runner
+          // so approvals and the manifest match, and each run records usage.
+          runSensors: () => recordedSensors
+            ? recordedSensors({ manifest, signal })
+            : runSensorBatch({ manifest, signal, store: deps.store, spawn, now: deps.now }),
         }),
         request: deps.requestMaker,
         recordEvent: recordHarnessMakerEvent,

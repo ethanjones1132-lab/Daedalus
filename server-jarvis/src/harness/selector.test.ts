@@ -1037,6 +1037,37 @@ test("the chat selector carries plan, refusal and failing check evidence into th
   expect(result.ledger?.refusal).toBeNull();
 });
 
+test("midWorkChecks: a chat maker's mid-work check runs through the selector check path", async () => {
+  let choices = 0;
+  let midWorkCalls = 0;
+  let boundaryCalls = 0;
+  const result = await runChatHarnessSelector({
+    workspace: ROOT, message: "Fix stock.py", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+    files: files({ "stock.py": "", "test_stock.py": "" }), flags: { checkpoints: false, midWorkChecks: true },
+    fetch: (async () => Response.json({ choices: [{ message: {
+      content: JSON.stringify({ choice: choices++ === 0 ? "worker" : "request_complete" }),
+    } }] })) as typeof fetch,
+    runMaker: async ({ runSensors, manifest, signal }) => {
+      if (runSensors) {
+        await runSensors({ manifest, signal });
+        midWorkCalls += 1;
+      }
+      return { narrative: "Done D1: fixed and checked stock.py", written_paths: ["stock.py"] };
+    },
+    sensors: async () => {
+      boundaryCalls += 1;
+      return { counter_vector: { python_unittest: 0 }, sensors: [passed("python_unittest")] };
+    },
+  });
+
+  expect(midWorkCalls).toBe(1);
+  expect(boundaryCalls).toBe(2); // one mid-work call plus the attachment boundary
+  expect(result.subtype).toBe("success");
+  expect(result.ledger?.checks.some((check) => check.id === "python_unittest" && check.outcome === "pass")).toBe(true);
+  expect(result.ledger?.usage.checkRuns).toBe(boundaryCalls);
+});
+
 test("a seven-read zero-write partial result persists real activity and an honest next action", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "jarvis-selector-handoff-"));
   const dbPath = path.join(dir, "state.db");

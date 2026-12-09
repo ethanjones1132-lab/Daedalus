@@ -187,6 +187,22 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     latestBrowserVerification = { fingerprint: request.fingerprint, dependencies, runtime };
     return runtime;
   };
+  // One check runner for both the attachment boundary and a maker's mid-work
+  // run_sensors call, so both use the same sensors and ledger usage path.
+  const runChecks: HarnessControllerInput["sensors"] = async (request) => {
+    if (checkAudit && auditBatch) return auditBatch;
+    if (plan.manifest.sensors.length) await recordCheck("Running " + plan.manifest.sensors.map(sensor => sensor.id).join(", "));
+    const batch = await input.sensors(request);
+    if (checkAudit) auditBatch = batch;
+    for (const sensor of batch.sensors) {
+      const diagnostic = sensor.status === "nonzero" || sensor.status === "failed"
+        ? renderSensorEvidence({ counter_vector: {}, sensors: [sensor] }, true,
+          flags.quickFixes ? { located: { root: input.workspace } } : undefined)
+        : undefined;
+      await recordCheck(sensor.sensor_id + " · " + sensor.status, null, "check", diagnostic);
+    }
+    return batch;
+  };
   const reserve = input.finalizationReserveMs;
   try {
     if (ledger.requirements.length === 0) await updateLedgerRequirements(undefined);
@@ -205,6 +221,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     ...(reserve !== undefined ? { finalizationReserveMs: reserve } : {}),
     ...(flags.fusedFirstAction ? { fusedFirstAction: true, readFile: (filePath) => readWorkspaceFile(input.workspace, filePath) } : {}),
     quickFixes: flags.quickFixes,
+    ...(flags.midWorkChecks ? { midWorkChecks: true } : {}),
     allowAnswer: input.allowAnswer === true,
     ...(input.cardBudget ? { cardBudget: input.cardBudget } : {}),
     ...(input.sessionDeadlineAt !== undefined ? { sessionDeadlineAt: input.sessionDeadlineAt } : {}),
@@ -266,20 +283,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         manifest: plan.manifest,
         store: new HarnessStore({ dbPath: ":memory:" }),
         admission: { acquire: async () => ({ release() {} }) },
-        sensors: async (request) => {
-          if (checkAudit && auditBatch) return auditBatch;
-          if (plan.manifest.sensors.length) await recordCheck("Running " + plan.manifest.sensors.map(sensor => sensor.id).join(", "));
-          const batch = await input.sensors(request);
-          if (checkAudit) auditBatch = batch;
-          for (const sensor of batch.sensors) {
-            const diagnostic = sensor.status === "nonzero" || sensor.status === "failed"
-              ? renderSensorEvidence({ counter_vector: {}, sensors: [sensor] }, true,
-                flags.quickFixes ? { located: { root: input.workspace } } : undefined)
-              : undefined;
-            await recordCheck(sensor.sensor_id + " · " + sensor.status, null, "check", diagnostic);
-          }
-          return batch;
-        },
+        sensors: runChecks,
         stateCard: () => renderLedgerCard("maker", makerCardBudget()),
         runMaker: (makerInput) => input.runMaker({
           ...makerInput,
@@ -287,6 +291,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           continueConversation: flags.continueConversation,
           conversation: makerConversation,
           chat_authority: true,
+          ...(flags.midWorkChecks ? { midWorkChecks: true, runSensors: runChecks } : {}),
           lastConfirmedEffect: () => {
             const latest = (latestWrittenPath
               ? ledger.files.find((file) => file.path === latestWrittenPath && file.written)

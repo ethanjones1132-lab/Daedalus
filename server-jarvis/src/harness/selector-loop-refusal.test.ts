@@ -169,3 +169,31 @@ test("quickFixes: an audit refusal keeps the read-only chooser loop", async () =
   expect(briefs[0]?.startsWith("Completion was refused:")).toBe(false);
   expect(result.code).toBe("completion_refused");
 });
+
+test("midWorkChecks appends the run_sensors directive only to worker briefs", async () => {
+  const directive = "Run run_sensors after each change that should be testable, and fix located errors at their file and line before continuing.";
+  const briefOf = async (midWorkChecks?: boolean) => {
+    let brief = "";
+    let choices = 0;
+    await runSelectorLoop({
+      request: "Fix the handler", readOnly: false, planning: false, gaps: [], requiredIds: [],
+      ...(midWorkChecks ? { midWorkChecks: true } : {}),
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      choose: async () => JSON.stringify({ choice: choices++ === 0 ? "worker" : "request_complete" }),
+      runAttachment: async (harnessId, text): Promise<AttachmentEvidence> => {
+        brief = text;
+        return {
+          harnessId, run_id: "r1", stop_reason: "harness_stop", rounds: 1,
+          narrative: "Done D1: fixed the handler.", written_paths: ["handler.ts"],
+        };
+      },
+    });
+    return brief;
+  };
+  const off = await briefOf();
+  const on = await briefOf(true);
+  expect(off).not.toContain(directive);
+  expect(on).toContain(directive);
+  expect(on).toContain("Inspect only the normal entry point");
+  expect(on).toContain(`\n${directive}`);
+});

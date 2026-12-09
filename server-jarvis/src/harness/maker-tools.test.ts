@@ -325,3 +325,65 @@ test("a maker run_code deadline advances while its write approval is pending", a
     await rm(projectRoot, { recursive: true, force: true });
   }
 });
+
+test("midWorkChecks offers run_sensors to a chat maker without changing the flag-off or read-only lists", () => {
+  const names = (overrides: Partial<Parameters<typeof createHarnessMakerTools>[0]>) =>
+    makerTools(import.meta.dir, { codeMode: false, ...overrides }).map(({ definition }) => definition.name);
+  expect(names({ chat_authority: true })).not.toContain("run_sensors");
+  expect(names({ chat_authority: true, midWorkChecks: true })).toContain("run_sensors");
+  expect(names({ read_only: true, midWorkChecks: true })).not.toContain("run_sensors");
+});
+
+test("mid-work run_sensors renders located failure evidence instead of raw JSON", async () => {
+  const tools = makerTools(import.meta.dir, {
+    chat_authority: true, midWorkChecks: true, codeMode: false,
+    runSensors: async () => ({
+      counter_vector: { typecheck: 2 },
+      sensors: [{
+        sensor_id: "typecheck", status: "nonzero", counter: 2, exit_code: 1,
+        stdout: "src/broken.ts(7,3): error TS2322: Type 'string' is not assignable to type 'number'.",
+      }],
+    }),
+  });
+  const result = await tools.find(({ definition }) => definition.name === "run_sensors")!.execute({});
+  expect(result.ok).toBe(true);
+  expect(result.output).toContain("typecheck: failed");
+  expect(result.output).toContain("src/broken.ts:7:3");
+  expect(result.output).toContain("Type 'string' is not assignable to type 'number'");
+  expect(result.output).not.toContain("counter_vector");
+  expect(result.output.length).toBeLessThanOrEqual(2_500);
+});
+
+test("mid-work run_sensors treats unapproved and not-applicable sensors as evidence, not failure", async () => {
+  const tools = makerTools(import.meta.dir, {
+    chat_authority: true, midWorkChecks: true, codeMode: false,
+    runSensors: async () => ({
+      counter_vector: {},
+      sensors: [
+        { sensor_id: "python_unittest", status: "unapproved", counter: null, exit_code: null },
+        { sensor_id: "browser_interaction", status: "not_applicable", counter: null, exit_code: null },
+      ],
+    }),
+  });
+  const result = await tools.find(({ definition }) => definition.name === "run_sensors")!.execute({});
+  expect(result.ok).toBe(true);
+  expect(result.output).toContain("python_unittest: not approved");
+  expect(result.output).toContain("browser_interaction: not applicable");
+  expect(result.output.length).toBeLessThanOrEqual(2_500);
+});
+
+test("mid-work run_sensors caps the whole rendered output at 2,500 characters", async () => {
+  const tools = makerTools(import.meta.dir, {
+    chat_authority: true, midWorkChecks: true, codeMode: false,
+    runSensors: async () => ({
+      counter_vector: {},
+      sensors: Array.from({ length: 20 }, (_, index) => ({
+        sensor_id: `check_${index}`, status: "failed" as const, counter: 9, exit_code: 1,
+        stdout: `src/broken${index}.ts(${index + 1},3): error TS2322: ${"long diagnostic ".repeat(40)}`,
+      })),
+    }),
+  });
+  const result = await tools.find(({ definition }) => definition.name === "run_sensors")!.execute({});
+  expect(result.ok).toBe(true);
+  expect(result.output.length).toBe(2_500);
+});

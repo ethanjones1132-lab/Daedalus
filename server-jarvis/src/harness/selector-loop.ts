@@ -29,6 +29,7 @@ const ROLE_GUIDES: Record<string, string> = {
   verify: "Read back the changed paths and check them against every requested requirement. Report missing behavior or weakened tests.",
 };
 const REPORT_GUIDE = "Report each delivered item as 'Done D1: <concrete evidence>' and unfinished items as 'Open D2: <remaining work>'. Reuse IDs when updating prior items.";
+const MID_WORK_CHECK_GUIDE = "Run run_sensors after each change that should be testable, and fix located errors at their file and line before continuing.";
 
 export interface AttachmentEvidence extends HarnessRunResult {
   harnessId: string;
@@ -71,6 +72,8 @@ export interface SelectorLoopInput {
   sessionDeadlineAt?: number;
   /** Opt-in parsing fixes for maker deliverable reports. */
   quickFixes?: boolean;
+  /** Opt-in mid-work checks: workers check their own changes before finishing. */
+  midWorkChecks?: boolean;
   readFile?(filePath: string): Promise<string>;
 }
 
@@ -252,7 +255,9 @@ export async function runSelectorLoop(input: SelectorLoopInput): Promise<Selecto
       }
       const guide = input.audit
         ? "Return grounded findings now. For each defect, give its location and failure in one sentence, then give the later change in one sentence. Quote the exact replacement expression for a localized fix. Use supplied check evidence. Do not edit."
-        : ROLE_GUIDES[choice] ?? "";
+        : input.midWorkChecks && choice === "worker"
+          ? `${ROLE_GUIDES.worker}\n${MID_WORK_CHECK_GUIDE}`
+          : ROLE_GUIDES[choice] ?? "";
       const recoveryGuide = automaticRecovery ?? "";
       const recoveryLeads = input.quickFixes === true && recoveryGuide.length > 0;
       const artifactGuide = input.artifact
