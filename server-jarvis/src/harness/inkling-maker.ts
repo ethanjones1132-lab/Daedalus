@@ -1031,7 +1031,7 @@ export async function runInklingMaker(input: InklingMakerInput): Promise<Inkling
       // for a repair or an honest finish before the local budget expires.
       const repairDue = inspectionsAfterBrowserFailure !== undefined && inspectionsAfterBrowserFailure >= 2;
       const format = repairDue
-        ? responseFormat(tools.filter(tool => mutatingTools.has(tool.definition.name)), input.audit, mutatingTools)
+        ? responseFormat(tools.filter(tool => mutatingTools.has(tool.definition.name)), input.audit, mutatingTools, input.stageFinish)
         : normalFormat;
       if (repairDue) requestNotes.push("Act on the browser failure using the evidence already collected. Make a focused repair now, or finish with the exact blocker.");
       const noteCharacters = requestNotes.reduce((total, note) => total + note.length + 2, 0);

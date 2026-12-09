@@ -672,6 +672,50 @@ describe("Inkling maker tool loop", () => {
     expect(writeResult?.output).toContain("No visible page state changed");
   });
 
+  test("restricted repair format retains stage finish fields and accepts a structured finish", async () => {
+    const requests: Array<Record<string, any>> = [];
+    const stageFinish = {
+      action: "finish", move: "ask", reason: "Need credentials", cause_ref: "browser:index.html",
+      question: "Can you provide credentials?", owner_only: "credential", summary: "Blocked on credentials.",
+      how_to_use: "Provide a test credential.",
+    };
+    const result = await runInklingMaker({
+      prompt: "Create a playable browser game", backend: { base_url: "http://127.0.0.1:1/v1", model: "qwen" },
+      signal: new AbortController().signal, round: 1, now: () => 0, workDeadlineAt: 12_000, stageFinish: true,
+      browserWriteFeedback: async () => ({ text: "Browser check failed; repair needed.", repairNeeded: true }),
+      tools: [{
+        definition: { name: "write_file", description: "write", parameters: {
+          type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"],
+        } },
+        execute: async () => ({ ok: true, changed: true, path: "index.html", output: "Wrote index.html" }),
+      }, {
+        definition: { name: "read_file", description: "read", parameters: {
+          type: "object", properties: { path: { type: "string" } }, required: ["path"],
+        } },
+        execute: async () => ({ ok: true, output: "source" }),
+      }],
+      recordEvent: () => {},
+      request: async (_url, init) => {
+        requests.push(JSON.parse(String(init.body)));
+        const replies = [
+          { action: "tool_call", tool: "write_file", arguments: { path: "index.html", content: "game" } },
+          read("index.html"), read("game.js"), stageFinish,
+        ];
+        return actionReply(replies[requests.length - 1]);
+      },
+    });
+
+    expect(requests).toHaveLength(4);
+    const finishBranch = requests[3]!.response_format.json_schema.schema.anyOf[0];
+    expect(finishBranch.properties).toMatchObject({
+      move: { type: "string", enum: ["next_step", "fix", "replan", "ask", "review", "deliver_partial"] },
+      reason: { type: "string" }, cause_ref: { type: "string" }, question: { type: "string" },
+      owner_only: { type: "string", enum: ["permission", "credential", "fact", "none"] },
+      summary: { type: "string" }, how_to_use: { type: "string" },
+    });
+    expect(result).toMatchObject({ ok: true, decision: { move: "ask", causeRef: "browser:index.html", summary: "Blocked on credentials." } });
+  });
+
   test("small and failed writes keep their original action payload in model history", async () => {
     for (const scenario of [
       { name: "small success", content: "short", ok: true, changed: true },
