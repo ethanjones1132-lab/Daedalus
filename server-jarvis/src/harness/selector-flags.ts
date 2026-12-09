@@ -6,6 +6,8 @@ export interface SelectorTrialFlags {
   fusedFirstAction: boolean;
   continueConversation: boolean;
   codeMode: boolean;
+  quickFixes: boolean;
+  midWorkChecks: boolean;
 }
 
 export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
@@ -15,6 +17,8 @@ export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
   fusedFirstAction: false,
   continueConversation: false,
   codeMode: false,
+  quickFixes: false,
+  midWorkChecks: false,
 };
 
 export function resolveSelectorFlags(flags?: Partial<SelectorTrialFlags>): SelectorTrialFlags {
