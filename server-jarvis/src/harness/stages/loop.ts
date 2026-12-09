@@ -33,8 +33,8 @@ export const STAGE_WORKER_GUIDE = [
 export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopResult> {
   const now = input.now ?? Date.now;
   let attachments = 0;
-  let replans = 0;
-  let reviewSendBacks = 0;
+  let replans = input.ledger().replans ?? 0;
+  let reviewSendBacks = input.ledger().reviewSendBacks ?? 0;
   let lastDecision: StageDecision | null = null;
   let lastRefusal = "";
   let changedFiles: string[] = [];
@@ -46,7 +46,8 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
   };
   const trace = (stage: StageName, refs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number }) =>
     input.trace(stage, refs, output, usage);
-  const finish = (outcome: "done" | "partial", cause: string | null, final: boolean, code?: string): SelectorLoopResult => {
+  const finish = async (outcome: "done" | "partial", cause: string | null, final: boolean, code?: string): Promise<SelectorLoopResult> => {
+    if (!currentHash) currentHash = await input.contentHash();
     const ledger = input.ledger();
     const text = renderStageReport({ ledger, currentHash, outcome, cause, decision: lastDecision, changedFiles, reviewFlags });
     return { kind: "done", subtype: outcome === "done" ? "success" : "partial", text, final, ...(code ? { code, reason: code } : {}) };
@@ -82,14 +83,14 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
   try {
     if (input.planAtStart) {
       const plan = await attach("planner");
-      if (!plan) return finish("partial", "The turn deadline was reached.", false, "segment_budget");
+      if (!plan) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
       trace("plan", [], { narrative: plan.narrative ?? "" });
     }
     while (attachments < MAX_ATTACHMENTS) {
-      if (input.signal.aborted) return finish("partial", "The turn was cancelled.", false, "cancelled");
-      if (now() >= deadline() || deadline() - now() < MIN_ATTACHMENT_MS) return finish("partial", "The turn deadline was reached.", false, "segment_budget");
+      if (input.signal.aborted) return await finish("partial", "The turn was cancelled.", false, "cancelled");
+      if (now() >= deadline() || deadline() - now() < MIN_ATTACHMENT_MS) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
       const evidence = await attach("worker", lastRefusal ? `Your last move was refused: ${lastRefusal}` : "");
-      if (!evidence) return finish("partial", "The turn deadline was reached.", false, "segment_budget");
+      if (!evidence) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
       const decision = evidence.decision ?? {
         move: "next_step", reason: "Continue work", causeRef: "", question: "", ownerOnly: "none", summary: "", howToUse: "",
       } satisfies StageDecision;
@@ -107,7 +108,7 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
         lastRefusal = refusal ?? "Move refused";
         if ("forced" in verdict && verdict.forced === "deliver_partial") {
           trace("deliver", [], { outcome: "partial", cause: verdict.cause });
-          return finish("partial", verdict.cause, true);
+          return await finish("partial", verdict.cause, true);
         }
         continue;
       }
@@ -118,16 +119,16 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
           replans += 1;
           input.onState((ledger) => ({ ...ledger, replans }));
           const plan = await attach("planner");
-          if (!plan) return finish("partial", "The turn deadline was reached.", false, "segment_budget");
+          if (!plan) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
           trace("plan", [], { narrative: plan.narrative ?? "" });
           continue;
         }
         case "deliver_partial": {
           trace("deliver", [], { outcome: "partial", cause: decision.causeRef });
-          return finish("partial", decision.causeRef, true);
+          return await finish("partial", decision.causeRef, true);
         }
         case "ask": {
-          const report = finish("partial", decision.question, true, "user_blocked");
+          const report = await finish("partial", decision.question, true, "user_blocked");
           return { ...report, text: `${report.text}\nLeft: ${decision.question}` };
         }
         case "review": {
@@ -139,22 +140,22 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
             input.onState((ledger) => ({ ...ledger, reviewSendBacks }));
             if (reviewSendBacks >= 2) {
               trace("deliver", [], { outcome: "partial", cause: "review sent the work back twice" });
-              return finish("partial", "review sent the work back twice", true);
+              return await finish("partial", "review sent the work back twice", true);
             }
             lastRefusal = result?.next ?? "Review requested changes";
             continue;
           }
           if (result.action === "stop_blocked") {
             trace("deliver", [], { outcome: "partial", cause: result.needsUser ?? "Blocked" });
-            return finish("partial", result.needsUser ?? "Blocked", true);
+            return await finish("partial", result.needsUser ?? "Blocked", true);
           }
           trace("deliver", [], { outcome: "done" });
-          return { ...finish("done", null, true), completionGate: { ok: true } };
+          return { ...await finish("done", null, true), completionGate: { ok: true } };
         }
       }
     }
-    return finish("partial", "The attachment cap was reached.", false, "attachment_cap");
+    return await finish("partial", "The attachment cap was reached.", false, "attachment_cap");
   } catch (error) {
-    return finish("partial", error instanceof Error ? error.message : String(error), false, "stage_failed");
+    return await finish("partial", error instanceof Error ? error.message : String(error), false, "stage_failed");
   }
 }

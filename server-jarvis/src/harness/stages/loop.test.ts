@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createLedger, type WorkLedger } from "../work-ledger";
+import { addRecord } from "./ledger";
 import type { AttachmentEvidence } from "../selector-loop";
 import { QUALITY_CORE } from "./quality";
 import { runStageLoop, type StageLoopInput } from "./loop";
@@ -17,18 +18,23 @@ function setup(options: {
   planAtStart?: boolean;
   qualityCore?: boolean;
   noCriteria?: boolean;
+  reviewSendBacks?: number;
+  replans?: number;
+  deadlineAt?: number;
+  hash?: string;
 } = {}) {
   let ledger: WorkLedger = { ...createLedger({ workId: "work", sessionId: "session", objective: "Build it", workspace: "" }),
-    version: 3, engine: "stage", criteria: options.noCriteria ? [] : [criterion], commands: [], records: [], decisions: [], replans: 0, reviewSendBacks: 0 };
+    version: 3, engine: "stage", criteria: options.noCriteria ? [] : [criterion], commands: [], records: [], decisions: [],
+    replans: options.replans ?? 0, reviewSendBacks: options.reviewSendBacks ?? 0 };
   let now = 0;
   const briefs: string[] = [];
   const harnesses: string[] = [];
   const traces: StageName[] = [];
   let decisionIndex = 0;
   const input: StageLoopInput = {
-    request: "Build it", signal: new AbortController().signal, deadlineAt: 600_000, now: () => now,
+    request: "Build it", signal: new AbortController().signal, deadlineAt: options.deadlineAt ?? 600_000, now: () => now,
     ledger: () => ledger, onState: (update) => { ledger = update(ledger); },
-    contentHash: async () => "hash", gaps: [], planAtStart: options.planAtStart ?? false,
+    contentHash: async () => options.hash ?? "hash", gaps: [], planAtStart: options.planAtStart ?? false,
     qualityCore: options.qualityCore ?? false,
     runAttachment: async (harnessId, brief) => {
       briefs.push(brief);
@@ -75,6 +81,33 @@ test("a second review send-back delivers partial", async () => {
   const result = await runStageLoop(ctx.input);
   expect(result).toMatchObject({ subtype: "partial", final: true });
   expect(result.text).toContain("review sent the work back twice");
+});
+
+test("a send-back counter persisted from an earlier segment forces partial on this segment's first send-back", async () => {
+  const ctx = setup({ noCriteria: true, reviewSendBacks: 1, decisions: [decision("review")],
+    review: async () => ({ action: "continue", next: "Try again" }) });
+  const result = await runStageLoop(ctx.input);
+  expect(result).toMatchObject({ subtype: "partial", final: true });
+  expect(result.text).toContain("Outcome: partial — review sent the work back twice");
+  expect(ctx.getLedger().reviewSendBacks).toBe(2);
+});
+
+test("an accepted replan increments the persisted session counter", async () => {
+  const ctx = setup({ replans: 1, decisions: [decision("replan"), decision("deliver_partial")] });
+  await runStageLoop(ctx.input);
+  expect(ctx.getLedger().replans).toBe(2);
+  expect(ctx.harnesses.filter((id) => id === "planner")).toHaveLength(1);
+});
+
+test("a past entry deadline renders existing passing evidence at its content hash", async () => {
+  const ctx = setup({ deadlineAt: -1, hash: "H" });
+  ctx.input.onState((ledger) => addRecord(ledger, {
+    kind: "command", checkId: "check", label: "check", contentHash: "H", outcome: "pass", exitCode: 0,
+    durationMs: 1, errors: [], errorsOmitted: 0, tail: "passed",
+  }).ledger);
+  const result = await runStageLoop(ctx.input);
+  expect(result.final).toBe(false);
+  expect(result.text).toContain("- c1 passed — X1 `check` (content H)");
 });
 
 test("planAtStart runs exactly one planner attachment", async () => {
