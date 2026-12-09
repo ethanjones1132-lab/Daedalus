@@ -8,6 +8,8 @@ import { createLedger, observeFile, renderStateCard, type SeenRange, type WorkLe
 
 const JOURNAL_VERSION = 2;
 const SUMMARY_LIMIT = 500;
+const RECORD_CAP = 60;
+const DECISION_CAP = 40;
 
 export type JournalKind = "intent" | "effect" | "check" | "finding" | "denial" | "conflict" | "maker_activity";
 
@@ -318,6 +320,20 @@ export function compactLedger(ledger: WorkLedger): WorkLedger {
     failedAttempts: ledger.failedAttempts.slice(-30).map((attempt) => ({ ...attempt })),
     checks: ledger.checks.slice(-50).map((check) => ({ ...check })),
     blockers: ledger.blockers.map((blocker) => ({ ...blocker })),
+    ...(ledger.criteria ? { criteria: ledger.criteria.map((criterion) => ({ ...criterion, method: { ...criterion.method } })) } : {}),
+    ...(ledger.commands ? { commands: ledger.commands.map((command) => ({ ...command, argv: [...command.argv] })) } : {}),
+    ...(ledger.records ? {
+      records: ledger.records.slice(-RECORD_CAP).map((record) => ({
+        ...record,
+        errors: record.errors.map((error) => ({ ...error })),
+        criterionIds: [...record.criterionIds],
+        ...(record.screenshots ? { screenshots: [...record.screenshots] } : {}),
+      })),
+    } : {}),
+    ...(ledger.decisions ? { decisions: ledger.decisions.slice(-DECISION_CAP).map((decision) => ({ ...decision })) } : {}),
+    ...(ledger.grant !== undefined
+      ? { grant: ledger.grant ? { ...ledger.grant, commandIds: [...ledger.grant.commandIds] } : null }
+      : {}),
     usage: { ...ledger.usage },
   };
 }
@@ -341,6 +357,7 @@ export function loadLedger(workId: string, dbPath = serverStateDbPath()): WorkLe
     ).get(workId) as { payload_json: string } | null;
     let ledger: WorkLedger | undefined;
     if (row) {
+      // Both v2 selector ledgers and v3 stage ledgers use this shape; v3 only adds optional fields.
       ledger = JSON.parse(row.payload_json) as WorkLedger;
     } else {
       const legacy = db.query(

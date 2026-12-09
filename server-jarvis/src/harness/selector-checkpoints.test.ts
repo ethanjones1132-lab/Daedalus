@@ -4,7 +4,9 @@ import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { contentSha256 } from "../orchestration/content-fingerprint";
-import { createTurnJournal, recoverCheckpoint, recordWorkHandoff, resumeWorkWrite, saveLedger } from "./selector-checkpoints";
+import { createTurnJournal, loadLedger, recoverCheckpoint, recordWorkHandoff, resumeWorkWrite, saveLedger } from "./selector-checkpoints";
+import { addRecord, recordDecision, toStageLedger } from "./stages/ledger";
+import type { ContractCommand, Criterion, RecordDraft } from "./stages/types";
 import { createLedger, recordWrite } from "./work-ledger";
 
 test("a settled write is recovered once and a prepared intent proves nothing", () => {
@@ -157,4 +159,43 @@ test("a legacy handoff in another workspace never claims the same relative path"
     .toEqual({ apply: true, reason: "new_write" });
   expect(resumeWorkWrite({ workId: "legacy-c", path: "index.html", sha256, dbPath: database }))
     .toEqual({ apply: false, reason: "different_work" });
+});
+
+test("a v3 stage ledger round-trips with records and decisions while v2 still loads", () => {
+  const database = join(mkdtempSync(join(tmpdir(), "jarvis-stage-ledger-")), "state.db");
+  const criteria: Criterion[] = [
+    { id: "c1", text: "typecheck passes", method: { kind: "command", commandId: "check" }, source: "derived" },
+  ];
+  const commands: ContractCommand[] = [
+    { id: "check", argv: ["bun", "run", "typecheck"], label: "typecheck", timeoutMs: 30_000, family: "node" },
+  ];
+  let staged = toStageLedger(
+    createLedger({ workId: "stage-work", sessionId: "session", objective: "Ship it", workspace: "C:/w" }),
+    { criteria, commands },
+  );
+  const record: RecordDraft = {
+    kind: "command", checkId: "check", label: "typecheck", contentHash: "hash-1",
+    outcome: "pass", exitCode: 0, durationMs: 42, errors: [], errorsOmitted: 0, tail: "ok",
+  };
+  staged = addRecord(staged, record).ledger;
+  staged = recordDecision(staged, {
+    move: "review", reason: "all criteria pass", causeRef: "X1", question: "", ownerOnly: "none",
+    summary: "ready", howToUse: "review the work", accepted: true, refusal: null,
+    recordCount: 1, passingCount: 1,
+  });
+  saveLedger(staged, database);
+
+  const loaded = loadLedger(staged.workId, database);
+  expect(loaded).toEqual(staged);
+  expect(loaded?.version).toBe(3);
+  expect(loaded?.engine).toBe("stage");
+  expect(loaded?.records?.[0]?.criterionIds).toEqual(["c1"]);
+  expect(loaded?.decisions?.[0]?.accepted).toBe(true);
+
+  const legacy = createLedger({ workId: "selector-work", sessionId: "session", objective: "Ship it", workspace: "C:/w" });
+  saveLedger(legacy, database);
+  const loadedLegacy = loadLedger(legacy.workId, database);
+  expect(loadedLegacy).toEqual(legacy);
+  expect(loadedLegacy?.version).toBe(2);
+  expect(loadedLegacy?.engine).toBeUndefined();
 });

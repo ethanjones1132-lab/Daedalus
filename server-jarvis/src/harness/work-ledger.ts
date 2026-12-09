@@ -3,6 +3,7 @@ import { applyReport, type Deliverable } from "./selector-gate";
 import type { ReceiptOutcome, RequirementState } from "./selector-contract";
 import type { HelperSummary } from "../code-mode/helper-types";
 import { outlineFile, type OutlineEntry } from "./file-outline";
+import type { ContractCommand, Criterion, DecisionEntry, ExperimentRecord, SessionGrant, StageName } from "./stages/types";
 
 export interface SeenRange {
   from: number;
@@ -54,7 +55,7 @@ export interface LedgerBlocker {
 }
 
 export interface WorkLedger {
-  version: 2;
+  version: 2 | 3;
   workId: string;
   sessionId: string;
   objective: string;
@@ -73,6 +74,15 @@ export interface WorkLedger {
   lastReport: string | null;
   nextAction: string | null;
   terminalSubtype?: "success" | "partial";
+  engine?: "selector" | "stage";
+  stage?: StageName;
+  criteria?: Criterion[];
+  commands?: ContractCommand[];
+  records?: ExperimentRecord[];
+  decisions?: DecisionEntry[];
+  replans?: number;
+  reviewSendBacks?: number;
+  grant?: SessionGrant | null;
   ambiguousClaims: number;
   segment: number;
   attachment: number;
@@ -130,6 +140,20 @@ function cloneLedger(ledger: WorkLedger): WorkLedger {
     failedAttempts: ledger.failedAttempts.map((attempt) => ({ ...attempt })),
     checks: ledger.checks.map((check) => ({ ...check })),
     blockers: ledger.blockers.map((blocker) => ({ ...blocker })),
+    ...(ledger.criteria ? { criteria: ledger.criteria.map((criterion) => ({ ...criterion, method: { ...criterion.method } })) } : {}),
+    ...(ledger.commands ? { commands: ledger.commands.map((command) => ({ ...command, argv: [...command.argv] })) } : {}),
+    ...(ledger.records ? {
+      records: ledger.records.map((record) => ({
+        ...record,
+        errors: record.errors.map((error) => ({ ...error })),
+        criterionIds: [...record.criterionIds],
+        ...(record.screenshots ? { screenshots: [...record.screenshots] } : {}),
+      })),
+    } : {}),
+    ...(ledger.decisions ? { decisions: ledger.decisions.map((decision) => ({ ...decision })) } : {}),
+    ...(ledger.grant !== undefined
+      ? { grant: ledger.grant ? { ...ledger.grant, commandIds: [...ledger.grant.commandIds] } : null }
+      : {}),
     usage: { ...ledger.usage },
   };
 }
