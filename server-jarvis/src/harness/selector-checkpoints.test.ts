@@ -3,7 +3,9 @@ import { expect, test } from "bun:test";
 import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { createTurnJournal, recoverCheckpoint } from "./selector-checkpoints";
+import { contentSha256 } from "../orchestration/content-fingerprint";
+import { createTurnJournal, recoverCheckpoint, recordWorkHandoff, resumeWorkWrite, saveLedger } from "./selector-checkpoints";
+import { createLedger, recordWrite } from "./work-ledger";
 
 test("a settled write is recovered once and a prepared intent proves nothing", () => {
   const journal = createTurnJournal({ sessionId: "s", turnId: "t" });
@@ -113,4 +115,46 @@ test("sessions, denials, and same basenames stay distinct across a restart", () 
   const meta = db.query("SELECT version FROM selector_journal_meta").get() as { version: number };
   expect(meta.version).toBe(2);
   db.close();
+});
+
+test("different workspaces never conflict on the same relative path", () => {
+  const database = join(mkdtempSync(join(tmpdir(), "jarvis-workspace-ownership-")), "state.db");
+  const html = "<html></html>";
+  const sha256 = contentSha256(html);
+  let owner = createLedger({ workId: "work-a", sessionId: "session-a", objective: "Write index.html", workspace: "C:/w/a" });
+  owner = recordWrite(owner, { path: "index.html", text: html });
+  saveLedger(owner, database);
+  saveLedger(createLedger({ workId: "work-b", sessionId: "session-b", objective: "Write index.html", workspace: "C:/w/b" }), database);
+  saveLedger(createLedger({ workId: "work-c", sessionId: "session-c", objective: "Write index.html", workspace: "C:/w/a" }), database);
+
+  expect(resumeWorkWrite({ workId: "work-b", path: "index.html", sha256, dbPath: database }))
+    .toEqual({ apply: true, reason: "new_write" });
+  expect(resumeWorkWrite({ workId: "work-c", path: "index.html", sha256, dbPath: database }))
+    .toEqual({ apply: false, reason: "different_work" });
+});
+
+test("a legacy handoff in another workspace never claims the same relative path", () => {
+  const database = join(mkdtempSync(join(tmpdir(), "jarvis-legacy-workspace-")), "state.db");
+  const sha256 = contentSha256("<html></html>");
+  const observed = [{ path: "index.html", sha256 }];
+  recordWorkHandoff({
+    workId: "legacy-a", sessionId: "session-a", objective: "Write index.html", workspace: "C:/w/a",
+    completed: [], observed, lastCheck: null, nextAction: "Review index.html",
+    stopReason: "aborted", tokenUsage: "unavailable", missing: [], unverified: [], dbPath: database,
+  });
+  recordWorkHandoff({
+    workId: "legacy-b", sessionId: "session-b", objective: "Write index.html", workspace: "C:/w/b",
+    completed: [], observed: [], lastCheck: null, nextAction: "Review index.html",
+    stopReason: "aborted", tokenUsage: "unavailable", missing: [], unverified: [], dbPath: database,
+  });
+  recordWorkHandoff({
+    workId: "legacy-c", sessionId: "session-c", objective: "Write index.html", workspace: "C:/w/a",
+    completed: [], observed: [], lastCheck: null, nextAction: "Review index.html",
+    stopReason: "aborted", tokenUsage: "unavailable", missing: [], unverified: [], dbPath: database,
+  });
+
+  expect(resumeWorkWrite({ workId: "legacy-b", path: "index.html", sha256, dbPath: database }))
+    .toEqual({ apply: true, reason: "new_write" });
+  expect(resumeWorkWrite({ workId: "legacy-c", path: "index.html", sha256, dbPath: database }))
+    .toEqual({ apply: false, reason: "different_work" });
 });

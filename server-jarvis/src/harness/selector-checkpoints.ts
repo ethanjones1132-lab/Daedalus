@@ -524,10 +524,11 @@ export function resumeWorkWrite(input: {
       .get(input.workId) as { workspace: string } | null;
     const workspace = currentWork?.workspace ?? legacyWork?.workspace ?? ".";
     const exactPath = normalizeWorkspacePath(workspace, input.path);
-    const ownedRows = db.query("SELECT work_id, sha256 FROM selector_work_files WHERE path = ?")
-      .all(exactPath) as Array<{ work_id: string; sha256: string }>;
-    const legacyRows = db.query("SELECT work_id, workspace, payload_json FROM selector_work_handoff")
-      .all() as Array<{ work_id: string; workspace: string; payload_json: string }>;
+    // saveLedgerToDb stores the workspace verbatim, so compare ownership against that exact value.
+    const ownedRows = db.query("SELECT f.work_id, f.sha256 FROM selector_work_files f JOIN selector_work_ledger l ON l.work_id = f.work_id WHERE f.path = ? AND l.workspace = ?")
+      .all(exactPath, workspace) as Array<{ work_id: string; sha256: string }>;
+    const legacyRows = db.query("SELECT work_id, workspace, payload_json FROM selector_work_handoff WHERE workspace = ?")
+      .all(workspace) as Array<{ work_id: string; workspace: string; payload_json: string }>;
     const legacyOwners = legacyRows.flatMap((row) => {
       const handoff = JSON.parse(row.payload_json) as WorkHandoff;
       if (handoff.stopReason === "unjournaled") return [];

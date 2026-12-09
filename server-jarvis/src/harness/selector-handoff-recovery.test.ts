@@ -109,6 +109,9 @@ test("interruption after each write, restart, stop, and retry keep one work iden
   expect(readWorkHandoff("work-tetris", path)?.observed.map((file) => file.path)).toEqual([
     "tetris-remake/index.html",
   ]);
+  saveLedger(createLedger({
+    workId: "work-other", sessionId: "session-other", objective: "Write another file", workspace: "C:/work/home-base",
+  }), path);
   expect(resumeWorkWrite({
     workId: "work-other",
     path: "tetris-remake/index.html",
@@ -476,6 +479,7 @@ test("different-work and invalidated writes continue through normal approval", a
   owner = recordWrite(owner, { path: "src/data.js", text: original });
   owner = recordWrite(owner, { path: "src/stale.js", text: original });
   saveLedger(owner, database);
+  saveLedger(createLedger({ workId: "work-resume", sessionId: "session-resume", objective: OBJECTIVE, workspace }), database);
 
   const config = defaultConfig(workspace);
   config.tools.enabled = true;
@@ -616,6 +620,7 @@ test("an approved write to another work's file leaves a durable note", async () 
   try {
     writeFileSync(join(workspace, "data.js"), original);
     saveLedger(recordWrite(owner, { path: "data.js", text: original }), database);
+    saveLedger(ledger, database);
     const result = await runChatHarnessSelector({
       workspace, message: objective, ledger, resumeNote: "continue", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
       deadlineAt: Date.now() + 600_000, signal: signal.signal,
