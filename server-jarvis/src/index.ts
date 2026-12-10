@@ -99,7 +99,7 @@ import { grantRequest, createGrantedApproval } from "./harness/stages/grant";
 import { detectContractCommands } from "./harness/stages/commands";
 import { stageProgress } from "./harness/stages/decide";
 import { workspaceContentHash } from "./harness/stages/workspace-hash";
-import { capWorkSegmentBudget, createSessionApprovalClock, createWorkSegmentApproval, extendWorkSegmentBudget, resolveWorkSessionLimits } from "./harness/work-session-limits";
+import { capWorkSegmentBudget, createSessionApprovalClock, createWorkSegmentApproval, extendWorkSegmentBudget, resolveWorkSessionLimits, wrapStageApproval } from "./harness/work-session-limits";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
 import { createKnownProjectRootResolver } from "./harness/project-roots";
 import { HarnessStore } from "./harness/store";
@@ -2728,7 +2728,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
               },
               sensors: execution.sensors,
               runMaker: execution.runMaker,
-              ...(stageApproval ? { requestApproval: stageApproval } : ctx.requestApproval ? { requestApproval: segmentApproval.wrapApproval(ctx.requestApproval) } : {}),
+              ...(stageApproval ? { requestApproval: wrapStageApproval(segmentApproval, stageApproval) } : ctx.requestApproval ? { requestApproval: segmentApproval.wrapApproval(ctx.requestApproval) } : {}),
               onProgress: transcript.progress,
               onModelOutput: transcript.modelOutput,
               onCheck: transcript.check,

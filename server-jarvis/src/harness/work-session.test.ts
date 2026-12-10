@@ -70,7 +70,7 @@ describe("runWorkSession", () => {
       limits: limits({ noProgressSegments: 2 }),
       runSegment: async ({ ledger }) => {
         calls += 1;
-        return { result: { kind: "done", subtype: "partial", text: `Stage report ${calls}.` }, ledger };
+        return { result: { kind: "done", subtype: "partial", text: `Stage report ${calls}.`, final: false }, ledger };
       },
       stageProgress: async () => {
         progressCalls += 1;
@@ -100,6 +100,22 @@ describe("runWorkSession", () => {
 
     expect(reviews).toBe(0);
     expect(result).toMatchObject({ subtype: "success", code: "gate_passed", text: "Outcome: done\n\nStop: gate_passed" });
+  });
+
+  test("stage engine falls back to selector gate handling when the segment has no stage final", async () => {
+    let reviews = 0;
+    const result = done(await runWorkSession(makeInput({
+      engine: "stage",
+      runSegment: async ({ ledger }) => ({
+        result: { kind: "done", subtype: "success", text: "Read-only answer." },
+        ledger,
+      }),
+      gate: async () => ({ ok: true, refusal: "" }),
+      review: async () => { reviews += 1; return continueReview; },
+    })));
+
+    expect(result).toMatchObject({ subtype: "success", code: "gate_passed" });
+    expect(reviews).toBe(0);
   });
 
   test("a segment that ends on segment_budget with progress starts the next segment without user input", async () => {

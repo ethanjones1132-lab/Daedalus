@@ -203,7 +203,7 @@ export async function runWorkSession(input: WorkSessionInput): Promise<WorkSessi
     if (result.code === "cancelled") return await end("cancelled", "partial");
     if (result.code && USER_BLOCKING_STOPS.has(result.code)) return await end("user_blocked", "partial");
 
-    if (input.engine === "stage") {
+    if (input.engine === "stage" && result.final !== undefined) {
       if (result.final) {
         if (result.code === "user_blocked") return await end("user_blocked", "partial");
         return result.subtype === "success"

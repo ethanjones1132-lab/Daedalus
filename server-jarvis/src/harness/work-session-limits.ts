@@ -85,6 +85,14 @@ export function createWorkSegmentApproval(budget: TurnBudget, deadlineAt: number
   };
 }
 
+/** Stage tool approvals must pause the same segment clock as selector tool approvals. */
+export function wrapStageApproval(
+  segmentApproval: Pick<ReturnType<typeof createWorkSegmentApproval>, "wrapApproval">,
+  stageApproval: RequestApproval,
+): RequestApproval {
+  return segmentApproval.wrapApproval(stageApproval);
+}
+
 /**
  * Track the wall time a work session spends waiting on tool approvals so the
  * session deadline can move forward by that amount. Concurrent waits share one

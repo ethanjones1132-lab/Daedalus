@@ -24,6 +24,7 @@ import { addRecord, recordDecision, remapSeenAfterEdit, toStageLedger } from "./
 import { runStageLoop } from "./stages/loop";
 import { recordStageTrace } from "./stages/traces";
 import { workspaceContentHash } from "./stages/workspace-hash";
+import { seenRangesCover } from "./stages/seen-ranges";
 import { STAGE_BROWSER_MAX_MS } from "./selector-browser-runtime";
 import { createGrantedApproval } from "./stages/grant";
 import { parseSegmentReview, requestSegmentReview } from "./segment-review";
@@ -283,7 +284,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         root: input.workspace, seen: (filePath, from, to, sha256) => {
           const file = ledger.files.find((item) => item.path === filePath && item.sha256 === sha256);
           if (!file) return false;
-          return file.seen.some((range) => range.sha256 === sha256 && range.from <= from && range.to >= to);
+          return seenRangesCover(file.seen, from, to, sha256);
         }, ask: grantedApproval,
         onEdited: (event) => {
           ledger = remapSeenAfterEdit(ledger, event);
@@ -308,7 +309,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               continueConversation: flags.continueConversation, chat_authority: true, stageFinish: true,
               stageTools: true, extraTools: [runCheck, editLines], alreadySeen: (filePath, from, to, sha256) => {
                 const file = ledger.files.find((item) => item.path === filePath && item.sha256 === sha256);
-                return Boolean(file?.seen.some((range) => range.sha256 === sha256 && range.from <= from && range.to >= to));
+                return Boolean(file && seenRangesCover(file.seen, from, to, sha256));
               },
               onAction: (action) => {
                 if (action.kind === "tool_call" && checkRecorded) {
@@ -465,15 +466,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           },
           alreadySeen: (path, from, to, sha256) => {
             const file = ledger.files.find((item) => item.path === path && item.sha256 === sha256);
-            if (!file) return false;
-            let coveredThrough = from - 1;
-            const ranges = file.seen.filter((range) => range.sha256 === sha256).sort((a, b) => a.from - b.from);
-            for (const range of ranges) {
-              if (range.from > coveredThrough + 1) break;
-              coveredThrough = Math.max(coveredThrough, range.to);
-              if (coveredThrough >= to) return true;
-            }
-            return false;
+            return Boolean(file && seenRangesCover(file.seen, from, to, sha256));
           },
           openRequirements: () => ledger.requirements
             .filter((requirement) => requirement.state === "open" || requirement.state === "unverified")
