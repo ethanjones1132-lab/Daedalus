@@ -1,6 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { StageMove } from "../../src/harness/stages/types";
+import type { WorkLedger } from "../../src/harness/work-ledger";
 
 export interface ProbeBudget {
   requests: number;
@@ -65,6 +66,26 @@ export function probeApprovesCheck(check: string): boolean {
   const trimmed = check.trim();
   if (!trimmed || /[;&|<>`$\r\n]/.test(trimmed)) return false;
   return /^(?:bun|bunx|node|python|python3|tsc)(?:\s|$)/i.test(trimmed);
+}
+
+/**
+ * Fill the fields a hand-written probe ledger.json may leave out of its lists,
+ * so a seed that names only ids and outcomes still renders and runs.
+ */
+export function completeSeedLedger(ledger: WorkLedger): WorkLedger {
+  return {
+    ...ledger,
+    requirements: (ledger.requirements ?? []).map((item) => ({ ...item, text: item.text ?? item.id, state: item.state ?? "open", evidence: item.evidence ?? null })),
+    deliverables: ledger.deliverables ?? [],
+    files: (ledger.files ?? []).map((file) => ({ seen: [], written: false, changedOutside: false, writtenHashes: [], ...file })),
+    failedAttempts: (ledger.failedAttempts ?? []).map((item) => ({ path: null, reason: "", count: 1, boundary: "", ...item })),
+    checks: (ledger.checks ?? []).map((check) => ({ ...check, excerpt: check.excerpt ?? "", fingerprint: check.fingerprint ?? null, boundary: check.boundary ?? "" })),
+    blockers: (ledger.blockers ?? []).map((item) => ({ ...item, detail: item.detail ?? "", boundary: item.boundary ?? "" })),
+    ...(ledger.criteria ? { criteria: ledger.criteria.map((criterion) => ({ ...criterion, text: criterion.text ?? criterion.id })) } : {}),
+    ...(ledger.records ? { records: ledger.records.map((record) => ({
+      exitCode: null, durationMs: 0, errors: [], errorsOmitted: 0, tail: "", boundary: "", criterionIds: [], ...record,
+    })) } : {}),
+  };
 }
 
 /** Load every `<dir>/<probe-id>/probe.json`, in id order. */

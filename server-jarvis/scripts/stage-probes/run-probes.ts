@@ -27,7 +27,7 @@ import { HarnessStore } from "../../src/harness/store";
 import { runWorkSession, type WorkSessionResult } from "../../src/harness/work-session";
 import type { StageMove } from "../../src/harness/stages/types";
 import { assertMakerStateCard, makerRequestMessages } from "./maker-state-card-check";
-import { loadProbes, probeApprovesCheck, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
+import { completeSeedLedger, loadProbes, probeApprovesCheck, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
 
 interface Options {
   dir: string;
@@ -310,9 +310,12 @@ async function runOne(input: {
     let ledger: WorkLedger;
     try {
       const raw = await readFile(path.join(probeDir, "ledger.json"), "utf8");
-      const seed = JSON.parse(raw) as WorkLedger;
+      const seed = JSON.parse(raw) as Partial<WorkLedger>;
       if (seed.version !== 2) throw new Error("probe ledger.json must be a version-2 WorkLedger");
-      ledger = { ...seed, workId, sessionId, objective: spec.request, workspace };
+      // A hand-written seed may leave fields out; a fresh ledger fills them.
+      const base = createLedger({ workId, sessionId, objective: spec.request, workspace });
+      ledger = { ...base, ...seed, usage: { ...base.usage, ...(seed.usage ?? {}) }, workId, sessionId, objective: spec.request, workspace };
+      ledger = completeSeedLedger(ledger);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       ledger = createLedger({ workId, sessionId, objective: spec.request, workspace });

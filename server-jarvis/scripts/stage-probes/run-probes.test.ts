@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createLedger, renderStateCard } from "../../src/harness/work-ledger";
 import { assertMakerStateCard, MAKER_STATE_CARD_LINE, makerRequestMessages } from "./maker-state-card-check";
-import { loadProbes, probeApprovesCheck } from "./probe-spec";
+import type { WorkLedger } from "../../src/harness/work-ledger";
+import { completeSeedLedger, loadProbes, probeApprovesCheck } from "./probe-spec";
 
 const serverRoot = path.resolve(import.meta.dir, "../..");
 
@@ -133,6 +134,21 @@ test("stage arms enable the stage flags and pre-accept the session grant", async
     await rm(out, { recursive: true, force: true });
   }
 }, 180_000);
+
+test("a hand-written seed ledger that names only ids and outcomes is completed", () => {
+  const seed = {
+    version: 2, workId: "w", sessionId: "s", objective: "o", workspace: "/w",
+    requirements: [{ id: "R-a" }], checks: [{ id: "c", outcome: "pass" }],
+    criteria: [{ id: "C-test", method: "command", source: "command" }],
+    records: [{ id: "X1", kind: "command", checkId: "test", label: "bun test", contentHash: "abc", outcome: "pass" }],
+  } as unknown as WorkLedger;
+  const ledger = completeSeedLedger(seed);
+  expect(ledger.usage).toBeUndefined();
+  expect(ledger.requirements[0]).toEqual({ id: "R-a", text: "R-a", state: "open", evidence: null });
+  expect(ledger.checks[0]).toMatchObject({ excerpt: "", fingerprint: null, boundary: "" });
+  expect(ledger.criteria?.[0]?.text).toBe("C-test");
+  expect(ledger.records?.[0]).toMatchObject({ errors: [], errorsOmitted: 0, tail: "", criterionIds: [], outcome: "pass" });
+});
 
 test("the headless owner approves plain toolchain checks and refuses shell operators", () => {
   expect(probeApprovesCheck("bun test")).toBe(true);
