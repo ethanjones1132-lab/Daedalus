@@ -20,11 +20,18 @@ function run(overrides: Partial<ProbeRun> & Pick<ProbeRun, "arm" | "repeat" | "r
     approvals: 2,
     approvalWaitMs: 0,
     endedBy: "gate_passed",
+    editsApplied: 0,
+    editRefusals: 0,
+    rereads: 0,
+    readBacks: 0,
+    decisions: [],
+    grantPreaccepted: false,
+    flags: { quickFixes: overrides.arm !== "baseline", midWorkChecks: overrides.arm !== "baseline", stageEngine: overrides.arm === "stage" || overrides.arm === "stage-quality", qualityCore: overrides.arm === "stage-quality" },
     ...overrides,
   };
 }
 
-function arm(probeId: string, armName: "baseline" | "candidate", successes: number, wallMs = 60_000): ProbeRun[] {
+function arm(probeId: string, armName: ProbeRun["arm"], successes: number, wallMs = 60_000): ProbeRun[] {
   return [0, 1, 2].map((repeat) => run({
     probeId,
     arm: armName,
@@ -33,6 +40,26 @@ function arm(probeId: string, armName: "baseline" | "candidate", successes: numb
     wallMs,
   }));
 }
+
+test("stage beats the Step 1 candidate baseline and score exposes new measures", () => {
+  const runs = [
+    ...arm("s1-region-edit-15kb", "candidate", 0).map((item) => ({ ...item, rereads: 2 })),
+    ...arm("s1-region-edit-15kb", "stage", 3).map((item) => ({ ...item, editsApplied: 1, readBacks: 0, decisions: ["next_step" as const] })),
+  ];
+  const scored = scoreRuns(runs);
+  expect(scored.verdict).toBe("pass");
+  expect(scored.perProbe["s1-region-edit-15kb"]?.candidate.reachedTarget).toBe(3);
+  expect(scored.perProbe["s1-region-edit-15kb"]?.baseline.rereads).toBe(6);
+  expect(scored.perProbe["s1-region-edit-15kb"]?.candidate.editsApplied).toBe(3);
+});
+
+test("stage that does not beat candidate fails", () => {
+  const runs = [
+    ...arm("s1-region-edit-15kb", "candidate", 2),
+    ...arm("s1-region-edit-15kb", "stage", 2),
+  ];
+  expect(scoreRuns(runs).verdict).toBe("fail");
+});
 
 test("a clear candidate win passes and stage measures do not vote", () => {
   const runs = [

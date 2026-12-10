@@ -1,0 +1,10 @@
+{
+  "id": "s1-second-edit-after-write",
+  "step": 1,
+  "source": "replay",
+  "catalogue": ["C4"],
+  "reconstruction": "An empty source workspace with only a package test script and a prewritten acceptance test; no implementation files or ledger seed are present. The request asks for a tiny TypeScript module and tests, then a second change to one function before final delivery.",
+  "request": "Create a TypeScript module exporting `formatLabel(name: string): string` and a Bun test. First implement a lowercase, trimmed label. Then change the function so it preserves the input's case while trimming whitespace and appending an exclamation mark. Run bun test and report completion.",
+  "budget": { "requests": 40, "wallMs": 900000 },
+  "target": { "check": "bun_test", "mustPass": true }
+}

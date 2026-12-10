@@ -1,5 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import type { StageMove } from "../../src/harness/stages/types";
 
 export interface ProbeBudget {
   requests: number;
@@ -19,10 +20,16 @@ export interface ProbeSpec {
   request: string;
   budget: ProbeBudget;
   target: ProbeTarget;
-  expect?: { firstEditFile?: string; refusalIncludes?: string };
+  expect?: {
+    firstEditFile?: string;
+    refusalIncludes?: string;
+    endedBy?: string[];
+    validCause?: boolean;
+    noRepeatedRefusedMove?: boolean;
+  };
 }
 
-export type ProbeArm = "baseline" | "candidate";
+export type ProbeArm = "baseline" | "candidate" | "stage" | "stage-quality";
 
 export interface ProbeRun {
   probeId: string;
@@ -41,6 +48,13 @@ export interface ProbeRun {
   approvals: number;
   approvalWaitMs: number;
   endedBy: string;
+  editsApplied: number;
+  editRefusals: number;
+  rereads: number;
+  readBacks: number;
+  decisions: StageMove[];
+  grantPreaccepted: boolean;
+  flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean };
 }
 
 /** Load every `<dir>/<probe-id>/probe.json`, in id order. */
@@ -62,7 +76,8 @@ export async function loadProbes(dir: string): Promise<ProbeSpec[]> {
     if (![0, 1, 2, 3].includes(spec.step) || !["replay", "sealed"].includes(spec.source)) {
       throw new Error(`${file}: step must be 0-3 and source replay or sealed`);
     }
-    if (!Number.isFinite(spec.budget?.requests) || !Number.isFinite(spec.budget?.wallMs)) {
+    spec.budget ??= { requests: 40, wallMs: 900_000 };
+    if (!Number.isFinite(spec.budget.requests) || !Number.isFinite(spec.budget.wallMs)) {
       throw new Error(`${file}: budget must give requests and wallMs`);
     }
     if (!spec.request?.trim()) throw new Error(`${file}: request must not be empty`);

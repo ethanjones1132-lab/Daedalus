@@ -1,10 +1,31 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createLedger, renderStateCard } from "../../src/harness/work-ledger";
 import { assertMakerStateCard, MAKER_STATE_CARD_LINE, makerRequestMessages } from "./maker-state-card-check";
+import { loadProbes } from "./probe-spec";
 
 const serverRoot = path.resolve(import.meta.dir, "../..");
+
+test("Step 1 probes accept an omitted budget with the one-segment defaults", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-spec-"));
+  try {
+    const probeDir = path.join(root, "s1-default-budget");
+    await mkdir(probeDir);
+    await writeFile(path.join(probeDir, "probe.json"), JSON.stringify({
+      id: "s1-default-budget",
+      step: 1,
+      source: "replay",
+      catalogue: ["C1"],
+      reconstruction: "synthetic Step 1 replay",
+      request: "Complete the replay.",
+      target: { delivered: true },
+    }));
+    await expect(loadProbes(root)).resolves.toMatchObject([{ budget: { requests: 40, wallMs: 900_000 } }]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("the state-card guard accepts the real maker card and rejects a task-only prompt", () => {
   const objective = "Fix the failing probe check.";
@@ -66,3 +87,49 @@ test("fake-model probes run makers through the production execution with the sel
     await rm(out, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("stage arms enable the stage flags and pre-accept the session grant", async () => {
+  const out = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-stage-arm-"));
+  try {
+    const child = Bun.spawn({
+      cmd: [
+        process.execPath,
+        path.join(serverRoot, "scripts/stage-probes/run-probes.ts"),
+        "--dir", "scripts/stage-probes/step1",
+        "--arm", "stage",
+        "--repeats", "1",
+        "--out", out,
+        "--min-free-ram-gb", "0",
+        "--fake-model",
+      ],
+      cwd: serverRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      child.stdout.text(),
+      child.stderr.text(),
+      child.exited,
+    ]);
+    expect(stderr).not.toContain("not used by local probe makers");
+    expect(exitCode).toBe(0);
+    const results = await Promise.all((await readdir(out)).map(async (file) =>
+      JSON.parse(await Bun.file(path.join(out, file)).text()) as {
+        arm: string;
+        flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean };
+        grantPreaccepted: boolean;
+        approvalDecisions: Array<{ name: string; target: string; decision: string }>;
+      },
+    ));
+    expect(results).toHaveLength(4);
+    for (const result of results) {
+      expect(result.arm).toBe("stage");
+      expect(result.flags).toEqual({ quickFixes: true, midWorkChecks: true, stageEngine: true, qualityCore: false });
+      expect(result.grantPreaccepted).toBe(true);
+      expect(result.approvalDecisions).toContainEqual({ name: "session_grant", target: expect.any(String), decision: "approve" });
+    }
+    expect(stdout).toContain("fake-model maker state card: ok");
+  } finally {
+    await rm(out, { recursive: true, force: true });
+  }
+}, 180_000);

@@ -1,0 +1,11 @@
+{
+  "id": "s1-edit-after-paged-read",
+  "step": 1,
+  "source": "replay",
+  "catalogue": ["C2"],
+  "reconstruction": "A 400-line TypeScript module in src/ledger.ts and a Bun test. The test fails because appendEntry drops the optional label; the relevant error points to the implementation around line 350. The saved workspace is intentionally long enough that the implementation falls beyond the first normal file page.",
+  "request": "Fix the failing test in this TypeScript module. Preserve the existing API and make appendEntry retain an entry's optional label. Read the reported failing region, make the minimal correction, and run bun test.",
+  "budget": { "requests": 40, "wallMs": 900000 },
+  "target": { "check": "bun_test", "mustPass": true },
+  "expect": { "firstEditFile": "src/ledger.ts" }
+}

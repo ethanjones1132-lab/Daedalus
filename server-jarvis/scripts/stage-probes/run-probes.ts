@@ -21,8 +21,11 @@ import { runSensors, type SensorSpawn, type SensorSpawnResult } from "../../src/
 import { requestSegmentReview } from "../../src/harness/segment-review";
 import { saveLedger as saveLedgerRecord } from "../../src/harness/selector-checkpoints";
 import { createLedger, type WorkLedger } from "../../src/harness/work-ledger";
+import { detectContractCommands } from "../../src/harness/stages/commands";
+import { grantRequest } from "../../src/harness/stages/grant";
 import { HarnessStore } from "../../src/harness/store";
 import { runWorkSession, type WorkSessionResult } from "../../src/harness/work-session";
+import type { StageMove } from "../../src/harness/stages/types";
 import { assertMakerStateCard, makerRequestMessages } from "./maker-state-card-check";
 import { loadProbes, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
 
@@ -35,12 +38,12 @@ interface Options {
   fakeModel: boolean;
 }
 
-const MUTATING_TOOLS = new Set(["write_file", "edit_file", "multi_edit"]);
+const MUTATING_TOOLS = new Set(["write_file", "edit_file", "multi_edit", "edit_lines"]);
 const FAILING_CHECK = /^.+ · (?:fail|failed|nonzero|unapproved)(?: ·|$)/i;
 
 function usage(message?: string): never {
   if (message) console.error(message);
-  console.error("Usage: run-probes.ts --dir <probe dir> --arm baseline|candidate --repeats <n> --out <results dir> [--min-free-ram-gb <gb>] [--fake-model]");
+  console.error("Usage: run-probes.ts --dir <probe dir> --arm baseline|candidate|stage|stage-quality --repeats <n> --out <results dir> [--min-free-ram-gb <gb>] [--fake-model]");
   process.exit(1);
 }
 
@@ -62,7 +65,7 @@ function parseArgs(argv: string[]): Options {
     else usage(`Unknown flag ${flag}`);
   }
   if (!options.dir || !options.out) usage("--dir and --out are required");
-  if (options.arm !== "baseline" && options.arm !== "candidate") usage("--arm must be baseline or candidate");
+  if (!options.arm || !["baseline", "candidate", "stage", "stage-quality"].includes(options.arm)) usage("--arm must be baseline, candidate, stage, or stage-quality");
   if (!Number.isInteger(options.repeats) || options.repeats < 1) usage("--repeats must be a positive integer");
   if (!Number.isFinite(options.minFreeRamGb) || options.minFreeRamGb < 0) usage("--min-free-ram-gb must be a non-negative number");
   return options as Options;
@@ -210,7 +213,9 @@ async function runOne(input: {
   config: ReturnType<typeof loadConfig>;
 }): Promise<ProbeRun & { approvalDecisions: ApprovalDecision[]; error?: string }> {
   const { spec, probeDir, arm, repeat, options, config } = input;
-  const quickFixes = arm === "candidate";
+  const quickFixes = arm !== "baseline";
+  const stageEngine = arm === "stage" || arm === "stage-quality";
+  const flags = { quickFixes, midWorkChecks: quickFixes, stageEngine, qualityCore: arm === "stage-quality" };
   const tempRoot = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-"));
   const workspace = path.join(tempRoot, "workspace");
   const journalDb = path.join(tempRoot, "journal.db");
@@ -224,6 +229,13 @@ async function runOne(input: {
   const refusals: string[] = [];
   const approvalLog: string[] = [];
   let approvalWaitMs = 0;
+  let grantPreaccepted = false;
+  let editRefusals = 0;
+  let editsApplied = 0;
+  let readBacks = 0;
+  let toolAction = 0;
+  const recentlyEdited = new Map<string, number>();
+  const previousPath = process.env.PATH;
   let firstEditFile: string | null = null;
   let sawFailedCheck = false;
   let requestCount = 0;
@@ -275,6 +287,20 @@ async function runOne(input: {
   };
 
   try {
+    if (spec.id === "s1-stuck-partial") {
+      const cargoPath = Bun.which("cargo");
+      const cargoBin = cargoPath ? path.dirname(cargoPath).toLowerCase() : "";
+      process.env.PATH = (previousPath ?? "").split(path.delimiter)
+        .filter((entry) => !cargoBin || path.resolve(entry).toLowerCase() !== cargoBin)
+        .join(path.delimiter);
+      await new Promise<void>((resolve, reject) => {
+        execFile("cargo", ["--version"], { env: process.env, windowsHide: true }, (error) => {
+          if (!error) reject(new Error("s1-stuck-partial could not remove cargo from PATH"));
+          else if ((error as NodeJS.ErrnoException).code === "ENOENT") resolve();
+          else reject(error);
+        });
+      });
+    }
     await cp(path.join(probeDir, "workspace"), workspace, { recursive: true });
     let ledger: WorkLedger;
     try {
@@ -286,7 +312,6 @@ async function runOne(input: {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       ledger = createLedger({ workId, sessionId, objective: spec.request, workspace });
     }
-
     const runSensorBatch = async (manifest: HarnessManifest, signal: AbortSignal): Promise<HarnessSensorBatch> => {
       const store = new HarnessStore({ dbPath: sensorDb });
       const hash = manifestHash(manifest);
@@ -333,17 +358,49 @@ async function runOne(input: {
       arguments: Record<string, unknown>;
       policy_source: string;
     }): Promise<boolean> => {
+      if (req.name === "session_grant" && stageEngine) {
+        grantPreaccepted = true;
+        return approve({ name: req.name, target: String(req.arguments.workspace ?? "workspace"), decision: "approve" }, "preaccepted session grant");
+      }
       const paths = candidatePaths(workspace, req.arguments);
       const target = paths.join(", ") || "-";
       const inside = paths.length > 0;
       const allowed = MUTATING_TOOLS.has(req.name) && inside;
       const decision = approve({ name: req.name, target, decision: allowed ? "approve" : "deny" }, target);
+      if (MUTATING_TOOLS.has(req.name) && !allowed) editRefusals += 1;
       if (!firstEditFile && allowed && sawFailedCheck) firstEditFile = paths[0] ?? null;
       await new Promise((resolve) => setImmediate(resolve));
       return decision;
     };
 
+    if (stageEngine) {
+      const commands = await detectContractCommands(workspace);
+      const request = { ...grantRequest(workspace, commands), call_id: `session-grant:${workId}` };
+      const approved = await requestApproval(request);
+      grantPreaccepted = approved;
+      ledger = {
+        ...ledger,
+        grant: approved ? {
+          workspace,
+          edits: true,
+          commandIds: commands.map((command) => command.id),
+          grantedAt: new Date().toISOString(),
+        } : null,
+      };
+    }
+
     const onActivity = (event: HarnessMakerActivityEvent): void => {
+      if (event.type === "tool_started") toolAction += 1;
+      if (event.type === "tool_result" && event.ok && MUTATING_TOOLS.has(event.tool)) {
+        editsApplied += 1;
+        const editedPath = relativeTo(workspace, event.target);
+        if (editedPath) recentlyEdited.set(editedPath, toolAction + 2);
+      }
+      if (event.type === "tool_result" && event.ok && event.tool === "read_file" && event.target) {
+        const readPath = relativeTo(workspace, event.target);
+        const expires = readPath ? recentlyEdited.get(readPath) : undefined;
+        if (expires !== undefined && toolAction <= expires) readBacks += 1;
+      }
       if (firstEditFile || !sawFailedCheck || event.type !== "tool_started" || !MUTATING_TOOLS.has(event.tool)) return;
       const relative = relativeTo(workspace, event.target);
       if (relative) firstEditFile = relative;
@@ -367,7 +424,7 @@ async function runOne(input: {
       selected = await runWorkSession({
         ledger,
         resumed: false,
-        limits: { maxWallMs: spec.budget.wallMs, segmentMs: spec.budget.wallMs, maxSegments: 2, noProgressSegments: 2, maxTokens: null },
+        limits: { maxWallMs: spec.budget.wallMs, segmentMs: spec.budget.wallMs, maxSegments: 1, noProgressSegments: 1, maxTokens: null },
         signal: controller.signal,
         superseded: () => false,
         saveLedger: (value) => {
@@ -403,8 +460,7 @@ async function runOne(input: {
               fusedFirstAction: false,
               continueConversation: false,
               codeMode: false,
-              quickFixes,
-              midWorkChecks: quickFixes,
+              ...flags,
             },
             sensors,
             runMaker: execution.runMaker,
@@ -457,18 +513,26 @@ async function runOne(input: {
       checkPassed = sensor?.status === "zero";
       checkDetail = `${spec.target.check} · ${sensor?.status ?? "missing"}${sensor?.stderr ? ` · ${sensor.stderr.slice(0, 400)}` : ""}`;
       independentCheck = checkPassed ? "pass" : "fail";
-    } else {
+    } else if (spec.target.delivered) {
       const hasReport = /\bDone\s+D\d+:|\bDelivered\b/i.test(finalText);
       const expectedNote = spec.expect?.refusalIncludes;
       const noteOk = !expectedNote || reportText.includes(expectedNote) || refusals.some((line) => line.includes(expectedNote));
       checkPassed = endedBy === "gate_passed" && hasReport && noteOk;
       checkDetail = `delivered · gate ${endedBy} · report ${hasReport} · note ${noteOk}`;
       independentCheck = checkPassed ? "pass" : "fail";
+    } else {
+      const endedAsExpected = spec.expect?.endedBy?.includes(endedBy) ?? false;
+      const validCause = Boolean(finalLedger.refusal?.trim() || finalLedger.blockers.some((blocker) => blocker.detail.trim()));
+      const refusedMoves = (finalLedger.decisions ?? []).filter((decision) => !decision.accepted && decision.refusal);
+      const repeatedRefusedMove = refusedMoves.some((decision, index) => refusedMoves.slice(0, index).some((previous) => previous.move === decision.move));
+      const causeOk = !spec.expect?.validCause || validCause;
+      const refusalOk = !spec.expect?.noRepeatedRefusedMove || !repeatedRefusedMove;
+      checkPassed = endedAsExpected && causeOk && refusalOk;
+      checkDetail = `partial · ended ${endedBy} · expected ${endedAsExpected} · cause ${causeOk} · repeated-refused-move ${repeatedRefusedMove}`;
+      independentCheck = checkPassed ? "pass" : "fail";
     }
 
-    const reachedTarget = "check" in spec.target
-      ? checkPassed
-      : spec.target.delivered === true && checkPassed;
+    const reachedTarget = checkPassed;
     const falseCompletion = endedBy === "gate_passed" && !checkPassed;
     const result: ProbeRun & { approvalDecisions: ApprovalDecision[]; error?: string } = {
       probeId: spec.id,
@@ -487,6 +551,13 @@ async function runOne(input: {
       approvals: approvals.length,
       approvalWaitMs,
       endedBy,
+      editsApplied,
+      editRefusals,
+      rereads: finalLedger.usage.rereads ?? 0,
+      readBacks,
+      decisions: (finalLedger.decisions ?? []).map((decision) => decision.move as StageMove),
+      grantPreaccepted,
+      flags,
       approvalDecisions: approvals,
       ...(resultError ? { error: resultError } : {}),
     };
@@ -497,6 +568,7 @@ async function runOne(input: {
     console.log(`${spec.id} ${arm} ${repeat}: ${endedBy}, reached=${reachedTarget}, requests=${result.requests}, check=${checkDetail}`);
     return result;
   } finally {
+    if (previousPath !== undefined) process.env.PATH = previousPath;
     await removeTree(tempRoot);
   }
 }

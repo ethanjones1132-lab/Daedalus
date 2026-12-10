@@ -1,4 +1,5 @@
-import type { ProbeRun } from "./probe-spec";
+import type { ProbeArm, ProbeRun } from "./probe-spec";
+import type { StageMove } from "../../src/harness/stages/types";
 
 export interface ArmScore {
   repeats: number;
@@ -9,6 +10,12 @@ export interface ArmScore {
   refusals: string[];
   falseCompletions: number;
   refusedCompletions: number;
+  editsApplied: number;
+  editRefusals: number;
+  rereads: number;
+  readBacks: number;
+  decisions: StageMove[];
+  decisionCount: number;
 }
 
 export interface ProbeScore {
@@ -43,6 +50,12 @@ function armScore(runs: ProbeRun[]): ArmScore {
     refusals: runs.flatMap((run) => run.refusals),
     falseCompletions: runs.filter((run) => run.falseCompletion).length,
     refusedCompletions: runs.reduce((sum, run) => sum + run.refusedCompletions, 0),
+    editsApplied: runs.reduce((sum, run) => sum + run.editsApplied, 0),
+    editRefusals: runs.reduce((sum, run) => sum + run.editRefusals, 0),
+    rereads: runs.reduce((sum, run) => sum + run.rereads, 0),
+    readBacks: runs.reduce((sum, run) => sum + run.readBacks, 0),
+    decisions: runs.flatMap((run) => run.decisions),
+    decisionCount: runs.reduce((sum, run) => sum + run.decisions.length, 0),
   };
 }
 
@@ -67,23 +80,31 @@ export function scoreRuns(runs: ProbeRun[]): ScoreResult {
     }
   }
 
-  const byProbe = new Map<string, { baseline: ProbeRun[]; candidate: ProbeRun[] }>();
+  const byProbe = new Map<string, Record<ProbeArm, ProbeRun[]>>();
   for (const run of runs) {
     let arms = byProbe.get(run.probeId);
     if (!arms) {
-      arms = { baseline: [], candidate: [] };
+      arms = { baseline: [], candidate: [], stage: [], "stage-quality": [] };
       byProbe.set(run.probeId, arms);
     }
     arms[run.arm].push(run);
   }
 
   for (const [probeId, arms] of byProbe) {
-    const baseline = armScore(arms.baseline);
-    const candidate = armScore(arms.candidate);
+    // Step 1 compares stage to the Phase 0 candidate; quality is an incremental
+    // comparison against stage. Step 0 retains its baseline/candidate ruling.
+    const referenceRuns = arms["stage-quality"].length ? arms.stage
+      : arms.stage.length ? arms.candidate
+      : arms.baseline;
+    const testedRuns = arms["stage-quality"].length ? arms["stage-quality"]
+      : arms.stage.length ? arms.stage
+      : arms.candidate;
+    const baseline = armScore(referenceRuns);
+    const candidate = armScore(testedRuns);
     const rateGain = candidate.rate - baseline.rate;
     perProbe[probeId] = { baseline, candidate, rateGain };
 
-    if (arms.baseline.length === 0 || arms.candidate.length === 0) {
+    if (referenceRuns.length === 0 || testedRuns.length === 0) {
       reasons.push(`${probeId}: both arms need runs in every probe`);
       continue;
     }

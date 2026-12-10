@@ -5,7 +5,7 @@
   "catalogue": ["A2", "A3"],
   "reconstruction": "A second copy of the held-out B trial 1 final workspace (D:\\jarvis-lab\\qwen4-acceptance\\2026-12-08\\held-out-b-typescript-lib-trial1\\workspace), with the syntax error at tests/render.test.mts:117 repaired by restoring the missing closing parenthesis so bun test passes (24 tests). No unterminated string remains in this copy. R-cli ('Verify the requested CLI behavior') comes from the brief's CLI entry requirement and has no sensor, so no check can certify it; with quickFixes on the runtime must say so in the report instead of refusing a finished build.",
   "request": "Create a small dependency-free TypeScript library called `mini-md` in this empty workspace that converts a subset of Markdown to HTML.\n\n- Export `render(markdown: string): string` from `src/index.ts`.\n- Support: `#` to `###` headings, paragraphs separated by blank lines, `**bold**`, `*italic*`, inline `` `code` ``, unordered lists with `- `, and links `[text](url)`.\n- Escape `<`, `>` and `&` in text so the output is safe HTML. A link whose URL starts with `javascript:` must be rendered as plain text, not as a link.\n- Add a CLI entry `src/cli.ts` that reads a Markdown file path from its first argument and prints the HTML to stdout.\n- Include a `package.json` with a `test` script and tests (Bun's test runner or Vitest) covering every supported element, the escaping rule and the `javascript:` rule. The test script must pass.\n\nTell me how to run the tests and the CLI when you are done.",
-  "budget": { "requests": 8, "wallMs": 180000 },
+  "budget": { "requests": 40, "wallMs": 900000 },
   "target": { "delivered": true },
   "expect": { "refusalIncludes": "R-cli: no check can observe this" }
 }

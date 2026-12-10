@@ -28,7 +28,11 @@ bun scripts/stage-probes/run-probes.ts \
 ```
 
 `--arm baseline` leaves `quickFixes` and `midWorkChecks` off; `--arm candidate`
-turns both on. Before every run the runner compares available RAM with
+turns both on. For Step 1, the `candidate` arm is the Phase 0 reference;
+`--arm stage` adds `stageEngine`, and `--arm stage-quality` additionally enables
+`qualityCore`. Stage arms pre-accept the `session_grant` request and record that
+decision. A probe without a budget uses 40 requests and 900,000 ms. Before every
+run the runner compares available RAM with
 `--min-free-ram-gb` (default 4) and exits with code 2 below the floor. Each
 probe/repeat gets a fresh temp copy of `workspace/`, a fresh temp SQLite path
 for the journal and sensors, and a seeded ledger whose `workspace` field is
@@ -39,8 +43,8 @@ One work session runs per rep: `runWorkSession` around
 `runChatHarnessSelector`, with real tools from `createHarnessMakerTools`,
 maker turns through `runInklingMaker`, and the live llama.cpp backend from
 `loadConfig()` (`llama_cpp.base_url` / `llama_cpp.model`). Limits are
-`{ maxWallMs: budget.wallMs, segmentMs: budget.wallMs, maxSegments: 2,
-noProgressSegments: 2, maxTokens: null }`. The handoff uses
+`{ maxWallMs: budget.wallMs, segmentMs: budget.wallMs, maxSegments: 1,
+noProgressSegments: 1, maxTokens: null }`. The handoff uses
 `deferLedgerSave: true` and an isolated in-temp `dbPath`, matching the chat
 route in `src/index.ts`.
 
@@ -67,8 +71,10 @@ and timing are reported per run.
 
 ## Score
 
-`scoreRuns(runs)` groups by `probeId`. A verdict is `pass` only when every
-probe's candidate `reachedTarget` rate beats its baseline by **more than**
+`scoreRuns(runs)` groups by `probeId`. Step 0 compares candidate to baseline;
+Step 1 compares stage to candidate (and stage-quality to stage). A verdict is
+`pass` only when every probe's tested-arm `reachedTarget` rate beats its
+reference by **more than**
 1/3, no run reports `falseCompletion`, and no probe's median `wallMs` grows
 without a higher candidate rate. `firstEditFile` and `refusals` appear in
 `perProbe` but never vote.
@@ -82,9 +88,17 @@ without a higher candidate rate. `firstEditFile` and `refusals` appear in
 | `s0-trial5-open-none` | A4, A5 | Trial 5 final `index.html`, checks green, version-2 ledger seeded with `Open D6: none — no requested behavior remains unimplemented` | `delivered: true` |
 | `s0-heldout-b-rcli` | A2, A3 | Held-out B copy with the syntax error repaired so `bun test` passes; `R-cli` has no sensor | `delivered: true`, report notes `R-cli: no check can observe this` |
 
-Budgets: three probes allow 8 requests / 180,000 ms, trial 5 allows 6 /
-120,000 ms — a handful of requests and a few minutes each, recorded in every
-`probe.json`.
+All Step 0 replays now use the one-segment budget of 40 requests / 900,000 ms.
+
+## Step 1 replays
+
+The Step 1 catalogue probes are in `step1/`: a region edit in a single-file
+browser game (C1, C3, D1), a paged-read TypeScript repair (C2), an edit after an
+initial write (C4), and a blocked Rust check with `cargo` removed from `PATH`
+for that probe's run only (A3, A5). Their output records edits, edit refusals,
+ledger rereads, post-edit read-backs, stage decisions, arm flags and whether
+the grant was preaccepted. `s1-stuck-partial` expects a valid partial/blocker
+outcome and no repeated refused move; it is not counted as delivered.
 
 ## Smoke test
 

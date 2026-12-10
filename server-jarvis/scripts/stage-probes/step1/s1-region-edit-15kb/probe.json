@@ -1,0 +1,11 @@
+{
+  "id": "s1-region-edit-15kb",
+  "step": 1,
+  "source": "replay",
+  "catalogue": ["C1", "C3", "D1"],
+  "reconstruction": "A 15 KB single-file browser game named Orbit Salvage, saved with one known scoring defect at index.html:3: the successful pickup branch awards 5 points instead of 50. The workspace includes a Bun browser-check suite that verifies the game controls, canvas setup, collision/pickup scoring, and the corrected score value. No package install or external browser is needed.",
+  "request": "Repair the known scoring bug in this single-file browser game. A successful salvage pickup must award 50 points, not 5. Keep the page self-contained and preserve its keyboard controls and responsive canvas. Run the browser checks and report the result. Make the smallest safe edit around the known score line.",
+  "budget": { "requests": 40, "wallMs": 900000 },
+  "target": { "check": "bun_test", "mustPass": true },
+  "expect": { "firstEditFile": "index.html" }
+}
