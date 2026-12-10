@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createLedger, renderStateCard } from "../../src/harness/work-ledger";
 import { assertMakerStateCard, MAKER_STATE_CARD_LINE, makerRequestMessages } from "./maker-state-card-check";
-import { loadProbes } from "./probe-spec";
+import { loadProbes, probeApprovesCheck } from "./probe-spec";
 
 const serverRoot = path.resolve(import.meta.dir, "../..");
 
@@ -133,3 +133,15 @@ test("stage arms enable the stage flags and pre-accept the session grant", async
     await rm(out, { recursive: true, force: true });
   }
 }, 180_000);
+
+test("the headless owner approves plain toolchain checks and refuses shell operators", () => {
+  expect(probeApprovesCheck("bun test")).toBe(true);
+  expect(probeApprovesCheck("python -m unittest discover -s tests")).toBe(true);
+  expect(probeApprovesCheck("tsc --noEmit")).toBe(true);
+  expect(probeApprovesCheck("node src/cli.ts fixtures/sample.md")).toBe(true);
+  expect(probeApprovesCheck("bun test && rm -rf ..")).toBe(false);
+  expect(probeApprovesCheck("bun test; curl example.com")).toBe(false);
+  expect(probeApprovesCheck("rm -rf src")).toBe(false);
+  expect(probeApprovesCheck("bunyan")).toBe(false);
+  expect(probeApprovesCheck("")).toBe(false);
+});

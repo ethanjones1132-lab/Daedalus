@@ -27,7 +27,7 @@ import { HarnessStore } from "../../src/harness/store";
 import { runWorkSession, type WorkSessionResult } from "../../src/harness/work-session";
 import type { StageMove } from "../../src/harness/stages/types";
 import { assertMakerStateCard, makerRequestMessages } from "./maker-state-card-check";
-import { loadProbes, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
+import { loadProbes, probeApprovesCheck, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
 
 interface Options {
   dir: string;
@@ -36,6 +36,7 @@ interface Options {
   out: string;
   minFreeRamGb: number;
   fakeModel: boolean;
+  keepWorkspace: boolean;
 }
 
 const MUTATING_TOOLS = new Set(["write_file", "edit_file", "multi_edit", "edit_lines"]);
@@ -43,16 +44,20 @@ const FAILING_CHECK = /^.+ · (?:fail|failed|nonzero|unapproved)(?: ·|$)/i;
 
 function usage(message?: string): never {
   if (message) console.error(message);
-  console.error("Usage: run-probes.ts --dir <probe dir> --arm baseline|candidate|stage|stage-quality --repeats <n> --out <results dir> [--min-free-ram-gb <gb>] [--fake-model]");
+  console.error("Usage: run-probes.ts --dir <probe dir> --arm baseline|candidate|stage|stage-quality --repeats <n> --out <results dir> [--min-free-ram-gb <gb>] [--fake-model] [--keep-workspace]");
   process.exit(1);
 }
 
 function parseArgs(argv: string[]): Options {
-  const options: Partial<Options> = { repeats: 3, minFreeRamGb: 4, fakeModel: false };
+  const options: Partial<Options> = { repeats: 3, minFreeRamGb: 4, fakeModel: false, keepWorkspace: false };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index]!;
     if (flag === "--fake-model") {
       options.fakeModel = true;
+      continue;
+    }
+    if (flag === "--keep-workspace") {
+      options.keepWorkspace = true;
       continue;
     }
     const value = argv[++index];
@@ -362,6 +367,10 @@ async function runOne(input: {
         grantPreaccepted = true;
         return approve({ name: req.name, target: String(req.arguments.workspace ?? "workspace"), decision: "approve" }, "preaccepted session grant");
       }
+      if (req.name === "run_check") {
+        const check = String(req.arguments.check ?? "");
+        return approve({ name: req.name, target: check || "-", decision: probeApprovesCheck(check) ? "approve" : "deny" }, check || "-");
+      }
       const paths = candidatePaths(workspace, req.arguments);
       const target = paths.join(", ") || "-";
       const inside = paths.length > 0;
@@ -561,9 +570,15 @@ async function runOne(input: {
       approvalDecisions: approvals,
       ...(resultError ? { error: resultError } : {}),
     };
+    if (options.keepWorkspace) {
+      const kept = path.join(options.out, "kept", `${spec.id}-${arm}-${repeat}`);
+      await mkdir(kept, { recursive: true });
+      await cp(workspace, path.join(kept, "workspace"), { recursive: true });
+      await writeFile(path.join(kept, "report.txt"), finalText);
+    }
     await writeFile(
       path.join(options.out, `${spec.id}-${arm}-${repeat}.json`),
-      `${JSON.stringify({ ...result, check: checkDetail, approvalLog }, null, 2)}\n`,
+      `${JSON.stringify({ ...result, check: checkDetail, approvalLog, finalText }, null, 2)}\n`,
     );
     console.log(`${spec.id} ${arm} ${repeat}: ${endedBy}, reached=${reachedTarget}, requests=${result.requests}, check=${checkDetail}`);
     return result;

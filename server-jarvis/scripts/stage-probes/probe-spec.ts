@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { StageMove } from "../../src/harness/stages/types";
 
@@ -57,13 +57,24 @@ export interface ProbeRun {
   flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean };
 }
 
+/**
+ * The headless owner's answer to an ad hoc run_check: yes to a plain toolchain
+ * command (bun, node, python, tsc) with no shell operators, no to anything else.
+ */
+export function probeApprovesCheck(check: string): boolean {
+  const trimmed = check.trim();
+  if (!trimmed || /[;&|<>`$\r\n]/.test(trimmed)) return false;
+  return /^(?:bun|bunx|node|python|python3|tsc)(?:\s|$)/i.test(trimmed);
+}
+
 /** Load every `<dir>/<probe-id>/probe.json`, in id order. */
 export async function loadProbes(dir: string): Promise<ProbeSpec[]> {
-  const entries = await readdir(dir, { withFileTypes: true });
+  const entries = await readdir(dir);
   const specs: ProbeSpec[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const file = path.join(dir, entry.name, "probe.json");
+  for (const name of entries) {
+    // stat follows a junction. Dirent.isDirectory() does not, and this machine uses junctions.
+    if (!(await stat(path.join(dir, name))).isDirectory()) continue;
+    const file = path.join(dir, name, "probe.json");
     let raw: string;
     try {
       raw = await readFile(file, "utf8");
@@ -72,7 +83,7 @@ export async function loadProbes(dir: string): Promise<ProbeSpec[]> {
       throw error;
     }
     const spec = JSON.parse(raw) as ProbeSpec;
-    if (spec.id !== entry.name) throw new Error(`${file}: id must match the folder name`);
+    if (spec.id !== name) throw new Error(`${file}: id must match the folder name`);
     if (![0, 1, 2, 3].includes(spec.step) || !["replay", "sealed"].includes(spec.source)) {
       throw new Error(`${file}: step must be 0-3 and source replay or sealed`);
     }
