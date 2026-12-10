@@ -14,7 +14,7 @@ function launchBrowserGame(): { score: { textContent: string }; keydown: (key: s
   const overlay = { hidden: false };
   const canvas = {
     getContext: () => ({
-      clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, arc() {}, fill() {},
+      clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, arc() {}, fill() {}, closePath() {},
       set fillStyle(_value: string) {}, set strokeStyle(_value: string) {}, set lineWidth(_value: number) {},
     }),
   };
@@ -51,7 +51,7 @@ test("browser interaction: launch and steer the ship into a salvage pod", () => 
 
 test("browser shell: responsive canvas, keyboard controls and restart remain present", () => {
   expect(page).toContain('<canvas id="game"');
-  expect(page).toContain("@media(max-width:720px)");
+  expect(page).toContain("@media (max-width: 720px)");
   expect(page).toContain("document.querySelector('#restart').addEventListener");
-  expect(page).toContain("keys.has('ArrowUp')");
+  expect(page).toContain('keys.has("ArrowUp")');
 });
