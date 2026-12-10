@@ -264,7 +264,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           const fingerprint = fingerprintTextFiles(browserFilesNow);
           const runtime = await (input.browserVerifier ?? runBrowserInteractionVerifier)({
             files: browserFilesNow, fingerprint, signal, budgetMs: STAGE_BROWSER_MAX_MS,
-            stage: { maxMs: STAGE_BROWSER_MAX_MS, screenshotDir: path.join(path.dirname(input.handoff?.dbPath ?? serverStateDbPath()), "probe-shots", ledger.workId) },
+            stage: { maxMs: STAGE_BROWSER_MAX_MS, screenshotDir: path.join(path.dirname(input.handoff?.dbPath ?? serverStateDbPath()), "probe-shots", safePathSegment(ledger.workId)) },
           });
           const passed = runtime.entry.outcome === "pass" && runtime.interaction.outcome === "pass" && runtime.layout.outcome === "pass";
           return { kind: "browser", checkId: "browser", label: "browser probe", contentHash: probedHash,
@@ -296,12 +296,14 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           trace("experiment", [event.path], { edit: event });
         }, signal: input.signal,
       });
+      let stageAttachment = 0;
       const selected = await runStageLoop({
         request: input.message, signal: input.signal, deadlineAt: input.deadlineAt,
         ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}), ...(input.now ? { now: input.now } : {}),
         ledger: () => ledger, onState: (update) => { ledger = update(ledger); }, contentHash,
         gaps: plan.gaps, planAtStart: false, qualityCore: flags.qualityCore, trace,
         runAttachment: async (harnessId, brief) => {
+          const attachment = ++stageAttachment;
           const evidence = await runEngine({
             manifest: plan.manifest, store: new HarnessStore({ dbPath: ":memory:" }),
             admission: { acquire: async () => ({ release() {} }) }, sensors: runChecks,
@@ -326,6 +328,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
                 makerInput.onAction?.(action);
               },
               onActivity: async (event) => {
+                await input.onActivity?.(event);
+                recordMakerActivity(journal, event, attachment);
                 if (event.type === "tool_result" && event.tool === "run_check") checkRecorded = true;
                 if (event.type === "tool_result" && event.ok && event.tool === "read_file" && event.range && event.target) {
                   recordFileRead(event.target, event.range);
@@ -388,7 +392,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           };
         }));
       }
-      return { ...selected, ledger };
+      return { ...selected, ledger: withMakerUsage(ledger, journal) };
     }
     const selected = await runSelectorLoop({
     request: input.message,
@@ -753,21 +757,7 @@ async function finalizeSelectorLedger(
 ): Promise<{ text: string; ledger: WorkLedger }> {
   const handoff = input.handoff;
   if (!handoff) return { text, ledger };
-  const activity = journal?.checkpoint().makerActivity;
-  const withUsage = activity ? {
-    ...ledger,
-    usage: {
-      ...ledger.usage,
-      requests: ledger.usage.requests + activity.requests,
-      toolCalls: ledger.usage.toolCalls + activity.toolCalls,
-      promptTokens: activity.promptTokens === null
-        ? ledger.usage.promptTokens
-        : (ledger.usage.promptTokens ?? 0) + activity.promptTokens,
-      completionTokens: activity.completionTokens === null
-        ? ledger.usage.completionTokens
-        : (ledger.usage.completionTokens ?? 0) + activity.completionTokens,
-    },
-  } : ledger;
+  const withUsage = withMakerUsage(ledger, journal);
   const unresolved = withUsage.requirements.find((requirement) => requirement.state !== "verified");
   let nextAction = withUsage.nextAction;
   if (selected.subtype === "success") nextAction = "Review the completed result.";
@@ -787,6 +777,31 @@ async function finalizeSelectorLedger(
   if (selected.subtype === "success") return { text, ledger: persistedLedger };
   const rendered = projectWorkHandoff(persistedLedger).rendered;
   return { text: text.includes(rendered) ? text : `${text}\n${rendered}`, ledger: persistedLedger };
+}
+
+/** Add this turn's maker requests and tokens, as the journal counted them, to the ledger. */
+function withMakerUsage(ledger: WorkLedger, journal: TurnJournal | undefined): WorkLedger {
+  const activity = journal?.checkpoint().makerActivity;
+  if (!activity) return ledger;
+  return {
+    ...ledger,
+    usage: {
+      ...ledger.usage,
+      requests: ledger.usage.requests + activity.requests,
+      toolCalls: ledger.usage.toolCalls + activity.toolCalls,
+      promptTokens: activity.promptTokens === null
+        ? ledger.usage.promptTokens
+        : (ledger.usage.promptTokens ?? 0) + activity.promptTokens,
+      completionTokens: activity.completionTokens === null
+        ? ledger.usage.completionTokens
+        : (ledger.usage.completionTokens ?? 0) + activity.completionTokens,
+    },
+  };
+}
+
+/** A work id as one folder name: Windows refuses `<>:"/\|?*` and control characters in a path segment. */
+export function safePathSegment(value: string): string {
+  return value.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
 }
 
 function recordMakerActivity(journal: TurnJournal | undefined, event: HarnessMakerActivityEvent, attachment: number): void {

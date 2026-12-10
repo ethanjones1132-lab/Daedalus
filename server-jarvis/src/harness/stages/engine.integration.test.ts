@@ -163,19 +163,26 @@ test("a passing browser probe clears browser criteria against the workspace cont
   try {
     await writeFile(path.join(root, "index.html"), "<!doctype html><title>Probe</title><button id=\"go\">Go</button>\n");
     let requests = 0;
+    let screenshotDir: string | undefined;
+    const activity: string[] = [];
     const pass = (verifierId: string, requirementIds: string[]) => ({
       verifierId, requirementIds, inputFingerprint: "unused", outcome: "pass" as const, fresh: true, evidenceRef: "pass",
     });
     const result = await runChatHarnessSelector({
       workspace: root, message: "Create a browser game with working controls", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
-      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal, flags: { stageEngine: true },
-      handoff: { workId: "browser-probe", objective: "Create a browser game", model: "fixture", startedAt: new Date().toISOString(), dbPath },
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal, flags: { stageEngine: true, checkpoints: true },
+      // The app's work ids carry a colon (`<session>:<startedAt>`), which Windows refuses in a folder name.
+      handoff: { workId: "browser-probe:1796871885414", objective: "Create a browser game", model: "fixture", startedAt: new Date().toISOString(), dbPath },
       fetch: stageSelectorFetch,
-      browserVerifier: async () => ({
+      onActivity: (event) => { if (event.type === "tool_result") activity.push(event.tool); },
+      browserVerifier: async (verifier) => {
+        screenshotDir = verifier.stage?.screenshotDir;
+        return {
         entry: pass("browser_entry", ["R-entry"]),
         interaction: pass("browser_interaction", ["R-interaction"]),
         layout: pass("browser_layout", ["R-layout"]),
-      }),
+        };
+      },
       runMaker: async (maker) => {
         const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true, stageTools: maker.stageTools,
           extraTools: maker.extraTools, onAction: maker.onAction, alreadySeen: maker.alreadySeen,
@@ -188,12 +195,17 @@ test("a passing browser probe clears browser criteria against the workspace cont
             const action = requests === 1
               ? { action: "tool_call", tool: "run_check", arguments: { check: "browser" } }
               : STAGE_REPLY("review");
-            return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(action) } }] });
+            return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(action) } }],
+              usage: { prompt_tokens: 120, completion_tokens: 7 }, timings: { prompt_n: 120 } });
           } });
       },
       sensors: async () => ({ counter_vector: {}, sensors: [] }),
     });
     expect(result.subtype).toBe("success");
+    expect(screenshotDir).toBeDefined();
+    expect(path.basename(screenshotDir!)).toBe("browser-probe_1796871885414");
+    expect(activity).toContain("run_check");
+    expect(result.ledger?.usage.promptTokens ?? 0).toBeGreaterThan(0);
     expect(result.text).toContain("- R-interaction passed");
     expect(result.text).not.toContain("R-interaction open");
     const states = Object.fromEntries((result.ledger?.requirements ?? []).map((item) => [item.id, item.state]));
