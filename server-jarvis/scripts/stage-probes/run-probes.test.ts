@@ -4,7 +4,7 @@ import path from "node:path";
 import { createLedger, renderStateCard } from "../../src/harness/work-ledger";
 import { assertMakerStateCard, MAKER_STATE_CARD_LINE, makerRequestMessages } from "./maker-state-card-check";
 import type { WorkLedger } from "../../src/harness/work-ledger";
-import { completeSeedLedger, loadProbes, probeApprovesCheck } from "./probe-spec";
+import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck } from "./probe-spec";
 
 const serverRoot = path.resolve(import.meta.dir, "../..");
 
@@ -148,6 +148,14 @@ test("a hand-written seed ledger that names only ids and outcomes is completed",
   expect(ledger.checks[0]).toMatchObject({ excerpt: "", fingerprint: null, boundary: "" });
   expect(ledger.criteria?.[0]?.text).toBe("C-test");
   expect(ledger.records?.[0]).toMatchObject({ errors: [], errorsOmitted: 0, tail: "", criterionIds: [], outcome: "pass" });
+});
+
+test("a delivered report is recognised in either engine's words", () => {
+  expect(deliveredReport("Done D1: the page loads")).toBe(true);
+  expect(deliveredReport("Delivered the CLI.")).toBe(true);
+  expect(deliveredReport("Night Shift ships as one file.\nOutcome: done\nCriteria:")).toBe(true);
+  expect(deliveredReport("Outcome: partial — The attachment cap was reached.")).toBe(false);
+  expect(deliveredReport("The work is not done yet.")).toBe(false);
 });
 
 test("the headless owner approves plain toolchain checks and refuses shell operators", () => {

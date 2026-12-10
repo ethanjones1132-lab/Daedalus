@@ -27,7 +27,7 @@ import { HarnessStore } from "../../src/harness/store";
 import { runWorkSession, type WorkSessionResult } from "../../src/harness/work-session";
 import type { StageMove } from "../../src/harness/stages/types";
 import { assertMakerStateCard, makerRequestMessages } from "./maker-state-card-check";
-import { completeSeedLedger, loadProbes, probeApprovesCheck, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
+import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
 
 interface Options {
   dir: string;
@@ -526,7 +526,7 @@ async function runOne(input: {
       checkDetail = `${spec.target.check} · ${sensor?.status ?? "missing"}${sensor?.stderr ? ` · ${sensor.stderr.slice(0, 400)}` : ""}`;
       independentCheck = checkPassed ? "pass" : "fail";
     } else if (spec.target.delivered) {
-      const hasReport = /\bDone\s+D\d+:|\bDelivered\b/i.test(finalText);
+      const hasReport = deliveredReport(finalText);
       const expectedNote = spec.expect?.refusalIncludes;
       const noteOk = !expectedNote || reportText.includes(expectedNote) || refusals.some((line) => line.includes(expectedNote));
       checkPassed = endedBy === "gate_passed" && hasReport && noteOk;

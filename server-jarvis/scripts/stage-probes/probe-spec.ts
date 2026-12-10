@@ -69,6 +69,14 @@ export function probeApprovesCheck(check: string): boolean {
 }
 
 /**
+ * A final report that says the work was delivered, in either engine's words:
+ * the selector's `Done D1:` / `Delivered`, or the stage report's `Outcome: done`.
+ */
+export function deliveredReport(text: string): boolean {
+  return /\bDone\s+D\d+:|\bDelivered\b|^Outcome: done\b/im.test(text);
+}
+
+/**
  * Fill the fields a hand-written probe ledger.json may leave out of its lists,
  * so a seed that names only ids and outcomes still renders and runs.
  */
