@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createLedger, type WorkLedger } from "../work-ledger";
-import { evaluateMove, resolveCauseRef, stageProgress, type MoveContext } from "./decide";
+import { evaluateMove, resolveCauseRef, segmentNewlyPassing, stageProgress, type MoveContext } from "./decide";
 import { addRecord, recordDecision, toStageLedger } from "./ledger";
 import type { Criterion, DecisionEntry, RecordDraft, StageDecision } from "./types";
 
@@ -243,6 +243,15 @@ test("stageProgress reports only criteria that became passed", () => {
 
   expect(stageProgress({ ledger: before, hash: "h1" }, { ledger: after, hash: "h1" })).toEqual({ newlyPassing: ["c2"] });
   expect(stageProgress({ ledger: before, hash: "h1" }, { ledger: before, hash: "h1" })).toEqual({ newlyPassing: [] });
+});
+
+test("a pass that already held at the segment start is not new progress after an edit", () => {
+  let before = staged([commandCriterion("c1", "check-1")]);
+  before = addRecord(before, draft({ checkId: "check-1", contentHash: "start" })).ledger;
+  const after = addRecord(before, draft({ checkId: "check-1", contentHash: "end" })).ledger;
+
+  expect(segmentNewlyPassing(before, after, { start: "start", end: "end" })).toEqual([]);
+  expect(segmentNewlyPassing(before, after, { start: "end", end: "end" })).toEqual(["c1"]);
 });
 
 test("stageProgress ignores a pass on an old hash", () => {

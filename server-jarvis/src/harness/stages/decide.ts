@@ -121,3 +121,15 @@ export function stageProgress(
   }
   return { newlyPassing };
 }
+
+/** Newly passing criteria from a segment's own start hash to its end hash. */
+export function segmentNewlyPassing(
+  before: WorkLedger,
+  after: WorkLedger,
+  hashes: { start: string; end: string },
+): string[] {
+  return stageProgress(
+    { ledger: before, hash: hashes.start },
+    { ledger: after, hash: hashes.end },
+  ).newlyPassing;
+}

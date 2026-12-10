@@ -97,7 +97,7 @@ import { createLedger } from "./harness/work-ledger";
 import { runWorkSession } from "./harness/work-session";
 import { grantRequest, createGrantedApproval } from "./harness/stages/grant";
 import { detectContractCommands } from "./harness/stages/commands";
-import { stageProgress } from "./harness/stages/decide";
+import { segmentNewlyPassing } from "./harness/stages/decide";
 import { workspaceContentHash } from "./harness/stages/workspace-hash";
 import { capWorkSegmentBudget, createSessionApprovalClock, createWorkSegmentApproval, extendWorkSegmentBudget, resolveWorkSessionLimits, wrapStageApproval } from "./harness/work-session-limits";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
@@ -2635,13 +2635,13 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         };
         let completionGate: { ok: true } | { ok: false; refusal: string } | undefined;
         const codeMode = envSelectorFlag("JARVIS_CODE_MODE", cfg.tools.code_mode === "on");
+        let segmentStartHash = "";
         const selected = await runWorkSession({
           ledger: sessionLedger,
           engine,
           ...(engine === "stage" ? { stageProgress: async (before, after) => {
-            const hash = await workspaceContentHash(activeWorkspacePath);
-            return stageProgress({ ledger: before, hash: await workspaceContentHash(before.workspace) },
-              { ledger: after, hash }).newlyPassing;
+            const end = await workspaceContentHash(activeWorkspacePath);
+            return segmentNewlyPassing(before, after, { start: segmentStartHash || end, end });
           } } : {}),
           resumed: Boolean(resumeObjective && recorded.workId),
           limits: workSessionLimits,
@@ -2651,6 +2651,7 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           onFrame: transcript.workSegment,
           ...(quickFixes || engine === "stage" ? { approvalWaitMs: () => sessionApprovalClock?.waitedMs() ?? 0 } : {}),
           runSegment: async ({ ledger, segment, deadlineAt, signal, allowAnswer, cardBudget, sessionDeadlineAt }) => {
+            if (engine === "stage") segmentStartHash = await workspaceContentHash(activeWorkspacePath);
             const segmentStartedAt = Date.now();
             const segmentBudget = createTurnBudget(
               effectiveRequirement,
