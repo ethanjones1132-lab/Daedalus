@@ -8,6 +8,8 @@ export interface SelectorTrialFlags {
   codeMode: boolean;
   quickFixes: boolean;
   midWorkChecks: boolean;
+  stageEngine: boolean;
+  qualityCore: boolean;
 }
 
 export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
@@ -19,6 +21,8 @@ export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
   codeMode: false,
   quickFixes: false,
   midWorkChecks: false,
+  stageEngine: false,
+  qualityCore: false,
 };
 
 export function resolveSelectorFlags(flags?: Partial<SelectorTrialFlags>): SelectorTrialFlags {

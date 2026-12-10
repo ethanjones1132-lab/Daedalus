@@ -95,6 +95,10 @@ import { isArtifactRequest, isSelectorWork, decideWorkspaceRoute } from "./harne
 import { requestSegmentReview } from "./harness/segment-review";
 import { createLedger } from "./harness/work-ledger";
 import { runWorkSession } from "./harness/work-session";
+import { grantRequest, createGrantedApproval } from "./harness/stages/grant";
+import { detectContractCommands } from "./harness/stages/commands";
+import { stageProgress } from "./harness/stages/decide";
+import { workspaceContentHash } from "./harness/stages/workspace-hash";
 import { capWorkSegmentBudget, createSessionApprovalClock, createWorkSegmentApproval, extendWorkSegmentBudget, resolveWorkSessionLimits } from "./harness/work-session-limits";
 import { handleHarnessRequest, type HarnessExecution } from "./harness/routes";
 import { createKnownProjectRootResolver } from "./harness/project-roots";
@@ -2474,11 +2478,13 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         return fallback;
       };
       const quickFixes = envSelectorFlag("JARVIS_QUICK_FIXES", false);
+      const stageEngineFlag = envSelectorFlag("JARVIS_STAGE_ENGINE", false);
+      const qualityCore = envSelectorFlag("JARVIS_QUALITY_CORE", false);
       // Sessions handles these SSE frames directly (the Native fallback relays
       // them). Register first so a fast decision cannot outrun the registry.
       let sessionApprovalClock: ReturnType<typeof createSessionApprovalClock> | undefined;
       if (ctx.interactive && options.canRequestApproval) {
-        if (quickFixes) {
+        if (quickFixes || stageEngineFlag) {
           sessionApprovalClock = createSessionApprovalClock();
           installTurnApprovalMemo(ctx, sessionApprovalClock.wrap(async (req) => {
             const resumeDeadline = turnBudget.pauseForApproval();
@@ -2617,6 +2623,8 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
           objective: decision.objective ?? message,
           workspace: activeWorkspacePath,
         });
+        const engine = resumeLedger ? (resumeLedger.engine ?? "selector") : (stageEngineFlag ? "stage" : "selector");
+        const sessionLedger = { ...initialLedger, engine };
         const saveWorkLedger = (ledger: Parameters<typeof saveLedger>[0]): void => {
           if (!recorded.workId) return;
           try {
@@ -2628,14 +2636,20 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
         let completionGate: { ok: true } | { ok: false; refusal: string } | undefined;
         const codeMode = envSelectorFlag("JARVIS_CODE_MODE", cfg.tools.code_mode === "on");
         const selected = await runWorkSession({
-          ledger: initialLedger,
+          ledger: sessionLedger,
+          engine,
+          ...(engine === "stage" ? { stageProgress: async (before, after) => {
+            const hash = await workspaceContentHash(activeWorkspacePath);
+            return stageProgress({ ledger: before, hash: await workspaceContentHash(before.workspace) },
+              { ledger: after, hash }).newlyPassing;
+          } } : {}),
           resumed: Boolean(resumeObjective && recorded.workId),
           limits: workSessionLimits,
           signal: streamAbort.signal,
           superseded: () => classifyAbortReason(streamAbort.signal.reason) === "superseded",
           saveLedger: saveWorkLedger,
           onFrame: transcript.workSegment,
-          ...(quickFixes ? { approvalWaitMs: () => sessionApprovalClock?.waitedMs() ?? 0 } : {}),
+          ...(quickFixes || engine === "stage" ? { approvalWaitMs: () => sessionApprovalClock?.waitedMs() ?? 0 } : {}),
           runSegment: async ({ ledger, segment, deadlineAt, signal, allowAnswer, cardBudget, sessionDeadlineAt }) => {
             const segmentStartedAt = Date.now();
             const segmentBudget = createTurnBudget(
@@ -2653,6 +2667,28 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
             let browserRepairExtensionGranted = false;
             const segmentApproval = createWorkSegmentApproval(segmentBudget, deadlineAt);
             completionGate = undefined;
+            if (engine === "stage" && !ledger.grant && segment === 1 && !resumeObjective) {
+              const commands = await detectContractCommands(activeWorkspacePath);
+              const request = { ...grantRequest(activeWorkspacePath, commands), call_id: `session-grant:${recorded.workId ?? selectorWorkId}` };
+              const ask = async (req: typeof request) => {
+                if (!ctx.requestApproval) return { approved: false, reason: "aborted" } as const;
+                const approved = await ctx.requestApproval(req);
+                return { approved, reason: "user" } as const;
+              };
+              const grantApproval = createGrantedApproval({ workspace: activeWorkspacePath, grant: () => ledger.grant ?? null, ask });
+              const approved = await grantApproval(request);
+              ledger = { ...ledger, grant: approved ? { workspace: activeWorkspacePath, edits: true, commandIds: commands.map(({ id }) => id), grantedAt: new Date().toISOString() } : null };
+              saveWorkLedger(ledger);
+            }
+            const stageApproval = engine === "stage" ? createGrantedApproval({
+              workspace: activeWorkspacePath,
+              grant: () => ledger.grant ?? null,
+              ask: async (req) => {
+                if (!ctx.requestApproval) return { approved: false, reason: "aborted" };
+                const approved = await ctx.requestApproval(req);
+                return { approved, reason: "user" };
+              },
+            }) : undefined;
             const result = await runChatHarnessSelector({
               workspace: activeWorkspacePath,
               ...(codeMode && !decision.readOnly ? { helpers: openHelperLibrary(activeWorkspacePath) } : {}),
@@ -2687,10 +2723,12 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 codeMode,
                 quickFixes,
                 midWorkChecks: envSelectorFlag("JARVIS_MIDWORK_CHECKS", false),
+                stageEngine: engine === "stage",
+                qualityCore,
               },
               sensors: execution.sensors,
               runMaker: execution.runMaker,
-              ...(ctx.requestApproval ? { requestApproval: segmentApproval.wrapApproval(ctx.requestApproval) } : {}),
+              ...(stageApproval ? { requestApproval: stageApproval } : ctx.requestApproval ? { requestApproval: segmentApproval.wrapApproval(ctx.requestApproval) } : {}),
               onProgress: transcript.progress,
               onModelOutput: transcript.modelOutput,
               onCheck: transcript.check,

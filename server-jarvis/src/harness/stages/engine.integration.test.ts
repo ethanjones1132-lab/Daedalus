@@ -1,0 +1,156 @@
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { defaultConfig } from "../../config";
+import { fingerprintBytes } from "../../orchestration/content-fingerprint";
+import { runChatHarnessSelector } from "../chat-selector";
+import { runInklingMaker } from "../inkling-maker";
+import { createHarnessMakerTools } from "../maker-tools";
+import { createEditLinesTool } from "./edit-lines-tool";
+import { workspaceContentHash } from "./workspace-hash";
+import { listStageTraces } from "./traces";
+import { createLedger } from "../work-ledger";
+
+const STAGE_REPLY = (move: string, fields: Record<string, unknown> = {}) => ({
+  action: "finish", move, reason: "test", cause_ref: "", question: "", owner_only: "none", summary: "test", how_to_use: "", ...fields,
+});
+
+const stageSelectorFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+  const body = JSON.parse(String(init?.body ?? "{}")) as { messages?: Array<{ role: string; content: string }> };
+  if (body.messages?.some((message) => message.role === "system" && message.content.includes("reviewing your own unfinished work"))) {
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ decision: "done", evidence: ["The unit tests pass."] }) } }] });
+  }
+  return Response.json({ choices: [{ message: { content: JSON.stringify({ choice: "worker" }) } }] });
+}) as typeof fetch;
+
+async function workspace(): Promise<string> {
+  return mkdtemp(path.join(tmpdir(), "jarvis-stage-engine-"));
+}
+
+test("stage engine repairs a held-out Python failure, records traces, and delivers after a passing check", async () => {
+  if (!Bun.which("python")) return;
+  const root = await workspace();
+  const dbPath = path.join(tmpdir(), `jarvis-stage-traces-${crypto.randomUUID()}.db`);
+  const config = defaultConfig(root);
+  config.tools.enabled = true;
+  const initial = "def total(items):\n    return sum(items)\n    sum = 0\n";
+  await mkdir(path.join(root, "tally"));
+  await mkdir(path.join(root, "tests"));
+  await writeFile(path.join(root, "tally", "__init__.py"), initial);
+  await writeFile(path.join(root, "tests", "test_core.py"), "import unittest\nfrom tally import total\nclass TestCore(unittest.TestCase):\n def test_value(self): self.assertEqual(total([1, 2]), 3)\n");
+  let asks = 0;
+  let requestIndex = 0;
+  const replies = [
+    { action: "tool_call", tool: "run_check", arguments: { check: "unittest" } },
+    { action: "tool_call", tool: "read_file", arguments: { path: "tally/__init__.py", offset: 2, limit: 2 } },
+    { action: "tool_call", tool: "edit_lines", arguments: { path: "tally/__init__.py", sha8: fingerprintBytes(initial, "tally/__init__.py").sha256.slice(0, 8), edits: [{ from: 3, to: 3, replacement: "    return items[0] + items[1]" }] } },
+  ];
+  const ledger = { ...createLedger({ workId: "held-out-a", sessionId: "test", objective: "Fix tally", workspace: root }),
+    grant: { workspace: root, edits: true as const, commandIds: ["unittest"], grantedAt: new Date().toISOString() } };
+  const result = await runChatHarnessSelector({
+    workspace: root, message: "Fix tally and pass its unit tests", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+    deadlineAt: Date.now() + 600_000, signal: new AbortController().signal, flags: { stageEngine: true }, ledger,
+    handoff: { workId: "held-out-a", objective: "Fix tally and pass its unit tests", model: "fixture", startedAt: new Date().toISOString(), dbPath },
+    fetch: stageSelectorFetch,
+    requestApproval: async () => { asks++; return true; },
+    runMaker: async (maker) => {
+      const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true,
+        onFileEvidence: maker.onFileEvidence, requestApproval: maker.requestApproval, extraTools: maker.extraTools, stageTools: maker.stageTools,
+        runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
+      return runInklingMaker({ prompt: maker.briefValues?.task ?? "work", backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" },
+        round: maker.round, signal: maker.signal, tools, recordEvent: () => {}, onActivity: maker.onActivity,
+        stageFinish: maker.stageFinish, onAction: maker.onAction, alreadySeen: maker.alreadySeen,
+        request: async () => {
+          const idx = requestIndex++;
+          let action = replies[idx];
+          if (idx === 3) action = { action: "tool_call", tool: "run_check", arguments: { check: "unittest" } };
+          if (idx >= 4) action = STAGE_REPLY("review", { cause_ref: "X2" });
+          return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(action) } }] });
+        } });
+    },
+    sensors: async () => ({ counter_vector: {}, sensors: [] }),
+  });
+  try {
+    expect(result.kind).toBe("done");
+    expect(result.subtype).toBe("success");
+    expect(result.text).toContain("- C-unittest passed");
+    expect(listStageTraces("held-out-a", dbPath).map(({ stage }) => stage)).toEqual(expect.arrayContaining(["frame", "survey", "build", "experiment", "decide", "review", "deliver"]));
+    expect(asks).toBe(0);
+    expect(await readFile(path.join(root, "tally", "__init__.py"), "utf8")).toContain("return sum(items)");
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await rm(dbPath, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+    await rm(`${dbPath}-wal`, { force: true }).catch(() => {});
+    await rm(`${dbPath}-shm`, { force: true }).catch(() => {});
+  }
+});
+
+test("stage flag defaults off and selector flag-off still invokes choose", async () => {
+  const root = await workspace();
+  try {
+    let chooseCalls = 0;
+    const result = await runChatHarnessSelector({ workspace: root, message: "Make a plan", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 10_000, signal: new AbortController().signal, flags: { checkpoints: false },
+      fetch: (async () => { chooseCalls++; return Response.json({ choices: [{ message: { content: JSON.stringify({ choice: "request_complete" }) } }] }); }) as typeof fetch,
+      runMaker: async () => { throw new Error("maker not expected"); }, sensors: async () => ({ counter_vector: {}, sensors: [] }) });
+    expect(chooseCalls).toBeGreaterThan(0);
+    expect(result.kind).toBe("done");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("a stale stage edit is rejected and preserves the external change", async () => {
+  const root = await workspace();
+  const file = path.join(root, "target.py");
+  const controller = new AbortController();
+  try {
+    await writeFile(file, "before = True\n")
+    const oldSha = fingerprintBytes("before = True\n", "target.py").sha256.slice(0, 8);
+    await writeFile(file, "external = True\n");
+    const edit = createEditLinesTool({ root, seen: () => true, ask: async () => true, onEdited: () => {}, signal: controller.signal });
+    const result = await edit.execute({ path: "target.py", sha8: oldSha, edits: [{ from: 1, to: 1, replacement: "agent = True" }] });
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain("changed since you read it");
+    expect(await readFile(file, "utf8")).toBe("external = True\n");
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+});
+
+test("a Trial 5-style fully passing ledger is reviewed and delivered on its first review", async () => {
+  const root = await workspace();
+  const config = defaultConfig(root);
+  config.tools.enabled = true;
+  const dbPath = path.join(tmpdir(), `jarvis-stage-trial5-${crypto.randomUUID()}.db`);
+  try {
+    await mkdir(path.join(root, "tests"));
+    await writeFile(path.join(root, "tests", "test_core.py"), "import unittest\nclass TestCore(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n");
+    const hash = await workspaceContentHash(root);
+    const criterion = { id: "C-unittest", text: "unit suite passes", method: { kind: "command" as const, commandId: "unittest" }, source: "command" as const };
+    const command = { id: "unittest", argv: ["python", "-m", "unittest", "discover", "-s", "tests"], label: "python -m unittest discover -s tests", timeoutMs: 180_000, family: "python" as const };
+    const ledger = { ...createLedger({ workId: "trial-5", sessionId: "test", objective: "complete the finished implementation", workspace: root }),
+      lastReport: "Prior report: Open D6: none", engine: "stage" as const,
+      criteria: [criterion], commands: [command], records: [{ id: "X1", kind: "command" as const, checkId: "unittest", label: command.label,
+        contentHash: hash, outcome: "pass" as const, exitCode: 0, durationMs: 10, errors: [], errorsOmitted: 0, tail: "OK", boundary: "s1·a1·r1", criterionIds: [criterion.id] }] };
+    let requests = 0;
+    const result = await runChatHarnessSelector({ workspace: root, message: "Complete the finished implementation", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal, flags: { stageEngine: true }, ledger,
+      handoff: { workId: "trial-5", objective: "Complete the finished implementation", model: "fixture", startedAt: new Date().toISOString(), dbPath },
+      fetch: stageSelectorFetch,
+      runMaker: async (maker) => {
+        const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true, stageTools: maker.stageTools,
+          extraTools: maker.extraTools, runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
+        return runInklingMaker({ prompt: maker.briefValues?.task ?? "review", backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" }, round: maker.round,
+          signal: maker.signal, tools, recordEvent: () => {}, stageFinish: maker.stageFinish, onAction: maker.onAction,
+          request: async () => { requests++; return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(STAGE_REPLY("review", { cause_ref: "X1" })) } }] }); } });
+      }, sensors: async () => ({ counter_vector: {}, sensors: [] }),
+    });
+    expect(result.subtype).toBe("success");
+    expect(requests).toBe(1);
+    expect(result.text).toContain("- C-unittest passed");
+    expect(listStageTraces("trial-5", dbPath).map(({ stage }) => stage)).toEqual(expect.arrayContaining(["review", "deliver"]));
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await rm(dbPath, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+    await rm(`${dbPath}-wal`, { force: true }).catch(() => {});
+    await rm(`${dbPath}-shm`, { force: true }).catch(() => {});
+  }
+});

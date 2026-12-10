@@ -15,6 +15,19 @@ import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evalua
 import { fingerprintTextFiles, runBrowserInteractionVerifier, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-verify";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
 import { HarnessStore, serverStateDbPath } from "./store";
+import { detectContractCommands, criteriaFromContract } from "./stages/commands";
+import { runExperiment } from "./stages/experiment";
+import { libraryCheckIds, runConsumerCheck, runReadmeCheck } from "./stages/library-checks";
+import { createRunCheckTool } from "./stages/run-check-tool";
+import { createEditLinesTool } from "./stages/edit-lines-tool";
+import { addRecord, recordDecision, remapSeenAfterEdit, toStageLedger } from "./stages/ledger";
+import { runStageLoop } from "./stages/loop";
+import { recordStageTrace } from "./stages/traces";
+import { workspaceContentHash } from "./stages/workspace-hash";
+import { STAGE_BROWSER_MAX_MS } from "./selector-browser-runtime";
+import { createGrantedApproval } from "./stages/grant";
+import { parseSegmentReview, requestSegmentReview } from "./segment-review";
+import type { RecordDraft, StageName } from "./stages/types";
 import type { HarnessMakerActivityEvent, HarnessMakerConversation, HarnessMakerReadRange } from "./inkling-maker";
 import type { HarnessRunResult } from "./controller";
 import {
@@ -100,6 +113,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     objective: input.handoff?.objective ?? input.message,
     workspace: input.workspace,
   });
+  const stageEngine = flags.stageEngine && !readOnly && !audit;
   let latestWrittenPath = [...ledger.files].reverse().find((file) => file.written)?.path;
   const renderLedgerCard = (audience: "maker" | "selector", budget: StateCardBudget): string =>
     renderStateCard(ledger, {
@@ -127,7 +141,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     ledger = recordRead(ledger, { path: filePath, ...range });
   };
   const journal = flags.checkpoints ? openSelectorJournal(input) : undefined;
-  const contract = flags.checkpoints ? deriveContract({
+  const contract = flags.checkpoints || stageEngine ? deriveContract({
     request: input.message,
     audit,
     readOnly,
@@ -206,6 +220,156 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   const reserve = input.finalizationReserveMs;
   try {
     if (ledger.requirements.length === 0) await updateLedgerRequirements(undefined);
+    if (stageEngine) {
+      const contentHash = () => workspaceContentHash(input.workspace);
+      const trace = (stage: StageName, inputRefs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number }) => {
+        const endedAt = Date.now();
+        recordStageTrace({ sessionId: input.sessionId ?? "selector", workId: ledger.workId, workspace: input.workspace,
+          stage, startedAt: endedAt, endedAt, inputRefs, output, model: input.model,
+          promptTokens: usage?.promptTokens ?? null, completionTokens: usage?.completionTokens ?? null },
+        input.handoff?.dbPath ?? serverStateDbPath());
+      };
+      trace("frame", [], { request: input.message });
+      const commands = await detectContractCommands(input.workspace);
+      const criteria = criteriaFromContract(contract, commands);
+      if (!(ledger.criteria?.length)) {
+        ledger = toStageLedger(ledger, { commands, criteria });
+      }
+      trace("survey", [], { commands, criteria });
+      const stageGrant = () => ledger.grant ?? null;
+      const stageAsk = async (request: import("./stages/grant").ApprovalRequest) =>
+        input.requestApproval ? input.requestApproval(request) : false;
+      const grantedApproval = createGrantedApproval({ workspace: input.workspace, grant: stageGrant,
+        ask: async (request) => ({ approved: await stageAsk(request), reason: "user" }) });
+      const packageJson = () => {
+        try { return JSON.parse(readFileSync(path.join(input.workspace, "package.json"), "utf8")) as { scripts?: Record<string, string> }; }
+        catch { return null; }
+      };
+      let libraryCache: { hash: string; ids: Awaited<ReturnType<typeof libraryCheckIds>> } | undefined;
+      const idsForCurrentContent = async () => {
+        const hash = await contentHash();
+        if (!libraryCache || libraryCache.hash !== hash) libraryCache = { hash, ids: await libraryCheckIds(input.workspace) };
+        return libraryCache.ids;
+      };
+      const initialLibraryIds = await idsForCurrentContent();
+      const runCheck = createRunCheckTool({
+        root: input.workspace, commands: () => ledger.commands ?? commands, packageJson, grant: stageGrant, ask: stageAsk,
+        run: (command, signal) => runExperiment({ root: input.workspace, command, signal, contentHash }),
+        runBrowser: async (signal): Promise<RecordDraft> => {
+          const browserFilesNow = browserFiles?.() ?? [];
+          const fingerprint = fingerprintTextFiles(browserFilesNow);
+          const runtime = await (input.browserVerifier ?? runBrowserInteractionVerifier)({
+            files: browserFilesNow, fingerprint, signal, budgetMs: STAGE_BROWSER_MAX_MS,
+            stage: { maxMs: STAGE_BROWSER_MAX_MS, screenshotDir: path.join(path.dirname(input.handoff?.dbPath ?? serverStateDbPath()), "probe-shots", ledger.workId) },
+          });
+          const passed = runtime.entry.outcome === "pass" && runtime.interaction.outcome === "pass" && runtime.layout.outcome === "pass";
+          return { kind: "browser", checkId: "browser", label: "browser probe", contentHash: fingerprint,
+            outcome: passed ? "pass" : runtime.entry.outcome === "fail" || runtime.interaction.outcome === "fail" ? "fail" : "missing",
+            exitCode: passed ? 0 : 1, durationMs: runtime.timings?.total ?? 0, errors: [], errorsOmitted: 0,
+            tail: [runtime.entry.evidenceRef, runtime.interaction.evidenceRef, runtime.layout.evidenceRef].join("\n"),
+            ...(runtime.screenshots ? { screenshots: runtime.screenshots } : {}) };
+        },
+        libraryIds: () => libraryCache?.ids ?? initialLibraryIds,
+        runLibrary: async (id, signal) => id === "consumer"
+          ? runConsumerCheck({ root: input.workspace, signal }) : runReadmeCheck({ root: input.workspace, signal }),
+        onRecord: (draft) => {
+          const added = addRecord(ledger, draft);
+          ledger = added.ledger;
+          trace("experiment", [added.record.id], added.record);
+          return added.record;
+        }, signal: input.signal,
+      });
+      const editLines = createEditLinesTool({
+        root: input.workspace, seen: (filePath, from, to, sha256) => {
+          const file = ledger.files.find((item) => item.path === filePath && item.sha256 === sha256);
+          if (!file) return false;
+          return file.seen.some((range) => range.sha256 === sha256 && range.from <= from && range.to >= to);
+        }, ask: grantedApproval,
+        onEdited: (event) => {
+          ledger = remapSeenAfterEdit(ledger, event);
+          const bytes = readLedgerFile(input.workspace, event.path);
+          if (bytes) ledger = recordWrite(ledger, { path: event.path, bytes });
+          trace("experiment", [event.path], { edit: event });
+        }, signal: input.signal,
+      });
+      const selected = await runStageLoop({
+        request: input.message, signal: input.signal, deadlineAt: input.deadlineAt,
+        ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}), ...(input.now ? { now: input.now } : {}),
+        ledger: () => ledger, onState: (update) => { ledger = update(ledger); }, contentHash,
+        gaps: plan.gaps, planAtStart: false, qualityCore: flags.qualityCore, trace,
+        runAttachment: async (harnessId, brief) => {
+          const evidence = await runEngine({
+            manifest: plan.manifest, store: new HarnessStore({ dbPath: ":memory:" }),
+            admission: { acquire: async () => ({ release() {} }) }, sensors: runChecks,
+            stateCard: () => renderLedgerCard("maker", input.cardBudget ?? { segmentsLeft: 1, segmentMsLeft: input.deadlineAt - (input.now ?? Date.now)(), sessionMsLeft: input.deadlineAt - (input.now ?? Date.now)(), attachmentsLeft: MAX_ATTACHMENTS }),
+            runMaker: (makerInput) => {
+              let checkRecorded = false;
+              return input.runMaker({ ...makerInput, codeMode: flags.codeMode,
+              continueConversation: flags.continueConversation, chat_authority: true, stageFinish: true,
+              stageTools: true, extraTools: [runCheck, editLines], alreadySeen: (filePath, from, to, sha256) => {
+                const file = ledger.files.find((item) => item.path === filePath && item.sha256 === sha256);
+                return Boolean(file?.seen.some((range) => range.sha256 === sha256 && range.from <= from && range.to >= to));
+              },
+              onAction: (action) => {
+                if (action.kind === "tool_call" && checkRecorded) {
+                  ledger = recordDecision(ledger, { move: "next_step", reason: "Continue after verification record", causeRef: "",
+                    question: "", ownerOnly: "none", summary: "Implicit accepted next step after run_check", howToUse: "",
+                    accepted: true, refusal: null, recordCount: ledger.records?.length ?? 0,
+                    passingCount: ledger.records?.filter((record) => record.outcome === "pass").length ?? 0 });
+                  trace("decide", [], { move: "next_step", implicit: true, after: "run_check" });
+                  checkRecorded = false;
+                }
+                makerInput.onAction?.(action);
+              },
+              onActivity: async (event) => {
+                if (event.type === "tool_result" && event.tool === "run_check") checkRecorded = true;
+                if (event.type === "tool_result" && event.ok && event.tool === "read_file" && event.range && event.target) {
+                  recordFileRead(event.target, event.range);
+                } else if (event.type === "tool_result" && event.ok && event.tool === "read_bundle" && event.ranges) {
+                  for (const { path: filePath, ...range } of event.ranges) recordFileRead(filePath, range);
+                }
+                await makerInput.onActivity?.(event);
+              },
+              onFileEvidence: (kind, file) => {
+                makerInput.onFileEvidence?.(kind, file);
+                const relative = workspaceRelativePath(input.workspace, file.path);
+                const bytes = relative ? readLedgerFile(input.workspace, relative) : undefined;
+                if (relative && bytes && kind === "write") {
+                  ledger = recordWrite(ledger, { path: relative, bytes });
+                  latestWrittenPath = relative;
+                  const count = bytes.toString("utf8").split(/\r?\n/).length;
+                  ledger = recordRead(ledger, { path: relative, from: 1, to: count, sha256: file.sha256! });
+                }
+              },
+            });
+            },
+            runChecker: async () => { throw new Error("stage engine does not use the selector checker"); },
+            briefValues: { task: brief }, initial: { id: harnessId }, singleAttachment: true,
+            deadline_ms: Math.max(1, input.deadlineAt - (input.now ?? Date.now)()), signal: input.signal,
+            budget: { max_rounds: 5, max_ms: Math.max(1, input.deadlineAt - (input.now ?? Date.now)()), max_cloud_usd: 0 },
+          });
+          return { harnessId, run_id: evidence.run_id, stop_reason: evidence.stop_reason, rounds: evidence.rounds,
+            narrative: evidence.narrative, decision: evidence.decision, written_paths: evidence.written_paths ?? [] };
+        },
+        review: async (card) => {
+          const raw = await requestSegmentReview({
+            url: choiceUrl(input.baseUrl), model: input.model, card,
+            gate: "Every stage criterion has a passing runtime record on the current workspace content.",
+            signal: input.signal, ...(input.fetch ? { fetch: input.fetch } : {}),
+            ...(input.sessionId ? { session_id: input.sessionId } : {}),
+            ...(input.turnId ? { run_id: `${input.turnId}:stage-review` } : {}),
+            ...(input.onSelectorUsage ? { onUsage: input.onSelectorUsage } : {}), deadlineAt: input.deadlineAt,
+          });
+          const decision = parseSegmentReview(raw);
+          if (decision?.decision === "done") return { action: "deliver" };
+          if (decision?.decision === "continue") return { action: "continue", next: decision.next };
+          if (decision?.decision === "blocked") return { action: "stop_blocked", needsUser: decision.needs_user };
+          return undefined;
+        },
+      });
+      await updateLedgerRequirements(latestAttachment);
+      return { ...selected, ledger };
+    }
     const selected = await runSelectorLoop({
     request: input.message,
     readOnly,
