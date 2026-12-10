@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { contentSha256 } from "../../orchestration/content-fingerprint";
@@ -37,6 +38,24 @@ function invalid(output: string) {
   return { ok: false, errorCode: "edit_precondition", output };
 }
 
+function pathInside(root: string, target: string): boolean {
+  const rel = process.platform === "win32"
+    ? relative(root.toLowerCase(), target.toLowerCase())
+    : relative(root, target);
+  return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Real path when the file exists. A junction or symlink that leaves the workspace is outside. */
+function realTargetOf(target: string): string | null {
+  try { return realpathSync(target); }
+  catch { return null; }
+}
+
+function staleMessage(path: string, sha8: string | null, min: number, max: number): string {
+  const now = sha8 ? ` (now ${sha8})` : "";
+  return `${path} changed since you read it${now}. Re-read lines ${min}-${max} and retry.`;
+}
+
 export function createEditLinesTool(input: EditLinesToolInput): HarnessMakerTool {
   return {
     definition: {
@@ -67,6 +86,16 @@ export function createEditLinesTool(input: EditLinesToolInput): HarnessMakerTool
       const insideRoot = relativeTarget !== "" && relativeTarget !== ".." &&
         !relativeTarget.startsWith(`..${sep}`) && !isAbsolute(relativeTarget);
       const displayPath = insideRoot ? relativeTarget.replace(/\\/g, "/") : target;
+      let realRoot = root;
+      try { realRoot = realpathSync(root); } catch { /* The workspace root is not on disk yet. */ }
+      const realTarget = realTargetOf(target);
+      const outside = !insideRoot || (realTarget !== null && !pathInside(realRoot, realTarget));
+      const approvalPath = outside && realTarget ? realTarget : displayPath;
+      const editedSpan = () => {
+        const min = Math.min(...edits.map(({ from }) => from));
+        const max = Math.max(...edits.map(({ to, from }) => to < from ? from : to));
+        return { min, max };
+      };
       let bytes: Buffer;
       try { bytes = await readFile(target); }
       catch (error) {
@@ -79,9 +108,8 @@ export function createEditLinesTool(input: EditLinesToolInput): HarnessMakerTool
       const newline = content.includes("\r\n") ? "\r\n" : "\n";
       const lines = lineCount(content);
       if (!oldSha256.startsWith(args.sha8.toLowerCase())) {
-        const min = Math.min(...edits.map(({ from }) => from));
-        const max = Math.max(...edits.map(({ to, from }) => to < from ? from : to));
-        return invalid(`${args.path} changed since you read it (now ${oldSha8}). Re-read lines ${min}-${max} and retry.`);
+        const { min, max } = editedSpan();
+        return invalid(staleMessage(args.path, outside ? null : oldSha8, min, max));
       }
 
       for (const edit of edits) {
@@ -121,10 +149,21 @@ export function createEditLinesTool(input: EditLinesToolInput): HarnessMakerTool
       input.signal.throwIfAborted();
       const approved = await input.ask({
         call_id: callId ?? crypto.randomUUID(), name: "edit_lines",
-        arguments: { path: displayPath, sha8: args.sha8, edits: args.edits }, policy_source: "harness_stage_edit",
+        arguments: { path: approvalPath, sha8: args.sha8, edits: args.edits }, policy_source: "harness_stage_edit",
       });
-      if (!approved) return { ok: false, errorCode: "approval_rejected", output: `Not edited: ${displayPath} was denied by the owner.` };
+      if (!approved) return { ok: false, errorCode: "approval_rejected", output: `Not edited: ${approvalPath} was denied by the owner.` };
       input.signal.throwIfAborted();
+      let fresh: Buffer;
+      try { fresh = await readFile(target); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return invalid(`File ${args.path} does not exist.`);
+        throw error;
+      }
+      if (contentSha256(fresh) !== oldSha256) {
+        const { min, max } = editedSpan();
+        const freshSha8 = outside ? null : contentSha256(fresh).slice(0, 8);
+        return invalid(staleMessage(args.path, freshSha8, min, max));
+      }
 
       const applied = [...edits].sort((a, b) => b.from - a.from || b.to - a.to);
       for (const edit of applied) {

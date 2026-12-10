@@ -4,6 +4,7 @@
  * rejection the owner can be re-prompted for.
  */
 
+import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ApprovalOutcome } from "../../approval-registry";
 import type { ContractCommand, SessionGrant } from "./types";
@@ -38,9 +39,13 @@ export function grantRequest(workspace: string, commands: ContractCommand[]): Ap
 function insideWorkspace(workspace: string, target: string): boolean {
   const resolvedWorkspace = resolve(workspace);
   const resolvedTarget = resolve(resolvedWorkspace, target);
+  let root = resolvedWorkspace;
+  let realTarget = resolvedTarget;
+  try { root = realpathSync(resolvedWorkspace); } catch { /* The workspace is not on disk yet. */ }
+  try { realTarget = realpathSync(resolvedTarget); } catch { /* A new file has no real path yet. */ }
   const rel = process.platform === "win32"
-    ? relative(resolvedWorkspace.toLowerCase(), resolvedTarget.toLowerCase())
-    : relative(resolvedWorkspace, resolvedTarget);
+    ? relative(root.toLowerCase(), realTarget.toLowerCase())
+    : relative(root, realTarget);
   if (!rel || isAbsolute(rel)) return false;
   return rel !== ".." && !rel.startsWith(`..${sep}`);
 }

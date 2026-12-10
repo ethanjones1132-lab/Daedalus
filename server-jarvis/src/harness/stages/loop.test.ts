@@ -117,6 +117,24 @@ test("planAtStart runs exactly one planner attachment", async () => {
   expect(ctx.getLedger().plan).toBe("Plan narrative");
 });
 
+test("an accepted ask reports the question once, as the outcome cause", async () => {
+  const ctx = setup({ decisions: [decision("ask", { ownerOnly: "fact", question: "Which port should the server use?" })] });
+  const result = await runStageLoop(ctx.input);
+  expect(result.text).toContain("Outcome: partial — Which port should the server use?");
+  expect(result.text.split("\n").filter((line) => line.startsWith("Left:"))).toEqual(["Left: c1 feature works"]);
+});
+
+test("a review send-back is reported and does not block a later deliver", async () => {
+  let reviews = 0;
+  const ctx = setup({ noCriteria: true, decisions: [decision("review"), decision("review")], review: async () => {
+    reviews += 1;
+    return reviews === 1 ? { action: "continue", next: "The click test only checks the button exists" } : { action: "deliver" };
+  } });
+  const result = await runStageLoop(ctx.input);
+  expect(result.subtype).toBe("success");
+  expect(result.text).toContain("Review flags: The click test only checks the button exists");
+});
+
 test("quality core is included only when enabled", async () => {
   const enabled = setup({ qualityCore: true, decisions: [decision("deliver_partial")] });
   const disabled = setup({ qualityCore: false, decisions: [decision("deliver_partial")] });

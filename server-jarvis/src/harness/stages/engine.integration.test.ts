@@ -154,3 +154,57 @@ test("a Trial 5-style fully passing ledger is reviewed and delivered on its firs
     await rm(`${dbPath}-shm`, { force: true }).catch(() => {});
   }
 });
+
+test("a passing browser probe clears browser criteria against the workspace content hash", async () => {
+  const root = await workspace();
+  const config = defaultConfig(root);
+  config.tools.enabled = true;
+  const dbPath = path.join(tmpdir(), `jarvis-stage-browser-${crypto.randomUUID()}.db`);
+  try {
+    await writeFile(path.join(root, "index.html"), "<!doctype html><title>Probe</title><button id=\"go\">Go</button>\n");
+    let requests = 0;
+    const pass = (verifierId: string, requirementIds: string[]) => ({
+      verifierId, requirementIds, inputFingerprint: "unused", outcome: "pass" as const, fresh: true, evidenceRef: "pass",
+    });
+    const result = await runChatHarnessSelector({
+      workspace: root, message: "Create a browser game with working controls", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal, flags: { stageEngine: true },
+      handoff: { workId: "browser-probe", objective: "Create a browser game", model: "fixture", startedAt: new Date().toISOString(), dbPath },
+      fetch: stageSelectorFetch,
+      browserVerifier: async () => ({
+        entry: pass("browser_entry", ["R-entry"]),
+        interaction: pass("browser_interaction", ["R-interaction"]),
+        layout: pass("browser_layout", ["R-layout"]),
+      }),
+      runMaker: async (maker) => {
+        const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true, stageTools: maker.stageTools,
+          extraTools: maker.extraTools, onAction: maker.onAction, alreadySeen: maker.alreadySeen,
+          runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
+        return runInklingMaker({ prompt: maker.briefValues?.task ?? "work", backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" },
+          round: maker.round, signal: maker.signal, tools, recordEvent: () => {}, onActivity: maker.onActivity,
+          stageFinish: maker.stageFinish, onAction: maker.onAction, alreadySeen: maker.alreadySeen,
+          request: async () => {
+            requests += 1;
+            const action = requests === 1
+              ? { action: "tool_call", tool: "run_check", arguments: { check: "browser" } }
+              : STAGE_REPLY("review");
+            return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(action) } }] });
+          } });
+      },
+      sensors: async () => ({ counter_vector: {}, sensors: [] }),
+    });
+    expect(result.subtype).toBe("success");
+    expect(result.text).toContain("- R-interaction passed");
+    expect(result.text).not.toContain("R-interaction open");
+    const states = Object.fromEntries((result.ledger?.requirements ?? []).map((item) => [item.id, item.state]));
+    expect(states["R-entry"]).toBe("verified");
+    expect(states["R-interaction"]).toBe("verified");
+    expect(states["R-layout"]).toBe("verified");
+    expect(states["R-deps"]).toBe("verified");
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await rm(dbPath, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+    await rm(`${dbPath}-wal`, { force: true }).catch(() => {});
+    await rm(`${dbPath}-shm`, { force: true }).catch(() => {});
+  }
+});

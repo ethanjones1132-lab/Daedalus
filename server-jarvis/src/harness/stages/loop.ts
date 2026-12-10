@@ -127,22 +127,22 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
           trace("deliver", [], { outcome: "partial", cause: decision.causeRef });
           return await finish("partial", decision.causeRef, true);
         }
-        case "ask": {
-          const report = await finish("partial", decision.question, true, "user_blocked");
-          return { ...report, text: `${report.text}\nLeft: ${decision.question}` };
-        }
+        case "ask":
+          return await finish("partial", decision.question, true, "user_blocked");
         case "review": {
           const card = stateCard("review");
           const result = await input.review(card);
           trace("review", [], result ?? { action: "continue" });
           if (!result || result.action === "continue") {
+            const note = result?.next?.trim() || "Review requested changes";
+            reviewFlags = [...reviewFlags, note];
             reviewSendBacks += 1;
             input.onState((ledger) => ({ ...ledger, reviewSendBacks }));
             if (reviewSendBacks >= 2) {
               trace("deliver", [], { outcome: "partial", cause: "review sent the work back twice" });
               return await finish("partial", "review sent the work back twice", true);
             }
-            lastRefusal = result?.next ?? "Review requested changes";
+            lastRefusal = note;
             continue;
           }
           if (result.action === "stop_blocked") {

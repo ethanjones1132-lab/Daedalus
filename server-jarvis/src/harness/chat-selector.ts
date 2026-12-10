@@ -20,7 +20,7 @@ import { runExperiment } from "./stages/experiment";
 import { libraryCheckIds, runConsumerCheck, runReadmeCheck } from "./stages/library-checks";
 import { createRunCheckTool } from "./stages/run-check-tool";
 import { createEditLinesTool } from "./stages/edit-lines-tool";
-import { addRecord, recordDecision, remapSeenAfterEdit, toStageLedger } from "./stages/ledger";
+import { addRecord, criterionStatus, recordDecision, remapSeenAfterEdit, toStageLedger } from "./stages/ledger";
 import { runStageLoop } from "./stages/loop";
 import { recordStageTrace } from "./stages/traces";
 import { workspaceContentHash } from "./stages/workspace-hash";
@@ -257,6 +257,9 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         root: input.workspace, commands: () => ledger.commands ?? commands, packageJson, grant: stageGrant, ask: stageAsk,
         run: (command, signal) => runExperiment({ root: input.workspace, command, signal, contentHash }),
         runBrowser: async (signal): Promise<RecordDraft> => {
+          // Attribute the probe to the workspace it started from. The browser
+          // fingerprint is a different hash and cannot satisfy a criterion.
+          const probedHash = await contentHash();
           const browserFilesNow = browserFiles?.() ?? [];
           const fingerprint = fingerprintTextFiles(browserFilesNow);
           const runtime = await (input.browserVerifier ?? runBrowserInteractionVerifier)({
@@ -264,7 +267,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             stage: { maxMs: STAGE_BROWSER_MAX_MS, screenshotDir: path.join(path.dirname(input.handoff?.dbPath ?? serverStateDbPath()), "probe-shots", ledger.workId) },
           });
           const passed = runtime.entry.outcome === "pass" && runtime.interaction.outcome === "pass" && runtime.layout.outcome === "pass";
-          return { kind: "browser", checkId: "browser", label: "browser probe", contentHash: fingerprint,
+          return { kind: "browser", checkId: "browser", label: "browser probe", contentHash: probedHash,
             outcome: passed ? "pass" : runtime.entry.outcome === "fail" || runtime.interaction.outcome === "fail" ? "fail" : "missing",
             exitCode: passed ? 0 : 1, durationMs: runtime.timings?.total ?? 0, errors: [], errorsOmitted: 0,
             tail: [runtime.entry.evidenceRef, runtime.interaction.evidenceRef, runtime.layout.evidenceRef].join("\n"),
@@ -368,7 +371,23 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           return undefined;
         },
       });
-      await updateLedgerRequirements(latestAttachment);
+      const hash = await contentHash();
+      const succeeded = selected.subtype === "success";
+      if (contract) {
+        ledger = setRequirements(ledger, contract.requirements.map((requirement) => {
+          const criterion = (ledger.criteria ?? []).find((item) => item.id === requirement.id);
+          const status = criterion ? criterionStatus(ledger, criterion, hash) : undefined;
+          const state = status?.status === "passed" || (succeeded && status?.status === "judged_at_review")
+            ? "verified"
+            : status?.status === "failed" ? "blocked" : "open";
+          return {
+            id: requirement.id,
+            text: requirement.text?.trim() ? requirement.text : requirement.id,
+            state,
+            evidence: status?.record ? `${status.record.id} ${status.record.outcome}` : null,
+          };
+        }));
+      }
       return { ...selected, ledger };
     }
     const selected = await runSelectorLoop({

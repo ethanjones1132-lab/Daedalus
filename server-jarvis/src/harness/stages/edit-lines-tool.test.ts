@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { contentSha256 } from "../../orchestration/content-fingerprint";
@@ -140,4 +141,63 @@ test("uses canonical workspace-relative paths for seen ranges and edit events", 
     expect(editedPaths).toEqual(["src/a.ts", "src/a.ts", "src/a.ts"]);
     expect(asks.map((request) => (request as { arguments: { path: string } }).arguments.path)).toEqual(["src/a.ts", "src/a.ts", "src/a.ts"]);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("a wrong sha8 outside the workspace does not reveal the file hash or ask", async () => {
+  const source = "one\ntwo\nthree";
+  const f = await fixture(source);
+  const outsideDir = await mkdtemp(join(tmpdir(), "jarvis outside hash "));
+  const outside = join(outsideDir, "external.txt");
+  await writeFile(outside, source);
+  try {
+    const { tool, asks } = setup(f.root);
+    const result = await tool.execute({ path: outside, sha8: "00000000", edits: [{ from: 1, to: 1, replacement: "x" }] });
+    expect(result).toMatchObject({ ok: false, errorCode: "edit_precondition" });
+    expect(result.output).not.toContain(contentSha256(source).slice(0, 8));
+    expect(asks).toHaveLength(0);
+    expect(await readFile(outside, "utf8")).toBe(source);
+  } finally {
+    await f.cleanup();
+    await rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("an edit approved after the file changed is not applied", async () => {
+  const source = "one\ntwo\nthree";
+  const f = await fixture(source);
+  try {
+    const { tool } = setup(f.root, {
+      ask: async () => {
+        await writeFile(f.path, "external\n");
+        return true;
+      },
+    });
+    const result = await tool.execute({
+      path: "file.txt", sha8: contentSha256(source).slice(0, 8), edits: [{ from: 1, to: 1, replacement: "agent" }],
+    });
+    expect(result).toMatchObject({ ok: false, errorCode: "edit_precondition" });
+    expect(result.output).toContain(`(now ${contentSha256("external\n").slice(0, 8)})`);
+    expect(await readFile(f.path, "utf8")).toBe("external\n");
+  } finally { await f.cleanup(); }
+});
+
+test("a directory junction to outside the workspace is approved at its real path", async () => {
+  const root = await mkdtemp(join(tmpdir(), "jarvis junction edit "));
+  const outsideDir = await mkdtemp(join(tmpdir(), "jarvis junction target "));
+  const outside = join(outsideDir, "secret.txt");
+  await writeFile(outside, "secret\n");
+  try {
+    await symlink(outsideDir, join(root, "link"), "junction");
+    const { tool, asks } = setup(root);
+    const result = await tool.execute({
+      path: "link/secret.txt", sha8: contentSha256("secret\n").slice(0, 8), edits: [{ from: 1, to: 1, replacement: "edited" }],
+    });
+    expect(result.ok).toBe(true);
+    expect(asks).toHaveLength(1);
+    expect((asks[0] as { arguments: { path: string } }).arguments.path).toBe(realpathSync(outside));
+    expect(await readFile(outside, "utf8")).toBe("edited\n");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
+  }
 });

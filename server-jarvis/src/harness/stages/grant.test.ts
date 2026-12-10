@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ApprovalOutcome } from "../../approval-registry";
@@ -188,4 +189,24 @@ test("grantRequest lists the command labels and edits_inside_workspace: true", (
   expect(req.arguments.workspace).toBe(ROOT);
   expect(req.arguments.commands).toEqual(["python -m unittest discover", "bun test"]);
   expect(req.arguments.edits_inside_workspace).toBe(true);
+});
+
+test("a directory junction inside the workspace that points outside still asks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "jarvis grant junction "));
+  const outsideDir = await mkdtemp(join(tmpdir(), "jarvis grant outside "));
+  await writeFile(join(outsideDir, "secret.txt"), "secret");
+  try {
+    await symlink(outsideDir, join(root, "link"), "junction");
+    const { calls, ask } = fakeAsk();
+    const decide = createGrantedApproval({
+      workspace: root,
+      grant: () => ({ workspace: root, edits: true, commandIds: [], grantedAt: "now" }),
+      ask,
+    });
+    await expect(decide(request("edit_lines", { path: "link/secret.txt" }))).resolves.toBe(true);
+    expect(calls).toHaveLength(1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
+  }
 });
