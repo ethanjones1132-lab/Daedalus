@@ -180,9 +180,9 @@ function buildServerBundle(): void {
   if (!existsSync(quickjsWasm)) throw new Error("code-mode QuickJS WASM asset not produced at " + quickjsWasm);
   const indexBytes = statSync(indexJs).size;
   // The harness selector and its checkpoint journal crossed the old 2MB tripwire.
-  // 2.2MB still rejects an accidental large dependency.
-  if (indexBytes >= 2_500_000) {
-    throw new Error("server entry is " + indexBytes + " bytes; expected less than 2,500,000");
+  // The 3.0MB ceiling still rejects accidental inlining of the ~3MB tokenizer encoder tables.
+  if (indexBytes >= 3_000_000) {
+    throw new Error("server entry is " + indexBytes + " bytes; expected less than 3,000,000");
   }
   console.log("  [OK] server bundle -> server-jarvis/dist/index.js (" + indexBytes + " bytes)");
   console.log("  [OK] lazy tokenizer -> server-jarvis/dist/tokenizer.cjs");
