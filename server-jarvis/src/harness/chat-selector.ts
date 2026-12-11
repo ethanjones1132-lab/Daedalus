@@ -362,7 +362,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           return { harnessId, run_id: evidence.run_id, stop_reason: evidence.stop_reason, rounds: evidence.rounds,
             narrative: evidence.narrative, decision: evidence.decision, written_paths: evidence.written_paths ?? [] };
         },
-        review: async (card) => {
+        review: async (card, _standards) => {
           const raw = await requestSegmentReview({
             url: choiceUrl(input.baseUrl), model: input.model, card,
             gate: "Every stage criterion has a passing runtime record on the current workspace content.",

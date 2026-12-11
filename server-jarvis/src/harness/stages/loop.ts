@@ -3,15 +3,15 @@ import { renderStateCard, setPlan, type StateCardBudget, type WorkLedger } from 
 import { passingCount, recordDecision } from "./ledger";
 import { evaluateMove, normalizeCauseRef } from "./decide";
 import { renderStageReport } from "./deliver";
-import type { StageDecision, StageName } from "./types";
-import { QUALITY_CORE } from "./quality";
+import type { StageDecision, StageName, TaskKind } from "./types";
+import { qualityFor } from "./quality";
 
 export interface StageLoopInput {
   request: string; signal: AbortSignal; deadlineAt: number; liveDeadlineAt?: () => number; now?: () => number;
   ledger: () => WorkLedger; onState(update: (ledger: WorkLedger) => WorkLedger): void;
   contentHash: () => Promise<string>; gaps: readonly string[];
   runAttachment(harnessId: "planner" | "worker", brief: string): Promise<AttachmentEvidence>;
-  review(card: string): Promise<{ action: "deliver" | "continue" | "stop_blocked"; next?: string; needsUser?: string } | undefined>;
+  review(card: string, standards: string): Promise<{ action: "deliver" | "continue" | "stop_blocked"; next?: string; needsUser?: string } | undefined>;
   trace(stage: StageName, inputRefs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number }): void;
   planAtStart: boolean;
   qualityCore: boolean;
@@ -40,6 +40,7 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
   let changedFiles: string[] = [];
   let reviewFlags: string[] = [];
   let currentHash = "";
+  let previousWorkerKind: TaskKind | undefined;
   const deadline = () => {
     const live = input.liveDeadlineAt?.();
     return typeof live === "number" && Number.isFinite(live) ? live : input.deadlineAt;
@@ -57,10 +58,20 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
     const budget: StateCardBudget = { segmentsLeft: 1, segmentMsLeft: remaining, sessionMsLeft: remaining, attachmentsLeft: MAX_ATTACHMENTS - attachments };
     return renderStateCard(input.ledger(), { audience, budget });
   };
-  const attach = async (harnessId: "planner" | "worker", firstLine = ""): Promise<AttachmentEvidence | null> => {
+  const attach = async (harnessId: "planner" | "worker", firstLine = ""): Promise<{ evidence: AttachmentEvidence; quality: string[] } | null> => {
     if (input.signal.aborted || now() >= deadline()) return null;
     if (attachments >= MAX_ATTACHMENTS || deadline() - now() < MIN_ATTACHMENT_MS) return null;
     const ledger = input.ledger();
+    const kind = ledger.taskKind ?? "change";
+    if (harnessId === "worker") {
+      if (previousWorkerKind !== undefined && previousWorkerKind !== kind) {
+        trace("decide", [], { taskKind: { from: previousWorkerKind, to: kind } });
+      }
+      previousWorkerKind = kind;
+    }
+    const quality = input.qualityCore
+      ? qualityFor(harnessId === "worker" ? "worker" : "planner", kind)
+      : { text: "", pages: [] as string[] };
     const criteria = (ledger.criteria ?? []).map((criterion) => {
       const method = criterion.method.kind === "command" ? `command:${criterion.method.commandId}` : criterion.method.kind;
       return `${criterion.id} · ${method} · ${criterion.text}`;
@@ -70,27 +81,28 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
       criteria.length > 0 ? `Criteria (id · method · text):\n${criteria.join("\n")}` : "Criteria: none",
       commands.length > 0 ? `Contract commands:\n${commands.join("\n")}` : "Contract commands: none",
     ].join("\n");
-    const brief = [firstLine, harnessId === "worker" && input.qualityCore ? QUALITY_CORE : "", STAGE_WORKER_GUIDE,
+    const brief = [firstLine, quality.text, STAGE_WORKER_GUIDE,
       contract, stateCard("maker"), `Request: ${input.request}`].filter(Boolean).join("\n\n");
     const evidence = await input.runAttachment(harnessId, brief);
     attachments += 1;
     if (evidence.written_paths) changedFiles = [...new Set([...changedFiles, ...evidence.written_paths])];
     if (harnessId === "planner" && evidence.narrative?.trim()) input.onState((current) => setPlan(current, evidence.narrative!.trim()));
-    trace("build", evidence.written_paths ?? [], evidence);
-    return evidence;
+    trace("build", evidence.written_paths ?? [], { ...evidence, quality: quality.pages });
+    return { evidence, quality: quality.pages };
   };
 
   try {
     if (input.planAtStart) {
       const plan = await attach("planner");
       if (!plan) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
-      trace("plan", [], { narrative: plan.narrative ?? "" });
+      trace("plan", [], { narrative: plan.evidence.narrative ?? "", quality: plan.quality });
     }
     while (attachments < MAX_ATTACHMENTS) {
       if (input.signal.aborted) return await finish("partial", "The turn was cancelled.", false, "cancelled");
       if (now() >= deadline() || deadline() - now() < MIN_ATTACHMENT_MS) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
-      const evidence = await attach("worker", lastRefusal ? `Your last move was refused: ${lastRefusal}` : "");
-      if (!evidence) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
+      const attached = await attach("worker", lastRefusal ? `Your last move was refused: ${lastRefusal}` : "");
+      if (!attached) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
+      const evidence = attached.evidence;
       const proposed = evidence.decision ?? {
         move: "next_step", reason: "Continue work", causeRef: "", question: "", ownerOnly: "none", summary: "", howToUse: "",
       } satisfies StageDecision;
@@ -122,7 +134,7 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
           input.onState((ledger) => ({ ...ledger, replans }));
           const plan = await attach("planner");
           if (!plan) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
-          trace("plan", [], { narrative: plan.narrative ?? "" });
+          trace("plan", [], { narrative: plan.evidence.narrative ?? "", quality: plan.quality });
           continue;
         }
         case "deliver_partial": {
@@ -133,8 +145,11 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
           return await finish("partial", decision.question, true, "user_blocked");
         case "review": {
           const card = stateCard("review");
-          const result = await input.review(card);
-          trace("review", [], result ?? { action: "continue" });
+          const reviewQuality = input.qualityCore
+            ? qualityFor("review", input.ledger().taskKind ?? "change")
+            : { text: "", pages: [] as string[] };
+          const result = await input.review(card, reviewQuality.text);
+          trace("review", [], { ...(result ?? { action: "continue" }), quality: reviewQuality.pages });
           if (!result || result.action === "continue") {
             const note = result?.next?.trim() || "Review requested changes";
             reviewFlags = [...reviewFlags, note];

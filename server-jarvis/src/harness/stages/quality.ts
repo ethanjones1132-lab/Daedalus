@@ -51,5 +51,3 @@ export function qualityFor(site: QualitySite, kind: TaskKind): { text: string; p
   };
 }
 
-// Kept as an alias until Task 3 removes its last use.
-export const QUALITY_CORE = TASK_PAGES.build;

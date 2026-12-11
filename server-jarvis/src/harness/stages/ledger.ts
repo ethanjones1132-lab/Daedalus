@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { boundaryLabel, type SeenRange, type WorkLedger } from "../work-ledger";
+import { upgradedTaskKind } from "./task-kind";
 import type {
   ContractCommand,
   Criterion,
@@ -72,10 +73,15 @@ export function addRecord(
     boundary: boundaryLabel(ledger),
     criterionIds,
   };
-  return {
-    ledger: { ...ledger, records: [...previous.map(cloneRecord), cloneRecord(record)].slice(-RECORD_CAP) },
-    record,
+  const nextLedger: WorkLedger = {
+    ...ledger,
+    records: [...previous.map(cloneRecord), cloneRecord(record)].slice(-RECORD_CAP),
   };
+  if (previous.length === 0) {
+    const upgraded = upgradedTaskKind(nextLedger);
+    if (upgraded) nextLedger.taskKind = upgraded;
+  }
+  return { ledger: nextLedger, record };
 }
 
 export function criterionStatus(
