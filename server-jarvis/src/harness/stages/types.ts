@@ -2,6 +2,8 @@ import type { LocatedError } from "../locate-errors";
 
 export type StageName = "frame" | "survey" | "plan" | "build" | "experiment" | "analyze" | "decide" | "review" | "deliver";
 
+export type TaskKind = "build" | "fix" | "change" | "review" | "answer";
+
 export type ObservationMethod =
   | { kind: "command"; commandId: string }
   | { kind: "browser_probe" }

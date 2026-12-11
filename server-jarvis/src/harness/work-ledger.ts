@@ -3,7 +3,7 @@ import { applyReport, type Deliverable } from "./selector-gate";
 import type { ReceiptOutcome, RequirementState } from "./selector-contract";
 import type { HelperSummary } from "../code-mode/helper-types";
 import { outlineFile, type OutlineEntry } from "./file-outline";
-import type { ContractCommand, Criterion, DecisionEntry, ExperimentRecord, SessionGrant, StageName } from "./stages/types";
+import type { ContractCommand, Criterion, DecisionEntry, ExperimentRecord, SessionGrant, StageName, TaskKind } from "./stages/types";
 
 export interface SeenRange {
   from: number;
@@ -77,6 +77,7 @@ export interface WorkLedger {
   engine?: "selector" | "stage";
   stage?: StageName;
   criteria?: Criterion[];
+  taskKind?: TaskKind;
   commands?: ContractCommand[];
   records?: ExperimentRecord[];
   decisions?: DecisionEntry[];
