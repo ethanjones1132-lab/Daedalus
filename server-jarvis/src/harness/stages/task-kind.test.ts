@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createLedger, type LedgerFile, type WorkLedger } from "../work-ledger";
-import { classifyTaskKind, upgradedTaskKind } from "./task-kind";
+import { classifyTaskKind, isFeatureRequest, meaningfulFileCount, upgradedTaskKind } from "./task-kind";
 import type { ExperimentRecord } from "./types";
 
 function classify(input: {
@@ -21,8 +21,8 @@ function classify(input: {
   });
 }
 
-function baseLedger(): WorkLedger {
-  return createLedger({ workId: "work-1", sessionId: "session-1", objective: "Ship the parser", workspace: "C:/repo" });
+function baseLedger(objective = "Ship the parser"): WorkLedger {
+  return createLedger({ workId: "work-1", sessionId: "session-1", objective, workspace: "C:/repo" });
 }
 
 function record(overrides: Partial<ExperimentRecord> = {}): ExperimentRecord {
@@ -71,7 +71,7 @@ test("a request naming a bug in an existing workspace is a fix", () => {
 });
 
 test("a seeded failing check makes a fix", () => {
-  expect(classify({ message: "Make the tests pass", fileCount: 2, seededFailingCheck: true })).toBe("fix");
+  expect(classify({ message: "Get the tests passing", fileCount: 2, seededFailingCheck: true })).toBe("fix");
 });
 
 test("anything else on an existing workspace is a change", () => {
@@ -88,10 +88,88 @@ test("errors in plural is not a defect word", () => {
   expect(classify({ message: "Show clear errors when input is bad", fileCount: 2 })).toBe("change");
 });
 
+test("requests describing something actually broken are fixes", () => {
+  const messages = [
+    "Fix the failing test in the parser",
+    "The app crashes when I click save",
+    "There is a bug in the cart total",
+    "I get an error when saving the form",
+    "It throws an error on empty input",
+    "The build is broken",
+    "Fix the wrong total on the invoice",
+  ];
+  for (const message of messages) {
+    expect(classify({ message, fileCount: 3 })).toBe("fix");
+  }
+});
+
+test("feature requests are changes even when they name errors or bugs", () => {
+  const messages = [
+    "Add error handling to the upload form",
+    "Make the error messages clearer",
+    "Add a bug report form",
+    "Show an error page for 404s",
+    "Please add a pause screen",
+    "Can you implement dark mode",
+    "Update the cart total to include tax",
+  ];
+  for (const message of messages) {
+    expect(classify({ message, fileCount: 3 })).toBe("change");
+  }
+});
+
+test("a feature opener that also says fix is a fix", () => {
+  expect(classify({ message: "Add error handling and fix the upload crash", fileCount: 3 })).toBe("fix");
+});
+
+test("a feature opener overrides a seeded failing check, a non-opener does not", () => {
+  expect(classify({ message: "Make the cart total include tax", fileCount: 3, seededFailingCheck: true })).toBe("change");
+  expect(classify({ message: "Update the report layout", fileCount: 3, seededFailingCheck: true })).toBe("fix");
+});
+
+test("an empty workspace build mentioning errors is still a build", () => {
+  expect(classify({ message: "Build a snake game with error handling", fileCount: 0 })).toBe("build");
+});
+
+test("feature requests are recognised after politeness and as whole words", () => {
+  expect(isFeatureRequest("Please add a pause screen")).toBe(true);
+  expect(isFeatureRequest("Can you implement dark mode")).toBe(true);
+  expect(isFeatureRequest("Let's add a pause screen")).toBe(true);
+  expect(isFeatureRequest("Wire up the cart")).toBe(true);
+  expect(isFeatureRequest("Address the error handling")).toBe(false);
+  expect(isFeatureRequest("Update the cart total to include tax")).toBe(false);
+});
+
+test("meaningfulFileCount ignores scaffold files", () => {
+  expect(meaningfulFileCount([".gitignore", "README.md"])).toBe(0);
+  expect(meaningfulFileCount(["src/app.ts", "README.md"])).toBe(1);
+  expect(meaningfulFileCount([".github/ci.yml", "LICENSE", "notes.txt"])).toBe(1);
+  expect(meaningfulFileCount(["docs/readme.rst"])).toBe(0);
+  expect(meaningfulFileCount([])).toBe(0);
+});
+
 test("upgrade: change becomes fix when the first record fails before any write", () => {
   const ledger: WorkLedger = { ...baseLedger(), taskKind: "change", records: [record({ outcome: "fail" })], files: [file()] };
 
   expect(upgradedTaskKind(ledger)).toBe("fix");
+});
+
+test("upgrade: timeout, error, browser and feature objectives stay change", () => {
+  const timeout: WorkLedger = { ...baseLedger(), taskKind: "change", records: [record({ outcome: "timeout" })], files: [file()] };
+  const error: WorkLedger = { ...baseLedger(), taskKind: "change", records: [record({ outcome: "error" })], files: [file()] };
+  const browser: WorkLedger = { ...baseLedger(), taskKind: "change", records: [record({ kind: "browser", outcome: "fail" })], files: [file()] };
+  const feature: WorkLedger = {
+    ...baseLedger("Add a pause screen"), taskKind: "change", records: [record({ outcome: "fail" })], files: [file()],
+  };
+  const update: WorkLedger = {
+    ...baseLedger("Update the cart total"), taskKind: "change", records: [record({ outcome: "fail" })], files: [file()],
+  };
+
+  expect(upgradedTaskKind(timeout)).toBeUndefined();
+  expect(upgradedTaskKind(error)).toBeUndefined();
+  expect(upgradedTaskKind(browser)).toBeUndefined();
+  expect(upgradedTaskKind(feature)).toBeUndefined();
+  expect(upgradedTaskKind(update)).toBe("fix");
 });
 
 test("upgrade never fires after a write, or from build or fix", () => {

@@ -39,7 +39,7 @@ function setup(options: {
   taskKind?: TaskKind;
   onAttachment?: (index: number, onState: StageLoopInput["onState"]) => void;
 } = {}) {
-  let ledger: WorkLedger = { ...createLedger({ workId: "work", sessionId: "session", objective: "Build it", workspace: "" }),
+  let ledger: WorkLedger = { ...createLedger({ workId: "work", sessionId: "session", objective: "Update the cart total", workspace: "" }),
     version: 3, engine: "stage", criteria: options.noCriteria ? [] : [criterion], commands: [], records: [], decisions: [],
     taskKind: options.taskKind,
     replans: options.replans ?? 0, reviewSendBacks: options.reviewSendBacks ?? 0 };

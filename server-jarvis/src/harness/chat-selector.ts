@@ -22,7 +22,7 @@ import { createRunCheckTool } from "./stages/run-check-tool";
 import { createEditLinesTool } from "./stages/edit-lines-tool";
 import { addRecord, criterionStatus, recordDecision, remapSeenAfterEdit, toStageLedger } from "./stages/ledger";
 import { runStageLoop } from "./stages/loop";
-import { classifyTaskKind } from "./stages/task-kind";
+import { classifyTaskKind, meaningfulFileCount } from "./stages/task-kind";
 import { recordStageTrace } from "./stages/traces";
 import { workspaceContentHash } from "./stages/workspace-hash";
 import { seenRangesCover } from "./stages/seen-ranges";
@@ -97,7 +97,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
   const readOnly = input.readOnly ?? isReadOnlyTurn(input.message);
   const files = input.files ?? diskFiles(input.workspace);
   const plan = buildCheckPlan(input.workspace, input.message, files, readOnly, audit, { quickFixes: flags.quickFixes });
-  const newWorkspaceBuild = !readOnly && !audit && !isPlanningRequest(input.message) && isArtifactRequest(input.message) && files.files().length === 0;
+  const newWorkspaceBuild = !readOnly && !audit && !isPlanningRequest(input.message) && isArtifactRequest(input.message) && meaningfulFileCount(files.files()) === 0;
   let startWithWorker = newWorkspaceBuild;
   const checkAudit = audit && plan.manifest.sensors.length > 0;
   const browserChecks = new Map<string, string>();
@@ -234,11 +234,11 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       if (!ledger.taskKind) {
         ledger = { ...ledger, taskKind: classifyTaskKind({
           message: input.message,
-          fileCount: files.files().length,
+          fileCount: meaningfulFileCount(files.files()),
           readOnly,
           audit,
           question: /\?\s*$/.test(input.message.trim()),
-          seededFailingCheck: (ledger.records ?? []).some((r) => r.outcome === "fail" || r.outcome === "error"),
+          seededFailingCheck: (ledger.records ?? []).some((r) => r.outcome === "fail"),
         }) };
       }
       trace("frame", [], { request: input.message, taskKind: ledger.taskKind });

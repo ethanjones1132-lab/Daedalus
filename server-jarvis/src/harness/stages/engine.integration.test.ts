@@ -334,6 +334,22 @@ test("a stage run records the session's task kind and sends the fix page", async
   }
 });
 
+test("a workspace with only scaffold files classifies a new game as a build", async () => {
+  const run = await capturedStageRun({
+    workId: "scaffold-build",
+    message: "Build a snake game",
+    files: { "README.md": "# Snake\n", ".gitignore": "node_modules/\n" },
+  });
+  try {
+    expect(run.briefs.length).toBeGreaterThan(0);
+    expect(run.result.ledger?.taskKind).toBe("build");
+    const frame = listStageTraces("scaffold-build", run.dbPath).find((row) => row.stage === "frame");
+    expect(frame?.output).toMatchObject({ request: "Build a snake game", taskKind: "build" });
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
 test("a resumed ledger keeps its recorded task kind; a v2 ledger without one is classified", async () => {
   const resumed = await capturedStageRun({
     workId: "resumed-build",
