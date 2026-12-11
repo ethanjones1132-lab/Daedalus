@@ -9,7 +9,7 @@ const FIX_WORD = /\b(fix|fixes|fixing|repair)\b/i;
 const POLITENESS =
   /^(?:please|can you|could you|i want you to|let'?s|lets|we need to|i['’]d like you to|i would like you to)\b[\s,]*/i;
 const FEATURE_VERB =
-  /^(?:wire\s+up|add|create|implement|support|build|make|introduce|enable|allow|show|include|write|let)\b/i;
+  /^(?:wire\s+up|add|create|implement|support|build|introduce|enable|allow|show|include|write|let)\b/i;
 const SCAFFOLD_BASENAMES = new Set([
   "readme",
   "license",

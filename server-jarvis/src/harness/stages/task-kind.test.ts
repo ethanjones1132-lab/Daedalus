@@ -123,7 +123,8 @@ test("a feature opener that also says fix is a fix", () => {
 });
 
 test("a feature opener overrides a seeded failing check, a non-opener does not", () => {
-  expect(classify({ message: "Make the cart total include tax", fileCount: 3, seededFailingCheck: true })).toBe("change");
+  expect(classify({ message: "Add tax to the cart total", fileCount: 3, seededFailingCheck: true })).toBe("change");
+  expect(classify({ message: "Make the tests pass", fileCount: 2, seededFailingCheck: true })).toBe("fix");
   expect(classify({ message: "Update the report layout", fileCount: 3, seededFailingCheck: true })).toBe("fix");
 });
 
