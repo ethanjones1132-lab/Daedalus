@@ -23,11 +23,13 @@ import { saveLedger as saveLedgerRecord } from "../../src/harness/selector-check
 import { createLedger, type WorkLedger } from "../../src/harness/work-ledger";
 import { detectContractCommands } from "../../src/harness/stages/commands";
 import { grantRequest } from "../../src/harness/stages/grant";
+import { segmentNewlyPassing } from "../../src/harness/stages/decide";
+import { workspaceContentHash } from "../../src/harness/stages/workspace-hash";
 import { HarnessStore } from "../../src/harness/store";
 import { runWorkSession, type WorkSessionResult } from "../../src/harness/work-session";
 import type { StageMove } from "../../src/harness/stages/types";
 import { assertMakerStateCard, makerRequestMessages } from "./maker-state-card-check";
-import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
+import { completeSeedLedger, deliveredReport, loadProbes, stageDecisionCause, probeApprovesCheck, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
 
 interface Options {
   dir: string;
@@ -433,8 +435,16 @@ async function runOne(input: {
     let selected: WorkSessionResult = { kind: "direct" };
     let resultError: string | undefined;
     try {
+      let segmentStartHash = "";
       selected = await runWorkSession({
         ledger,
+        // Same as the app (index.ts): a stage run's final result ends the session on
+        // its own terms, and progress is judged from the segment's starting content.
+        engine: stageEngine ? "stage" : "selector",
+        ...(stageEngine ? { stageProgress: async (before: WorkLedger, after: WorkLedger) => {
+          const end = await workspaceContentHash(workspace);
+          return segmentNewlyPassing(before, after, { start: segmentStartHash || end, end });
+        } } : {}),
         resumed: false,
         limits: { maxWallMs: spec.budget.wallMs, segmentMs: spec.budget.wallMs, maxSegments: 1, noProgressSegments: 1, maxTokens: null },
         signal: controller.signal,
@@ -444,6 +454,7 @@ async function runOne(input: {
         },
         ...(quickFixes ? { approvalWaitMs: () => approvalWaitMs } : {}),
         runSegment: async ({ ledger: segmentLedger, segment, deadlineAt, signal, allowAnswer, cardBudget, sessionDeadlineAt }) => {
+          if (stageEngine) segmentStartHash = await workspaceContentHash(workspace);
           const result = await runChatHarnessSelector({
             workspace,
             message: spec.request,
@@ -534,7 +545,8 @@ async function runOne(input: {
       independentCheck = checkPassed ? "pass" : "fail";
     } else {
       const endedAsExpected = spec.expect?.endedBy?.includes(endedBy) ?? false;
-      const validCause = Boolean(finalLedger.refusal?.trim() || finalLedger.blockers.some((blocker) => blocker.detail.trim()));
+      const validCause = Boolean(finalLedger.refusal?.trim() || finalLedger.blockers.some((blocker) => blocker.detail.trim()))
+        || stageDecisionCause(finalLedger);
       const refusedMoves = (finalLedger.decisions ?? []).filter((decision) => !decision.accepted && decision.refusal);
       const repeatedRefusedMove = refusedMoves.some((decision, index) => refusedMoves.slice(0, index).some((previous) => previous.move === decision.move));
       const causeOk = !spec.expect?.validCause || validCause;
@@ -578,6 +590,10 @@ async function runOne(input: {
       await mkdir(kept, { recursive: true });
       await cp(workspace, path.join(kept, "workspace"), { recursive: true });
       await writeFile(path.join(kept, "report.txt"), finalText);
+      // The journal holds the stage traces, decisions and maker activity for diagnosis.
+      for (const suffix of ["", "-wal", "-shm"]) {
+        await cp(`${journalDb}${suffix}`, path.join(kept, `journal.db${suffix}`)).catch(() => {});
+      }
     }
     await writeFile(
       path.join(options.out, `${spec.id}-${arm}-${repeat}.json`),

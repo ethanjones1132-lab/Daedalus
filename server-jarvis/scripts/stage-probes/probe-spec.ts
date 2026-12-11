@@ -69,6 +69,16 @@ export function probeApprovesCheck(check: string): boolean {
 }
 
 /**
+ * The stage engine's recorded cause for stopping short: its last decision is an
+ * accepted deliver_partial or ask that names a cause (Decide already checked the
+ * reference exists). The selector records the same thing as a refusal or blocker.
+ */
+export function stageDecisionCause(ledger: WorkLedger): boolean {
+  const last = (ledger.decisions ?? []).at(-1);
+  return Boolean(last && last.accepted && (last.move === "deliver_partial" || last.move === "ask") && last.causeRef.trim());
+}
+
+/**
  * A final report that says the work was delivered, in either engine's words:
  * the selector's `Done D1:` / `Delivered`, or the stage report's `Outcome: done`.
  */

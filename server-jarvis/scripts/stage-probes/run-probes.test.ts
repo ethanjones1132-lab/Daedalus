@@ -4,7 +4,7 @@ import path from "node:path";
 import { createLedger, renderStateCard } from "../../src/harness/work-ledger";
 import { assertMakerStateCard, MAKER_STATE_CARD_LINE, makerRequestMessages } from "./maker-state-card-check";
 import type { WorkLedger } from "../../src/harness/work-ledger";
-import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck } from "./probe-spec";
+import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck, stageDecisionCause } from "./probe-spec";
 
 const serverRoot = path.resolve(import.meta.dir, "../..");
 
@@ -148,6 +148,17 @@ test("a hand-written seed ledger that names only ids and outcomes is completed",
   expect(ledger.checks[0]).toMatchObject({ excerpt: "", fingerprint: null, boundary: "" });
   expect(ledger.criteria?.[0]?.text).toBe("C-test");
   expect(ledger.records?.[0]).toMatchObject({ errors: [], errorsOmitted: 0, tail: "", criterionIds: [], outcome: "pass" });
+});
+
+test("an accepted stage deliver_partial with a cause counts as a recorded cause", () => {
+  const base = createLedger({ workId: "w", sessionId: "s", objective: "o", workspace: "/w" });
+  const entry = { move: "deliver_partial" as const, reason: "", causeRef: "X9", question: "", ownerOnly: "none" as const,
+    summary: "", howToUse: "", accepted: true, refusal: null, recordCount: 1, passingCount: 0 };
+  expect(stageDecisionCause({ ...base, decisions: [entry] })).toBe(true);
+  expect(stageDecisionCause({ ...base, decisions: [{ ...entry, accepted: false, refusal: "no cause" }] })).toBe(false);
+  expect(stageDecisionCause({ ...base, decisions: [{ ...entry, move: "next_step" }] })).toBe(false);
+  expect(stageDecisionCause({ ...base, decisions: [{ ...entry, causeRef: " " }] })).toBe(false);
+  expect(stageDecisionCause(base)).toBe(false);
 });
 
 test("a delivered report is recognised in either engine's words", () => {
