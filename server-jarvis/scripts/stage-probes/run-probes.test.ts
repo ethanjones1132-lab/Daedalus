@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createLedger, renderStateCard } from "../../src/harness/work-ledger";
 import { assertMakerStateCard, MAKER_STATE_CARD_LINE, makerRequestMessages } from "./maker-state-card-check";
+import { readTextWorkspace } from "./run-probes";
 import type { WorkLedger } from "../../src/harness/work-ledger";
 import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck, stageDecisionCause, workspaceDelta } from "./probe-spec";
 
@@ -25,10 +26,33 @@ test("unchanged files are not listed", () => {
   expect(workspaceDelta(files, new Map(files))).toEqual({ added: 0, removed: 0, changedFiles: [] });
 });
 
-test("a deleted file counts every line as removed and duplicate lines cancel by multiset", () => {
+test("a deleted file counts every line as removed", () => {
   const before = new Map([["gone.ts", "1\n2\n"], ["dup.ts", "x\nx\n"]]);
   const after = new Map([["dup.ts", "x\nx\n"]]);
   expect(workspaceDelta(before, after)).toEqual({ added: 0, removed: 2, changedFiles: ["gone.ts"] });
+});
+
+test("workspaceDelta counts duplicate-line multiplicity per file", () => {
+  const file = "dup.ts";
+  expect(workspaceDelta(new Map([[file, "x\nx\nx\n"]]), new Map([[file, "x\n"]])))
+    .toEqual({ added: 0, removed: 2, changedFiles: [file] });
+  expect(workspaceDelta(new Map([[file, "x\n"]]), new Map([[file, "x\nx\nx\n"]])))
+    .toEqual({ added: 2, removed: 0, changedFiles: [file] });
+});
+
+test("readTextWorkspace skips .venv contents and .tsbuildinfo files", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-workspace-"));
+  try {
+    await writeFile(path.join(root, "normal.txt"), "hello\n");
+    await mkdir(path.join(root, ".venv", "lib"), { recursive: true });
+    await writeFile(path.join(root, ".venv", "lib", "site.txt"), "noise\n");
+    await writeFile(path.join(root, "x.tsbuildinfo"), "{}\n");
+    const files = await readTextWorkspace(root);
+    expect([...files.keys()]).toEqual(["normal.txt"]);
+    expect(files.get("normal.txt")).toBe("hello\n");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("Step 1 probes accept an omitted budget with the one-segment defaults", async () => {

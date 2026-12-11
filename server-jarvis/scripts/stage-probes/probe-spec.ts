@@ -85,6 +85,8 @@ export function workspaceDelta(before: Map<string, string>, after: Map<string, s
   for (const file of [...new Set([...before.keys(), ...after.keys()])].sort()) {
     const beforeText = before.get(file);
     const afterText = after.get(file);
+    // Any text difference counts as changed, including a line-ending-only edit or a reorder,
+    // so an `untouched` path fails on any write to it.
     if (beforeText === afterText) continue;
     changedFiles.push(file);
     const beforeCounts = new Map<string, number>();

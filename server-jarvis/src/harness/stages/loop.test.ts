@@ -185,6 +185,17 @@ test("the review gets the review page as standards", async () => {
   expect(reviewTrace?.output).toMatchObject({ quality: qualityFor("review", "fix").pages });
 });
 
+test("no page in the planner brief at start when qualityCore is off", async () => {
+  const ctx = setup({ planAtStart: true, qualityCore: false, taskKind: "fix", decisions: [undefined, decision("deliver_partial")] });
+  await runStageLoop(ctx.input);
+  expect(ctx.harnesses.filter((id) => id === "planner")).toHaveLength(1);
+  const plannerBrief = ctx.briefs[ctx.harnesses.indexOf("planner")];
+  expect(plannerBrief).toBeDefined();
+  for (const page of [...Object.values(STAGE_PAGES), ...Object.values(TASK_PAGES)]) {
+    expect(plannerBrief).not.toContain(page);
+  }
+});
+
 test("no page anywhere when qualityCore is off", async () => {
   let standards: string | undefined;
   const ctx = setup({ qualityCore: false, taskKind: "fix", noCriteria: true, decisions: [decision("review")],

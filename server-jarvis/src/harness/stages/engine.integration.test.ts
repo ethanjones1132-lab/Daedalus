@@ -379,19 +379,21 @@ test("the selector engine sends no pages", async () => {
     await writeFile(path.join(root, "stock.py"), "def total(items):\n    return sum(items)\n");
     let choices = 0;
     const briefs: string[] = [];
+    const captured: string[] = [];
     await runChatHarnessSelector({
       workspace: root, message: "Fix stock.py", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
       deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
       flags: { stageEngine: false, qualityCore: true, checkpoints: false },
       fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? "{}")) as { messages?: Array<{ role: string; content: string }> };
+        for (const message of body.messages ?? []) captured.push(typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? ""));
         if (body.messages?.some((message) => message.role === "system" && message.content.includes("reviewing your own unfinished work"))) {
           return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ decision: "done", evidence: ["The unit tests pass."] }) } }] });
         }
         return Response.json({ choices: [{ message: { content: JSON.stringify({ choice: choices++ === 0 ? "worker" : "request_complete" }) } }] });
       }) as typeof fetch,
       runMaker: async (maker) => {
-        briefs.push(maker.briefValues?.task ?? "");
+        briefs.push(JSON.stringify(maker.briefValues ?? {}));
         return { narrative: "Done D1: fixed stock.py", written_paths: ["stock.py"] };
       },
       sensors: async () => ({
@@ -399,10 +401,12 @@ test("the selector engine sends no pages", async () => {
         sensors: [{ sensor_id: "python_unittest", status: "zero", counter: 0, exit_code: 0, stdout: "Ran 2 tests in 0.01s\n\nOK" }],
       }),
     });
+    expect(captured.length).toBeGreaterThan(0);
     expect(briefs.length).toBeGreaterThan(0);
     expect(briefs[0]).toContain("Fix stock.py");
+    expect(captured.some((prompt) => prompt.includes("Fix stock.py"))).toBe(true);
     for (const page of [...Object.values(STAGE_PAGES), ...Object.values(TASK_PAGES)]) {
-      for (const brief of briefs) expect(brief).not.toContain(page);
+      for (const prompt of [...captured, ...briefs]) expect(prompt).not.toContain(page);
     }
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

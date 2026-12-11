@@ -119,10 +119,13 @@ function candidatePaths(root: string, args: Record<string, unknown>): string[] {
   return found.filter((value): value is string => Boolean(value));
 }
 
-const SKIPPED_WORKSPACE_DIRS = new Set(["node_modules", ".git", "__pycache__"]);
+const SKIPPED_WORKSPACE_DIRS = new Set([
+  "node_modules", ".git", "__pycache__", ".venv", "venv", "dist", "build", "coverage",
+  "target", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next",
+]);
 
 /** Read a workspace as text files keyed by forward-slash relative path. */
-async function readTextWorkspace(root: string): Promise<Map<string, string>> {
+export async function readTextWorkspace(root: string): Promise<Map<string, string>> {
   const files = new Map<string, string>();
   const walk = async (dir: string): Promise<void> => {
     let entries;
@@ -132,7 +135,7 @@ async function readTextWorkspace(root: string): Promise<Map<string, string>> {
       return;
     }
     for (const entry of entries) {
-      if (SKIPPED_WORKSPACE_DIRS.has(entry.name)) continue;
+      if (SKIPPED_WORKSPACE_DIRS.has(entry.name) || entry.name.endsWith(".tsbuildinfo")) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(full);
@@ -682,7 +685,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.stack : String(error));
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.stack : String(error));
+    process.exit(1);
+  });
+}
