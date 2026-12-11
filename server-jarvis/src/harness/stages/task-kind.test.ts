@@ -71,6 +71,7 @@ test("a request naming a bug in an existing workspace is a fix", () => {
 });
 
 test("a seeded failing check makes a fix", () => {
+  expect(classify({ message: "Make the tests pass", fileCount: 2, seededFailingCheck: true })).toBe("fix");
   expect(classify({ message: "Get the tests passing", fileCount: 2, seededFailingCheck: true })).toBe("fix");
 });
 
@@ -184,4 +185,24 @@ test("upgrade never fires after a write, or from build or fix", () => {
   expect(upgradedTaskKind(written)).toBeUndefined();
   expect(upgradedTaskKind(build)).toBeUndefined();
   expect(upgradedTaskKind(fix)).toBeUndefined();
+});
+
+test("defect reports that open with a verb the feature list used to catch are fixes", () => {
+  for (const message of ["Build fails when I run it", "Show me why the export crashes", "Let me know why login crashes", "error: undefined is not a function when I click", "I'm getting a 500 error", "I get an error when saving the form"]) {
+    expect(classify({ message, fileCount: 3 })).toBe("fix");
+  }
+});
+
+test("feature requests that mention errors are changes", () => {
+  for (const message of ["Handle errors when input is bad", "Update the form to show errors when input is bad", "Add a toast that shows an error message", "Update the API to return an error object for bad input", "Throw an error if the name is empty", "Show an error page for 404s"]) {
+    expect(classify({ message, fileCount: 3 })).toBe("change");
+  }
+});
+
+test("isFeatureRequest: build needs an object, odd spacing and apostrophes are handled", () => {
+  expect(isFeatureRequest("Build a settings page")).toBe(true);
+  expect(isFeatureRequest("Build fails when I run it")).toBe(false);
+  expect(isFeatureRequest("Can  you   add a pause screen")).toBe(true);
+  expect(isFeatureRequest("I\u2018d like you to add a menu")).toBe(true);
+  expect(isFeatureRequest("")).toBe(false);
 });

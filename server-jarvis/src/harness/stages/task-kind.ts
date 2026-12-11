@@ -4,12 +4,15 @@ import type { TaskKind } from "./types";
 
 const DEFECT = /\b(fix|fixes|fixing|repair|bug|bugs|broken|failing|fails|crash|crashes|crashing|wrong|regression)\b/i;
 const BROKEN_ERROR =
-  /(?:(throws?|throwing|thrown|getting|gets|got|returns?|returning|raises?|raising|hits?|hitting|shows?|showing)\b[^.\n]{0,40}\berrors?\b|\berrors?\s+(when|on|after|during|if|at|out)\b|\b(an?|the)\s+error\s+(occurs|appears|happens|is thrown)\b|\bTypeError|ReferenceError|SyntaxError\b)/i;
+  /(?:\b(?:throws|threw|throwing|thrown|getting|gets|got|returns|returned|returning|raises|raised|raising|hits|hitting)\b[^.\n]{0,40}\berror\b|\b(?:i|we|it|you)\s+(?:get|see|hit)\b[^.\n]{0,40}\berror\b|\berror\s+(?:when|on|after|during|out)\b|\berror\s*:|\b(?:an?|the)\s+error\s+(?:occurs|appears|happens|is thrown)\b|\b(?:Type|Reference|Syntax)Error\b)/i;
 const FIX_WORD = /\b(fix|fixes|fixing|repair)\b/i;
 const POLITENESS =
-  /^(?:please|can you|could you|i want you to|let'?s|lets|we need to|i['’]d like you to|i would like you to)\b[\s,]*/i;
+  /^(?:please|can\s+you|could\s+you|i\s+want\s+you\s+to|let'?s|lets|we\s+need\s+to|i'd\s+like\s+you\s+to|i\s+would\s+like\s+you\s+to)\b[\s,]*/i;
+// Only verbs that open a request for something new. Verbs that often open a defect report
+// ("Show me why it crashes", "Build fails when...", "Let me know why...") are left out; "build"
+// counts only when it takes an object ("Build a settings page").
 const FEATURE_VERB =
-  /^(?:wire\s+up|add|create|implement|support|build|introduce|enable|allow|show|include|write|let)\b/i;
+  /^(?:(?:wire\s+up|add|create|implement|support|introduce|write)\b|build\s+(?:a|an|the|me|us|some|another|out|new)\b)/i;
 const SCAFFOLD_BASENAMES = new Set([
   "readme",
   "license",
@@ -21,7 +24,7 @@ const SCAFFOLD_BASENAMES = new Set([
 ]);
 
 export function isFeatureRequest(message: string): boolean {
-  let text = message.replace(/’/g, "'").trim();
+  let text = message.replace(/[\u2018\u2019]/g, "'").trim();
   for (;;) {
     const stripped = text.replace(POLITENESS, "").trimStart();
     if (stripped === text) break;
