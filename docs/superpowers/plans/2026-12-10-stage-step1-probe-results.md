@@ -91,6 +91,54 @@ Browser phase timings are not in the runner's output, so the `STAGE_BROWSER_MAX_
 
 Then rerun those probes with 3 repeats.
 
+## Regression diagnosis (2026-12-10 evening)
+
+Owner: "That's a win to me, we close up regressions and assess why our quality additions did not help." Each regressed probe was rerun on the stage arm with the journal kept (`ff7a0e8`), and the cause was read from the decision traces.
+
+| Regression | Cause | Fix |
+|---|---|---|
+| `s1-second-edit-after-write` 0/2 | **Every stage `write_file` failed with `approval_required`.** The stage path never gave the maker an approver, so it could create no file. It could change existing files only through `edit_lines`, which asks the grant itself. The bug was in the app as well as the probes, and it explains "writes 0" on every stage run. | `961da21`: the stage maker gets the grant-aware approver (covered in-workspace writes need no prompt; anything else goes to the owner). Integration test: a granted stage worker creates `src/format.ts` in a new folder with no prompt. |
+| `s1-stuck-partial` 0/2 on all arms | Two causes. (1) **Probe runner:** it never told the work session the engine was `stage`, so an accepted `deliver_partial` went through the selector's gate and the run continued to its budget. Its "valid cause" check also read only selector fields. (2) **Decide:** the model wrote its cause as the whole record line (`X2 · cargo_test · error · …`), and Decide refused it for not being a bare id. | (1) `ff7a0e8`: the runner passes `engine` and `stageProgress` as `index.ts` does, and counts an accepted `deliver_partial` or `ask` cause. (2) `974547a`: Decide resolves the first valid record, criterion or gap id inside the cause. |
+| `s0-trial5-open-none` 1/2 | **Model stalls.** The first two build attempts stopped with `stalled_model` (142 s and 30 s, no usable output), then the check passed and review was accepted, but the session ended before review returned. The same probe delivered in 349 s on repeat 1. Not a logic bug. | None. Watched in the 3-repeat re-measure. |
+
+Full suite after the fixes: 5160 pass, 1 skip, 2 fail. Both failures are real-browser tests in `selector-browser-runtime`, which hit 15–20 s timeouts under full-suite load; the file passes 14/14 alone.
+
+The write fix changes every stage run that has to create a file, so the stage arm is being re-measured on all 16 probes with 3 repeats, with a third selector repeat added (`%LOCALAPPDATA%\jarvis-probes\step1-fix-measure`, started 20:49 at `974547a`).
+
+## What the quality core did
+
+The core is seven lines added to every worker brief: reliable, nothing faked, finished, fails clearly, crafted, exceeds the ask, ambitious design with a light build.
+
+**Why it showed no gain:** the probes cannot show one. Each one is a scoped fix or verification with a pass/fail target, and none scores craft, completeness or extra detail, which is the core's whole purpose. On these tasks it can only add cost. Its real test is a build from scratch: Task 20's end-to-end brief and Step 2's fresh-build probes.
+
+**What it changed in behavior:** measured from the kept workspaces (line counts only, so sealed probe contents stay unread) across 32 runs per arm.
+
+| | Stage | Stage + quality core |
+|---|---|---|
+| Lines added / removed | 71 / 22 | 118 / 23 (+66% added) |
+| Median report length | 89 words | 122 words |
+| Read-backs after writes | 1 | 5 |
+| Median wall time per run | 145 s | 210 s |
+| Total prompt tokens | 1.64 M | 1.77 M |
+
+- **Bigger fixes than asked.**
+
+  | Probe | Stage | Quality core |
+  |---|---|---|
+  | `s0-sealed-py-invoice` | +1 line | +13 lines |
+  | `s1-sealed-python-unittest` | +1 line | +5 and +8 lines |
+  | `s1-edit-after-paged-read` | +1–2 lines | +3–4 lines |
+
+  On the paged-read probe the quality-core fix is the same idea written longer: a conditional with a comment instead of a spread or one guarded assignment. It is not wrong, and not better.
+- **It overrode an explicit instruction once.** On the S7 all-pass probe ("do not make needless edits"), one quality-core run added 39 lines across 2 files; plain stage added none. "Exceeds the ask" beat the request's own limit.
+- **More self-checking and longer reports:** five read-backs against one, and about 40% more words.
+- **Outcomes:** 15/30 against 17/30, which is within noise. It won on the unterminated-string replay (2/2 against 1/2) and lost on py-invoice and slugify (1/2 each against 2/2).
+
+**Reading:** the core behaves as written. It pushes toward more complete and more defended code, and that is the wrong pressure on a repair. It should apply only to building something new, not to fixes, and "exceed the ask" must give way when the request sets its own limits. Proposed change, to be measured before keeping:
+1. Inject the core only when the request creates something (in Step 2, Frame's request kind; until then, an empty or near-empty workspace).
+2. Add one line: "When the request limits scope ('smallest edit', 'do not change'), that limit wins over Q5–Q6."
+3. Judge it on Task 20's end-to-end build and Step 2's fresh-build probes, not on fix probes.
+
 **Owner decisions** (Task 20 still to run):
 - `stageEngine` default: not yet, until the two regressions are fixed.
 - Quality core: no measured gain.
