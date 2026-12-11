@@ -7,7 +7,7 @@
  *     --arm candidate --repeats 3 --out <scratch> [--min-free-ram-gb 4] [--fake-model]
  */
 import { execFile } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { freemem } from "node:os";
 import path from "node:path";
 import { loadConfig } from "../../src/config";
@@ -29,7 +29,7 @@ import { HarnessStore } from "../../src/harness/store";
 import { runWorkSession, type WorkSessionResult } from "../../src/harness/work-session";
 import type { StageMove } from "../../src/harness/stages/types";
 import { assertMakerStateCard, makerRequestMessages } from "./maker-state-card-check";
-import { completeSeedLedger, deliveredReport, loadProbes, stageDecisionCause, probeApprovesCheck, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
+import { completeSeedLedger, deliveredReport, loadProbes, stageDecisionCause, probeApprovesCheck, workspaceDelta, type ProbeArm, type ProbeRun, type ProbeSpec } from "./probe-spec";
 
 interface Options {
   dir: string;
@@ -117,6 +117,38 @@ function candidatePaths(root: string, args: Record<string, unknown>): string[] {
     }
   }
   return found.filter((value): value is string => Boolean(value));
+}
+
+const SKIPPED_WORKSPACE_DIRS = new Set(["node_modules", ".git", "__pycache__"]);
+
+/** Read a workspace as text files keyed by forward-slash relative path. */
+async function readTextWorkspace(root: string): Promise<Map<string, string>> {
+  const files = new Map<string, string>();
+  const walk = async (dir: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (SKIPPED_WORKSPACE_DIRS.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (entry.isFile()) {
+        try {
+          // Binary or otherwise non-UTF-8 content is not part of the comparison.
+          const text = new TextDecoder("utf-8", { fatal: true }).decode(await readFile(full));
+          files.set(path.relative(root, full).replace(/\\/g, "/"), text);
+        } catch {
+          // Unreadable or non-text files are skipped, not a failed run.
+        }
+      }
+    }
+  };
+  await walk(root);
+  return files;
 }
 
 const spawnCommand: SensorSpawn = ({ executable, args, cwd, signal }) =>
@@ -522,6 +554,27 @@ async function runOne(input: {
     }
     if (makerStateCardFailure) throw new Error(makerStateCardFailure);
 
+    // Compare the final workspace with the probe's seeded source as text only.
+    // A comparison that cannot be made records zero lines and no scope verdict.
+    let delta: { added: number; removed: number; changedFiles: string[] } | null = null;
+    try {
+      const [sourceFiles, finalFiles] = await Promise.all([
+        readTextWorkspace(path.join(probeDir, "workspace")),
+        readTextWorkspace(workspace),
+      ]);
+      delta = workspaceDelta(sourceFiles, finalFiles);
+    } catch {
+      // Keep every ProbeRun total even when the workspaces cannot be read.
+    }
+    const untouched = spec.expect?.untouched;
+    const maxAddedLines = spec.expect?.maxAddedLines;
+    let scopeOk: boolean | null = null;
+    if (delta && (untouched !== undefined || maxAddedLines !== undefined)) {
+      const changed = new Set(delta.changedFiles);
+      scopeOk = !(untouched ?? []).some((entry) => changed.has(entry.replace(/\\/g, "/")))
+        && (maxAddedLines === undefined || delta.added <= maxAddedLines);
+    }
+
     const endedBy = selected.kind === "direct" ? "direct" : selected.code;
     const finalLedger = selected.kind === "done" ? selected.ledger : ledger;
     const finalText = selected.kind === "done" ? selected.text : "";
@@ -563,6 +616,9 @@ async function runOne(input: {
       arm,
       repeat,
       reachedTarget,
+      linesAdded: delta?.added ?? 0,
+      linesRemoved: delta?.removed ?? 0,
+      scopeOk,
       independentCheck,
       requests: requestCount,
       promptTokens: Math.max(0, (finalLedger.usage.promptTokens ?? 0) - seedPromptTokens),

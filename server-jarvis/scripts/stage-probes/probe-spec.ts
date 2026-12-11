@@ -27,6 +27,8 @@ export interface ProbeSpec {
     endedBy?: string[];
     validCause?: boolean;
     noRepeatedRefusedMove?: boolean;
+    untouched?: string[];
+    maxAddedLines?: number;
   };
 }
 
@@ -37,6 +39,9 @@ export interface ProbeRun {
   arm: ProbeArm;
   repeat: number;
   reachedTarget: boolean;
+  linesAdded: number;
+  linesRemoved: number;
+  scopeOk: boolean | null;
   independentCheck: "pass" | "fail" | "not_run";
   requests: number;
   promptTokens: number;
@@ -56,6 +61,40 @@ export interface ProbeRun {
   decisions: StageMove[];
   grantPreaccepted: boolean;
   flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean };
+}
+
+/** Split text into lines; a trailing newline does not add an empty line. */
+function textLines(text: string): string[] {
+  if (!text) return [];
+  const lines = text.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+/**
+ * Line-level difference between two text workspaces. Per file, lines are
+ * counted by multiset difference: a new file adds all its lines, a deleted
+ * file removes all of its lines, and duplicates only count when the counts
+ * differ. Files whose text differs are reported even when the line counts
+ * match (for example, after a reorder).
+ */
+export function workspaceDelta(before: Map<string, string>, after: Map<string, string>): { added: number; removed: number; changedFiles: string[] } {
+  let added = 0;
+  let removed = 0;
+  const changedFiles: string[] = [];
+  for (const file of [...new Set([...before.keys(), ...after.keys()])].sort()) {
+    const beforeText = before.get(file);
+    const afterText = after.get(file);
+    if (beforeText === afterText) continue;
+    changedFiles.push(file);
+    const beforeCounts = new Map<string, number>();
+    const afterCounts = new Map<string, number>();
+    for (const line of textLines(beforeText ?? "")) beforeCounts.set(line, (beforeCounts.get(line) ?? 0) + 1);
+    for (const line of textLines(afterText ?? "")) afterCounts.set(line, (afterCounts.get(line) ?? 0) + 1);
+    for (const [line, count] of afterCounts) added += Math.max(0, count - (beforeCounts.get(line) ?? 0));
+    for (const [line, count] of beforeCounts) removed += Math.max(0, count - (afterCounts.get(line) ?? 0));
+  }
+  return { added, removed, changedFiles };
 }
 
 /**

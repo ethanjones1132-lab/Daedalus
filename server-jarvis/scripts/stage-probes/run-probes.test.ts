@@ -4,9 +4,32 @@ import path from "node:path";
 import { createLedger, renderStateCard } from "../../src/harness/work-ledger";
 import { assertMakerStateCard, MAKER_STATE_CARD_LINE, makerRequestMessages } from "./maker-state-card-check";
 import type { WorkLedger } from "../../src/harness/work-ledger";
-import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck, stageDecisionCause } from "./probe-spec";
+import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck, stageDecisionCause, workspaceDelta } from "./probe-spec";
 
 const serverRoot = path.resolve(import.meta.dir, "../..");
+
+test("a one-line edit counts one added and one removed line", () => {
+  const before = new Map([["a.ts", "x\ny\n"]]);
+  const after = new Map([["a.ts", "x\nz\n"]]);
+  expect(workspaceDelta(before, after)).toEqual({ added: 1, removed: 1, changedFiles: ["a.ts"] });
+});
+
+test("a new file counts every line as added", () => {
+  const before = new Map<string, string>();
+  const after = new Map([["b.ts", "1\n2\n3"]]);
+  expect(workspaceDelta(before, after)).toEqual({ added: 3, removed: 0, changedFiles: ["b.ts"] });
+});
+
+test("unchanged files are not listed", () => {
+  const files = new Map([["a.ts", "x\ny\n"], ["b.ts", "1\n2\n3"]]);
+  expect(workspaceDelta(files, new Map(files))).toEqual({ added: 0, removed: 0, changedFiles: [] });
+});
+
+test("a deleted file counts every line as removed and duplicate lines cancel by multiset", () => {
+  const before = new Map([["gone.ts", "1\n2\n"], ["dup.ts", "x\nx\n"]]);
+  const after = new Map([["dup.ts", "x\nx\n"]]);
+  expect(workspaceDelta(before, after)).toEqual({ added: 0, removed: 2, changedFiles: ["gone.ts"] });
+});
 
 test("Step 1 probes accept an omitted budget with the one-segment defaults", async () => {
   const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-spec-"));
