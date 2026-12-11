@@ -1,7 +1,7 @@
 import { MAX_ATTACHMENTS, MIN_ATTACHMENT_MS, type AttachmentEvidence, type SelectorLoopResult } from "../selector-loop";
 import { renderStateCard, setPlan, type StateCardBudget, type WorkLedger } from "../work-ledger";
 import { passingCount, recordDecision } from "./ledger";
-import { evaluateMove } from "./decide";
+import { evaluateMove, normalizeCauseRef } from "./decide";
 import { renderStageReport } from "./deliver";
 import type { StageDecision, StageName } from "./types";
 import { QUALITY_CORE } from "./quality";
@@ -91,13 +91,15 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
       if (now() >= deadline() || deadline() - now() < MIN_ATTACHMENT_MS) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
       const evidence = await attach("worker", lastRefusal ? `Your last move was refused: ${lastRefusal}` : "");
       if (!evidence) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
-      const decision = evidence.decision ?? {
+      const proposed = evidence.decision ?? {
         move: "next_step", reason: "Continue work", causeRef: "", question: "", ownerOnly: "none", summary: "", howToUse: "",
       } satisfies StageDecision;
-      lastDecision = decision;
       const before = input.ledger();
       currentHash = await input.contentHash();
-      const verdict = evaluateMove(decision, { ledger: before, currentHash, gaps: input.gaps });
+      const context = { ledger: before, currentHash, gaps: input.gaps };
+      const decision = { ...proposed, causeRef: normalizeCauseRef(proposed.causeRef, context) };
+      lastDecision = decision;
+      const verdict = evaluateMove(decision, context);
       const accepted = verdict.accept;
       const refusal = accepted ? null : verdict.refusal;
       const entry = { ...decision, accepted, refusal, recordCount: before.records?.length ?? 0,

@@ -59,6 +59,21 @@ export function resolveCauseRef(ref: string, ctx: MoveContext): boolean {
   return ctx.gaps.includes(ref);
 }
 
+/**
+ * The bare reference inside a cause the model wrote out in full, such as
+ * `X2 · cargo_test · error · …` or `run_check X1 · browser · pass`: the first
+ * token that is a record id, criterion id or gap. Returns the input unchanged
+ * when it already resolves or holds no valid reference.
+ */
+export function normalizeCauseRef(ref: string, ctx: MoveContext): string {
+  const trimmed = ref.trim();
+  if (!trimmed || resolveCauseRef(trimmed, ctx)) return trimmed;
+  for (const token of trimmed.split(/[\s·:;,()[\]"'`]+/)) {
+    if (token && resolveCauseRef(token, ctx)) return token;
+  }
+  return trimmed;
+}
+
 function repeatBreaker(decision: StageDecision, ctx: MoveContext): string | null {
   const entries = ctx.ledger.decisions ?? [];
   const newest = entries[entries.length - 1];

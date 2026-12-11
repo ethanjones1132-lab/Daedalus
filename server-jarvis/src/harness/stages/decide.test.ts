@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createLedger, type WorkLedger } from "../work-ledger";
-import { evaluateMove, resolveCauseRef, segmentNewlyPassing, stageProgress, type MoveContext } from "./decide";
+import { evaluateMove, normalizeCauseRef, resolveCauseRef, segmentNewlyPassing, stageProgress, type MoveContext } from "./decide";
 import { addRecord, recordDecision, toStageLedger } from "./ledger";
 import type { Criterion, DecisionEntry, RecordDraft, StageDecision } from "./types";
 
@@ -195,6 +195,19 @@ test("ask without a question is refused", () => {
     accept: false,
     refusal: "Ask only for a permission, credential or fact only the owner can give; otherwise choose deliver_partial with a cause.",
   });
+});
+
+test("a cause written out as the whole record line resolves to its record id (stuck partial)", () => {
+  let ledger = staged([commandCriterion("R-cargo_test", "cargo_test")]);
+  ledger = addRecord(ledger, draft({ checkId: "cargo_test", contentHash: "h1", outcome: "error" })).ledger;
+  const ctx = context(ledger);
+  expect(normalizeCauseRef("X1 · cargo_test · error · exit — · 0.0s · content 5d7a5871 tail: \"Command not found: cargo\"", ctx)).toBe("X1");
+  expect(normalizeCauseRef("run_check X1 · browser · pass", ctx)).toBe("X1");
+  expect(normalizeCauseRef("R-cargo_test", ctx)).toBe("R-cargo_test");
+  expect(normalizeCauseRef("the toolchain is missing", ctx)).toBe("the toolchain is missing");
+  expect(normalizeCauseRef("  ", ctx)).toBe("");
+  const move = decision({ move: "deliver_partial", causeRef: normalizeCauseRef("X1 · cargo_test · error", ctx) });
+  expect(evaluateMove(move, ctx)).toEqual({ accept: true, move: "deliver_partial" });
 });
 
 test("deliver_partial accepts a record id, a criterion id or a gap as its cause", () => {
