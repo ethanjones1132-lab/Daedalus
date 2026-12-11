@@ -24,6 +24,7 @@ export interface SegmentReviewRequest {
   url: string;
   model: string;
   card: string;
+  standards?: string;
   gate: string;
   signal: AbortSignal;
   fetch?: typeof fetch;
@@ -94,7 +95,7 @@ export async function requestSegmentReview(input: SegmentReviewRequest): Promise
       body: JSON.stringify({
         model: input.model,
         messages: [
-          { role: "system", content: SEGMENT_REVIEW_SYSTEM },
+          { role: "system", content: input.standards ? SEGMENT_REVIEW_SYSTEM + "\n\n" + input.standards : SEGMENT_REVIEW_SYSTEM },
           { role: "user", content: `State card:\n${input.card}\n\nGate verdict:\n${input.gate}` },
         ],
         response_format: {

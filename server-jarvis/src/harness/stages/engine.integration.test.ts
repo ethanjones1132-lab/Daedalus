@@ -10,7 +10,8 @@ import { createHarnessMakerTools } from "../maker-tools";
 import { createEditLinesTool } from "./edit-lines-tool";
 import { workspaceContentHash } from "./workspace-hash";
 import { listStageTraces } from "./traces";
-import { createLedger } from "../work-ledger";
+import { STAGE_PAGES, TASK_PAGES } from "./quality";
+import { createLedger, type WorkLedger } from "../work-ledger";
 
 const STAGE_REPLY = (move: string, fields: Record<string, unknown> = {}) => ({
   action: "finish", move, reason: "test", cause_ref: "", question: "", owner_only: "none", summary: "test", how_to_use: "", ...fields,
@@ -26,6 +27,58 @@ const stageSelectorFetch = (async (_input: RequestInfo | URL, init?: RequestInit
 
 async function workspace(): Promise<string> {
   return mkdtemp(path.join(tmpdir(), "jarvis-stage-engine-"));
+}
+
+async function cleanupStageRun(run: { root: string; dbPath: string }): Promise<void> {
+  await rm(run.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await rm(run.dbPath, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+  await rm(`${run.dbPath}-wal`, { force: true }).catch(() => {});
+  await rm(`${run.dbPath}-shm`, { force: true }).catch(() => {});
+}
+
+async function capturedStageRun(input: {
+  workId: string;
+  message: string;
+  files?: Record<string, string>;
+  ledger?: (root: string) => WorkLedger;
+}) {
+  const root = await workspace();
+  const dbPath = path.join(tmpdir(), `jarvis-stage-${input.workId}-${crypto.randomUUID()}.db`);
+  try {
+    const config = defaultConfig(root);
+    config.tools.enabled = true;
+    const briefs: string[] = [];
+    for (const [relative, content] of Object.entries(input.files ?? {})) {
+      const target = path.join(root, relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content);
+    }
+    const ledger = input.ledger?.(root) ?? createLedger({
+      workId: input.workId, sessionId: "test", objective: input.message, workspace: root,
+    });
+    const result = await runChatHarnessSelector({
+      workspace: root, message: input.message, baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      flags: { stageEngine: true, qualityCore: true }, ledger,
+      handoff: { workId: input.workId, objective: input.message, model: "fixture", startedAt: new Date().toISOString(), dbPath },
+      fetch: stageSelectorFetch,
+      runMaker: async (maker) => {
+        briefs.push(maker.briefValues?.task ?? "");
+        const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true,
+          onFileEvidence: maker.onFileEvidence, requestApproval: maker.requestApproval, extraTools: maker.extraTools, stageTools: maker.stageTools,
+          runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
+        return runInklingMaker({ prompt: maker.briefValues?.task ?? "work", backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" },
+          round: maker.round, signal: maker.signal, tools, recordEvent: () => {}, onActivity: maker.onActivity,
+          stageFinish: maker.stageFinish, onAction: maker.onAction, alreadySeen: maker.alreadySeen,
+          request: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(STAGE_REPLY("next_step")) } }] }) });
+      },
+      sensors: async () => ({ counter_vector: {}, sensors: [] }),
+    });
+    return { root, dbPath, briefs, result };
+  } catch (error) {
+    await cleanupStageRun({ root, dbPath });
+    throw error;
+  }
 }
 
 test("stage engine repairs a held-out Python failure, records traces, and delivers after a passing check", async () => {
@@ -261,5 +314,97 @@ test("a passing browser probe clears browser criteria against the workspace cont
     await rm(dbPath, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
     await rm(`${dbPath}-wal`, { force: true }).catch(() => {});
     await rm(`${dbPath}-shm`, { force: true }).catch(() => {});
+  }
+});
+
+test("a stage run records the session's task kind and sends the fix page", async () => {
+  const run = await capturedStageRun({
+    workId: "classified-fix",
+    message: "Repair the known scoring bug",
+    files: { "scoring.py": "def score(items):\n    return 0\n" },
+  });
+  try {
+    expect(run.briefs.length).toBeGreaterThan(0);
+    expect(run.briefs[0]).toContain(TASK_PAGES.fix);
+    expect(run.result.ledger?.taskKind).toBe("fix");
+    const frame = listStageTraces("classified-fix", run.dbPath).find((row) => row.stage === "frame");
+    expect(frame?.output).toMatchObject({ request: "Repair the known scoring bug", taskKind: "fix" });
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("a resumed ledger keeps its recorded task kind; a v2 ledger without one is classified", async () => {
+  const resumed = await capturedStageRun({
+    workId: "resumed-build",
+    message: "Repair the known scoring bug",
+    files: { "scoring.py": "def score(items):\n    return 0\n" },
+    ledger: (root) => ({
+      ...createLedger({ workId: "resumed-build", sessionId: "test", objective: "Repair the known scoring bug", workspace: root }),
+      taskKind: "build" as const,
+    }),
+  });
+  try {
+    expect(resumed.briefs.length).toBeGreaterThan(0);
+    expect(resumed.briefs[0]).toContain(TASK_PAGES.build);
+    expect(resumed.result.ledger?.taskKind).toBe("build");
+  } finally {
+    await cleanupStageRun(resumed);
+  }
+
+  let v2Input: WorkLedger | undefined;
+  const v2 = await capturedStageRun({
+    workId: "v2-classified",
+    message: "Repair the known scoring bug",
+    files: { "scoring.py": "def score(items):\n    return 0\n" },
+    ledger: (root) => {
+      v2Input = createLedger({ workId: "v2-classified", sessionId: "test", objective: "Repair the known scoring bug", workspace: root });
+      return v2Input;
+    },
+  });
+  try {
+    expect(v2Input?.version).toBe(2);
+    expect(v2Input?.taskKind).toBeUndefined();
+    expect(v2.briefs.length).toBeGreaterThan(0);
+    expect(v2.briefs[0]).toContain(TASK_PAGES.fix);
+    expect(v2.result.ledger?.taskKind).toBe("fix");
+  } finally {
+    await cleanupStageRun(v2);
+  }
+});
+
+test("the selector engine sends no pages", async () => {
+  const root = await workspace();
+  try {
+    await writeFile(path.join(root, "stock.py"), "def total(items):\n    return sum(items)\n");
+    let choices = 0;
+    const briefs: string[] = [];
+    await runChatHarnessSelector({
+      workspace: root, message: "Fix stock.py", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      flags: { stageEngine: false, qualityCore: true, checkpoints: false },
+      fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { messages?: Array<{ role: string; content: string }> };
+        if (body.messages?.some((message) => message.role === "system" && message.content.includes("reviewing your own unfinished work"))) {
+          return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ decision: "done", evidence: ["The unit tests pass."] }) } }] });
+        }
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ choice: choices++ === 0 ? "worker" : "request_complete" }) } }] });
+      }) as typeof fetch,
+      runMaker: async (maker) => {
+        briefs.push(maker.briefValues?.task ?? "");
+        return { narrative: "Done D1: fixed stock.py", written_paths: ["stock.py"] };
+      },
+      sensors: async () => ({
+        counter_vector: { python_unittest: 0 },
+        sensors: [{ sensor_id: "python_unittest", status: "zero", counter: 0, exit_code: 0, stdout: "Ran 2 tests in 0.01s\n\nOK" }],
+      }),
+    });
+    expect(briefs.length).toBeGreaterThan(0);
+    expect(briefs[0]).toContain("Fix stock.py");
+    for (const page of [...Object.values(STAGE_PAGES), ...Object.values(TASK_PAGES)]) {
+      for (const brief of briefs) expect(brief).not.toContain(page);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

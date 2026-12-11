@@ -22,6 +22,7 @@ import { createRunCheckTool } from "./stages/run-check-tool";
 import { createEditLinesTool } from "./stages/edit-lines-tool";
 import { addRecord, criterionStatus, recordDecision, remapSeenAfterEdit, toStageLedger } from "./stages/ledger";
 import { runStageLoop } from "./stages/loop";
+import { classifyTaskKind } from "./stages/task-kind";
 import { recordStageTrace } from "./stages/traces";
 import { workspaceContentHash } from "./stages/workspace-hash";
 import { seenRangesCover } from "./stages/seen-ranges";
@@ -230,7 +231,17 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           promptTokens: usage?.promptTokens ?? null, completionTokens: usage?.completionTokens ?? null },
         input.handoff?.dbPath ?? serverStateDbPath());
       };
-      trace("frame", [], { request: input.message });
+      if (!ledger.taskKind) {
+        ledger = { ...ledger, taskKind: classifyTaskKind({
+          message: input.message,
+          fileCount: files.files().length,
+          readOnly,
+          audit,
+          question: /\?\s*$/.test(input.message.trim()),
+          seededFailingCheck: (ledger.records ?? []).some((r) => r.outcome === "fail" || r.outcome === "error"),
+        }) };
+      }
+      trace("frame", [], { request: input.message, taskKind: ledger.taskKind });
       const commands = await detectContractCommands(input.workspace);
       const criteria = criteriaFromContract(contract, commands);
       if (!(ledger.criteria?.length)) {
@@ -362,9 +373,10 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           return { harnessId, run_id: evidence.run_id, stop_reason: evidence.stop_reason, rounds: evidence.rounds,
             narrative: evidence.narrative, decision: evidence.decision, written_paths: evidence.written_paths ?? [] };
         },
-        review: async (card, _standards) => {
+        review: async (card, standards) => {
           const raw = await requestSegmentReview({
             url: choiceUrl(input.baseUrl), model: input.model, card,
+            ...(standards ? { standards } : {}),
             gate: "Every stage criterion has a passing runtime record on the current workspace content.",
             signal: input.signal, ...(input.fetch ? { fetch: input.fetch } : {}),
             ...(input.sessionId ? { session_id: input.sessionId } : {}),

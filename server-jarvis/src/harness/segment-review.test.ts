@@ -2,7 +2,7 @@ import { describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { inferenceMetricsSnapshot } from "../inference-metrics";
 import { defaultTimeoutScheduler } from "../stream-liveness";
 import { LOCAL_HARNESS_PREFIX } from "./selector-model";
-import { acceptReview, parseSegmentReview, requestSegmentReview } from "./segment-review";
+import { acceptReview, parseSegmentReview, requestSegmentReview, SEGMENT_REVIEW_SYSTEM } from "./segment-review";
 import { createLedger, recordBlocker, setRequirements, type WorkLedger } from "./work-ledger";
 
 function reviewLedger(): WorkLedger {
@@ -255,6 +255,31 @@ describe("segment review request", () => {
       provider: "llama_cpp",
       outcome: "success",
     });
+  });
+
+  it("standards are appended to the review system prompt", async () => {
+    const bodies: Array<Record<string, any>> = [];
+    const fetchMock = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: '{"decision":"done","evidence":["Checks passed"]}' } }],
+      });
+    }) as typeof fetch;
+    const base = {
+      url: "http://127.0.0.1:8080/v1/chat/completions",
+      model: "segment-review-standards",
+      card: "Work ledger card (yours)",
+      gate: "Checks: 2 passed, 0 failed",
+      signal: new AbortController().signal,
+      fetch: fetchMock,
+    };
+    await requestSegmentReview({ ...base, standards: "Review (good output): X" });
+    await requestSegmentReview(base);
+    await requestSegmentReview({ ...base, standards: "" });
+
+    expect(bodies[0]?.messages[0].content).toBe(SEGMENT_REVIEW_SYSTEM + "\n\n" + "Review (good output): X");
+    expect(bodies[1]?.messages[0].content).toBe(SEGMENT_REVIEW_SYSTEM);
+    expect(bodies[2]?.messages[0].content).toBe(SEGMENT_REVIEW_SYSTEM);
   });
 
   it("stops a pending segment review at the shared segment budget cutoff", async () => {
