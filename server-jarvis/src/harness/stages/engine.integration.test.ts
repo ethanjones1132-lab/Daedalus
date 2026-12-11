@@ -86,6 +86,49 @@ test("stage engine repairs a held-out Python failure, records traces, and delive
   }
 });
 
+test("a granted stage worker creates a new file in a new folder without asking", async () => {
+  const root = await workspace();
+  const dbPath = path.join(tmpdir(), `jarvis-stage-write-${crypto.randomUUID()}.db`);
+  const config = defaultConfig(root);
+  config.tools.enabled = true;
+  let asks = 0;
+  let requestIndex = 0;
+  const ledger = { ...createLedger({ workId: "new-file:1", sessionId: "test", objective: "Create src/format.ts", workspace: root }),
+    grant: { workspace: root, edits: true as const, commandIds: [], grantedAt: new Date().toISOString() } };
+  try {
+    const result = await runChatHarnessSelector({
+      workspace: root, message: "Create src/format.ts exporting formatLabel", baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal, flags: { stageEngine: true }, ledger,
+      handoff: { workId: "new-file:1", objective: "Create src/format.ts", model: "fixture", startedAt: new Date().toISOString(), dbPath },
+      fetch: stageSelectorFetch,
+      requestApproval: async () => { asks++; return false; },
+      runMaker: async (maker) => {
+        const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true,
+          onFileEvidence: maker.onFileEvidence, requestApproval: maker.requestApproval, extraTools: maker.extraTools, stageTools: maker.stageTools,
+          runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
+        return runInklingMaker({ prompt: maker.briefValues?.task ?? "work", backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" },
+          round: maker.round, signal: maker.signal, tools, recordEvent: () => {}, onActivity: maker.onActivity,
+          stageFinish: maker.stageFinish, onAction: maker.onAction, alreadySeen: maker.alreadySeen,
+          request: async () => {
+            const action = requestIndex++ === 0
+              ? { action: "tool_call", tool: "write_file", arguments: { path: "src/format.ts", content: "export const formatLabel = (name: string) => name.trim();\n" } }
+              : STAGE_REPLY("review");
+            return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(action) } }] });
+          } });
+      },
+      sensors: async () => ({ counter_vector: {}, sensors: [] }),
+    });
+    expect(await readFile(path.join(root, "src", "format.ts"), "utf8")).toContain("formatLabel");
+    expect(asks).toBe(0);
+    expect(result.kind).toBe("done");
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await rm(dbPath, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+    await rm(`${dbPath}-wal`, { force: true }).catch(() => {});
+    await rm(`${dbPath}-shm`, { force: true }).catch(() => {});
+  }
+});
+
 test("stage flag defaults off and selector flag-off still invokes choose", async () => {
   const root = await workspace();
   try {

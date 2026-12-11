@@ -311,6 +311,9 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             runMaker: (makerInput) => {
               let checkRecorded = false;
               return input.runMaker({ ...makerInput, codeMode: flags.codeMode,
+              // write_file needs an approver like edit_lines has: the session grant covers
+              // in-workspace writes and anything else goes to the owner.
+              requestApproval: grantedApproval,
               continueConversation: flags.continueConversation, chat_authority: true, stageFinish: true,
               stageTools: true, extraTools: [runCheck, editLines], alreadySeen: (filePath, from, to, sha256) => {
                 const file = ledger.files.find((item) => item.path === filePath && item.sha256 === sha256);
