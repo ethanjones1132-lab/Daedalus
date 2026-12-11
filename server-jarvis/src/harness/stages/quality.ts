@@ -20,7 +20,7 @@ export const STAGE_PAGES: Record<"plan" | "build" | "decide" | "review" | "deliv
 
 export const TASK_PAGES: Record<TaskKind, string> = {
   build:
-    "This is a new build. Make it reliable on the real path (first run, empty and bad input); finished end to end, every control wired; failing clearly. Give it an expert, crafted finish and add the detail a user expects but did not spell out. Design ambitiously, build each piece in its lightest form. Cut any extra that breaks. " +
+    "This is a new build. Make it reliable on the real path (first run, empty and bad input); finished end to end, every control wired; fails clearly. Crafted like an expert — deliberate sizing, spacing, hierarchy and type, a coherent theme, purposeful motion. Add the detail a user expects but did not spell out. Ambitious design, each piece built in its lightest form (platform before library, system fonts before web fonts, CSS before JS). Cut any extra that breaks. " +
     SCOPE_LINE,
   fix:
     "This is a fix. Make the smallest correct change at the located cause. Prove it with the check that failed. No unrelated cleanup, renames or extra guards. " +

@@ -4,9 +4,29 @@ import type { TaskKind } from "./types";
 
 const KINDS: TaskKind[] = ["build", "fix", "change", "review", "answer"];
 
-test("every page is at most 600 characters", () => {
-  for (const page of [...Object.values(STAGE_PAGES), ...Object.values(TASK_PAGES)]) {
+test("every page is at most 600 characters, except the build task page at 760", () => {
+  for (const page of Object.values(STAGE_PAGES)) {
     expect(page.length).toBeLessThanOrEqual(600);
+  }
+  for (const kind of KINDS) {
+    expect(TASK_PAGES[kind].length).toBeLessThanOrEqual(kind === "build" ? 760 : 600);
+  }
+});
+
+test("only the build page carries the craft detail", () => {
+  const phrases = [
+    "deliberate sizing, spacing, hierarchy and type",
+    "a coherent theme",
+    "purposeful motion",
+  ];
+  for (const phrase of phrases) {
+    expect(TASK_PAGES.build).toContain(phrase);
+  }
+  for (const kind of KINDS) {
+    if (kind === "build") continue;
+    for (const phrase of phrases) {
+      expect(TASK_PAGES[kind]).not.toContain(phrase);
+    }
   }
 });
 
