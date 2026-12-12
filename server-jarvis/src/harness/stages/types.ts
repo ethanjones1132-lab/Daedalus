@@ -98,6 +98,8 @@ export interface FactSheet {
   truncated?: boolean;
   toolchain: ToolFact[];
   commandChecks: CommandCheck[];
+  tests: Array<{ file: string; name: string; runner: "bun" | "python" }>;
+  modules: { pytest: boolean; localTsc: boolean };
 }
 
 export interface PlanStep {

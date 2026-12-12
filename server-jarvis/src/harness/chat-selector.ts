@@ -447,7 +447,10 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               : "none";
             const labels: Record<string, string> = {};
             for (const command of current.commands ?? []) labels[command.id] = command.label;
-            const facts = current.facts ?? { contentHash: hash, files: [], filesOmitted: 0, toolchain: [], commandChecks: [] };
+            const facts = current.facts ?? {
+              contentHash: hash, files: [], filesOmitted: 0, toolchain: [], commandChecks: [],
+              tests: [], modules: { pytest: false, localTsc: false },
+            };
             const factsText = current.facts ? renderFacts(current.facts, hash, 1200, labels) : "";
             const replanned = await replanFront({
               request: input.message,

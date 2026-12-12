@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { IGNORED_DIRS, PY } from "./commands";
 import { noNetworkEnv, spawnBounded } from "./experiment";
@@ -16,6 +17,15 @@ const OUTLINE_MAX_BYTES = 64 * 1024;
 const BINARY_SNIFF_BYTES = 4 * 1024;
 const VERSION_MAX_CHARS = 60;
 const OUTLINE_LINE = /^(?:export|function|class|interface|type|const|def|fn|pub fn|struct|enum)\b/;
+const MAX_TESTS = 80;
+const TEST_TITLE_MAX_CHARS = 120;
+const DIGEST_TESTS = 30;
+const DIGEST_BODY_MAX_BYTES = 2 * 1024;
+const JS_TEST_TITLE = /\b(?:test|it)\s*\(\s*(['"])((?:\\.|(?!\1)[^\\\r\n])*)\1/g;
+const PY_CLASS = /^class\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/;
+const PY_TEST_DEF = /^(?:async\s+)?def\s+(test_\w+)\s*\(/;
+const JS_TEST_FILE = /\.test\.(?:ts|tsx|js|mjs|mts)$/i;
+const PY_TEST_FILE = /^test_.*\.py$/i;
 
 const TOOL_EXECUTABLES: Record<ToolFact["tool"], string> = {
   bun: "bun",
@@ -46,6 +56,44 @@ export async function probeExecutable(
 /** The default toolchain probe: `bun`, `node`, `PY` and `cargo`, each bounded to 5 s. */
 export function defaultToolProbe(signal: AbortSignal): ToolProbe {
   return (tool) => probeExecutable(TOOL_EXECUTABLES[tool], signal);
+}
+
+export type ModuleProbeResult = { pytest: boolean; localTsc: boolean };
+export type ModuleProbe = (signal: AbortSignal, root: string) => Promise<ModuleProbeResult>;
+
+/**
+ * Probe pytest with an app-fixed argv from an empty temporary cwd, so a
+ * workspace `pytest.py` can never be imported. The local tsc check is a file
+ * check only; no workspace code is executed.
+ */
+export async function probeModules(signal: AbortSignal, root: string): Promise<ModuleProbeResult> {
+  const localTsc =
+    existsSync(join(root, "node_modules", ".bin", "tsc")) ||
+    existsSync(join(root, "node_modules", ".bin", "tsc.cmd"));
+  let pytest = false;
+  let cwd: string | undefined;
+  try {
+    cwd = mkdtempSync(join(tmpdir(), "jarvis-pytest-probe-"));
+    const result = await spawnBounded({
+      argv: [PY, "-I", "-m", "pytest", "--version"],
+      cwd,
+      env: noNetworkEnv(process.env),
+      timeoutMs: 5_000,
+      signal,
+    });
+    pytest = result.spawnError === null && !result.timedOut && result.exitCode === 0;
+  } catch {
+    pytest = false;
+  } finally {
+    if (cwd !== undefined) {
+      try {
+        rmSync(cwd, { recursive: true, force: true });
+      } catch {
+        // Best effort: a failed temp-dir cleanup must not fail the survey.
+      }
+    }
+  }
+  return { pytest, localTsc };
 }
 
 interface Candidate {
@@ -136,6 +184,60 @@ function factFor(candidate: Candidate): FactFile | null {
   return { ...base, sha8, outline };
 }
 
+/** Index test titles from the same candidate walk; parsing only, never running test code. */
+function indexTests(candidates: Candidate[]): FactSheet["tests"] {
+  const tests: FactSheet["tests"] = [];
+  for (const candidate of candidates) {
+    if (tests.length >= MAX_TESTS) break;
+    const base = basename(candidate.path);
+    const isPython = PY_TEST_FILE.test(base);
+    if (!isPython && !JS_TEST_FILE.test(base)) continue;
+    if (candidate.size > LARGE_BYTES) continue;
+    let text: string;
+    try {
+      text = readFileSync(candidate.absolute, "utf8");
+    } catch {
+      continue;
+    }
+    if (isPython) {
+      let currentClass: { name: string; indent: number; testCase: boolean } | null = null;
+      for (const line of text.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const indent = line.length - line.trimStart().length;
+        if (currentClass !== null && indent <= currentClass.indent) currentClass = null;
+        const classMatch = PY_CLASS.exec(trimmed);
+        if (classMatch !== null) {
+          currentClass = {
+            name: classMatch[1]!,
+            indent,
+            testCase: /\bTestCase\b/.test(classMatch[2] ?? ""),
+          };
+          continue;
+        }
+        const defMatch = PY_TEST_DEF.exec(trimmed);
+        if (defMatch === null || (currentClass !== null && !currentClass.testCase)) continue;
+        const name = defMatch[1]!;
+        tests.push({
+          file: candidate.path,
+          name: currentClass !== null ? `${currentClass.name}.${name}` : name,
+          runner: "python",
+        });
+        if (tests.length >= MAX_TESTS) break;
+      }
+    } else {
+      JS_TEST_TITLE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = JS_TEST_TITLE.exec(text)) !== null) {
+        const title = (match[2] ?? "").replace(/\\(["'\\])/g, "$1").slice(0, TEST_TITLE_MAX_CHARS);
+        tests.push({ file: candidate.path, name: title, runner: "bun" });
+        if (tests.length >= MAX_TESTS) break;
+      }
+    }
+  }
+  return tests;
+}
+
 /**
  * Scan the workspace into a fact sheet: files by depth then path, capped at 40.
  * The walk examines at most `maxEntries` entries (default 5,000; a non-finite
@@ -148,12 +250,24 @@ export async function scanWorkspace(input: {
   contentHash: string;
   probe: ToolProbe;
   maxEntries?: number;
+  probeModules?: ModuleProbe;
 }): Promise<FactSheet> {
   const requested = input.maxEntries ?? MAX_ENTRIES;
   const maxEntries = Number.isFinite(requested) && requested > 0 ? requested : MAX_ENTRIES;
   const { candidates, truncated } = walkCandidates(input.root, maxEntries);
   const kept = candidates.slice(0, MAX_FILES);
   const files = kept.map(factFor).filter((file): file is FactFile => file !== null);
+  const tests = indexTests(candidates);
+
+  let modules: ModuleProbeResult = { pytest: false, localTsc: false };
+  if (input.probeModules !== undefined) {
+    try {
+      const probed = await input.probeModules(new AbortController().signal, input.root);
+      modules = { pytest: probed.pytest === true, localTsc: probed.localTsc === true };
+    } catch {
+      // Keep the offline defaults; a failed probe must not fail the survey.
+    }
+  }
 
   const toolchain: ToolFact[] = await Promise.all(
     TOOLS.map(async (tool) => {
@@ -173,6 +287,8 @@ export async function scanWorkspace(input: {
     ...(truncated ? { truncated: true } : {}),
     toolchain,
     commandChecks: [],
+    tests,
+    modules,
   };
 }
 
@@ -230,6 +346,15 @@ export function confirmCommands(facts: FactSheet, commands: ContractCommand[], r
   return { ...facts, commandChecks };
 }
 
+function toolchainLine(facts: FactSheet): string {
+  const present = facts.toolchain
+    .filter((entry) => entry.available)
+    .map((entry) => (entry.version ? `${entry.tool} ${entry.version}` : entry.tool));
+  const missing = facts.toolchain.filter((entry) => !entry.available).map((entry) => `${entry.tool} missing`);
+  const parts = [...(present.length > 0 ? [present.join(", ")] : []), ...missing];
+  return `Toolchain: ${parts.length > 0 ? parts.join("; ") : "none"}`;
+}
+
 /** Render the fact sheet for a brief; the file list is dropped when the workspace changed. */
 export function renderFacts(
   facts: FactSheet,
@@ -238,18 +363,7 @@ export function renderFacts(
   labels?: Record<string, string>,
 ): string {
   const limit = Math.max(0, maxChars);
-  const present = facts.toolchain
-    .filter((entry) => entry.available)
-    .map((entry) => (entry.version ? `${entry.tool} ${entry.version}` : entry.tool));
-  const missing = facts.toolchain.filter((entry) => !entry.available).map((entry) => `${entry.tool} missing`);
-  const toolchainParts = [
-    ...(present.length > 0 ? [present.join(", ")] : []),
-    ...missing,
-  ];
-  const lines: string[] = [
-    "Workspace facts (surveyed at the start):",
-    `Toolchain: ${toolchainParts.length > 0 ? toolchainParts.join("; ") : "none"}`,
-  ];
+  const lines: string[] = ["Workspace facts (surveyed at the start):", toolchainLine(facts)];
   for (const check of facts.commandChecks) {
     if (check.runnable) continue;
     const label =
@@ -292,4 +406,83 @@ export function renderFacts(
   const remaining = entries.length - shown + facts.filesOmitted;
   const suffix = remaining > 0 ? `\nand ${remaining} more` : "";
   return `${header}\n${filesSection}${suffix}`.slice(0, limit);
+}
+
+/** Dotfiles and R3's secret-looking names never contribute content to a digest. */
+function isSecretLikePath(path: string): boolean {
+  const segments = path.split(/[\\/]/);
+  if (segments.some((segment) => segment.startsWith("."))) return true;
+  const base = segments[segments.length - 1] ?? "";
+  return base.startsWith(".env") || /secret|token|credential|\.pem$|\.key$/i.test(base);
+}
+
+function isTestFile(path: string): boolean {
+  return JS_TEST_FILE.test(path) || PY_TEST_FILE.test(basename(path));
+}
+
+/**
+ * Render a compact frame digest: toolchain, module probes, the test index and
+ * file outlines, then full text for small text files with test files first.
+ * Never exceeds `maxChars`.
+ */
+export function renderFrameDigest(facts: FactSheet, root: string, maxChars = 4_000): string {
+  const limit = Math.max(0, maxChars);
+  const modules = facts.modules ?? { pytest: false, localTsc: false };
+  const lines: string[] = [
+    toolchainLine(facts),
+    `Modules: pytest ${modules.pytest ? "yes" : "no"}; local tsc ${modules.localTsc ? "yes" : "no"}`,
+  ];
+
+  const tests = Array.isArray(facts.tests) ? facts.tests : [];
+  if (tests.length === 0) {
+    lines.push("Tests: none");
+  } else {
+    lines.push("Tests:");
+    for (const item of tests.slice(0, DIGEST_TESTS)) lines.push(`${item.file} :: ${item.name}`);
+  }
+
+  const files = Array.isArray(facts.files) ? facts.files : [];
+  if (files.length === 0) {
+    lines.push("Files: none");
+  } else {
+    lines.push("Files:");
+    for (const file of files) {
+      const outline = !isSecretLikePath(file.path) && file.outline.length > 0
+        ? ` ${file.outline.join(" | ")}`
+        : "";
+      lines.push(`${file.path} (${file.bytes} bytes)${outline}`);
+    }
+    if (facts.filesOmitted > 0) lines.push(`and ${facts.filesOmitted} more`);
+  }
+
+  let text = lines.join("\n");
+  if (text.length >= limit) return text.slice(0, limit);
+
+  const indexed = new Set(tests.map((item) => item.file));
+  const ordered = [...files].sort((left, right) => {
+    const leftTest = isTestFile(left.path) || indexed.has(left.path) ? 0 : 1;
+    const rightTest = isTestFile(right.path) || indexed.has(right.path) ? 0 : 1;
+    return leftTest - rightTest;
+  });
+
+  for (const file of ordered) {
+    if (isSecretLikePath(file.path)) continue;
+    if (file.bytes >= DIGEST_BODY_MAX_BYTES) continue;
+    if (!fileExistsUnder(root, file.path)) continue;
+    let buffer: Buffer;
+    try {
+      buffer = readFileSync(join(root, file.path));
+    } catch {
+      continue;
+    }
+    if (buffer.length >= DIGEST_BODY_MAX_BYTES || buffer.includes(0)) continue;
+    const chunk = `\n--- ${file.path} ---\n${buffer.toString("utf8")}`;
+    if (text.length + chunk.length <= limit) {
+      text += chunk;
+      continue;
+    }
+    text += chunk.slice(0, limit - text.length);
+    break;
+  }
+  return text.slice(0, limit);
 }

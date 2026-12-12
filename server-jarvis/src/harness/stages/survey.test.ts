@@ -1,13 +1,15 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   confirmCommands,
   defaultToolProbe,
   probeExecutable,
+  probeModules,
   renderFacts,
+  renderFrameDigest,
   scanWorkspace,
   type ToolProbe,
 } from "./survey";
@@ -475,3 +477,123 @@ test.skipIf(!canSymlink)(
     ]);
   },
 );
+
+test("test index lists bun titles and python Class.method names", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-index-"));
+  const longTitle = "L".repeat(200);
+  writeFileSync(
+    join(root, "a.test.ts"),
+    `test("adds two numbers", () => {});\nit('handles zero', () => {});\ntest("${longTitle}", () => {});\n`,
+  );
+  writeFileSync(
+    join(root, "test_sample.py"),
+    [
+      "import unittest",
+      "",
+      "class PagingTests(unittest.TestCase):",
+      "    def test_last_page(self):",
+      "        pass",
+      "",
+      "def test_module_level():",
+      "    pass",
+      "",
+    ].join("\n"),
+  );
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+
+  expect(facts.tests).toEqual([
+    { file: "a.test.ts", name: "adds two numbers", runner: "bun" },
+    { file: "a.test.ts", name: "handles zero", runner: "bun" },
+    { file: "a.test.ts", name: longTitle.slice(0, 120), runner: "bun" },
+    { file: "test_sample.py", name: "PagingTests.test_last_page", runner: "python" },
+    { file: "test_sample.py", name: "test_module_level", runner: "python" },
+  ]);
+});
+
+test("renderFrameDigest puts small test files first and stays within maxChars", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-digest-"));
+  const tsBody = 'test("adds two numbers", () => {});\n';
+  writeFileSync(join(root, "add.test.ts"), tsBody);
+  writeFileSync(
+    join(root, "test_paging.py"),
+    "import unittest\n\nclass PagingTests(unittest.TestCase):\n    def test_last_page(self):\n        pass\n",
+  );
+  writeFileSync(join(root, "notes.txt"), "plain note\n");
+  writeFileSync(join(root, "big.ts"), `export const big = "${"z".repeat(3000)}";\n`);
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  const digest = renderFrameDigest(facts, root, 4000);
+
+  expect(digest).toContain("Modules: pytest no; local tsc no");
+  expect(digest).toContain("Tests:");
+  expect(digest).toContain("add.test.ts :: adds two numbers");
+  expect(digest).toContain("test_paging.py :: PagingTests.test_last_page");
+  expect(digest).toContain("--- add.test.ts ---");
+  expect(digest).toContain(tsBody.trim());
+  // Test file bodies come before non-test files.
+  expect(digest.indexOf("--- add.test.ts ---")).toBeLessThan(digest.indexOf("--- notes.txt ---"));
+  // Files over 2,048 bytes are never inlined.
+  expect(digest).not.toContain("--- big.ts ---");
+  expect(digest).not.toContain("z".repeat(100));
+
+  const tight = renderFrameDigest(facts, root, 300);
+  expect(tight.length).toBeLessThanOrEqual(300);
+  expect(tight.startsWith("Toolchain:")).toBe(true);
+});
+
+test("an empty workspace renders a digest with Tests: none and Files: none", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-empty-digest-"));
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  const digest = renderFrameDigest(facts, root);
+  expect(digest).toContain("Tests: none");
+  expect(digest).toContain("Files: none");
+  expect(digest).toContain("Modules: pytest no; local tsc no");
+  expect(digest.length).toBeLessThanOrEqual(4000);
+});
+
+test("modules default to false without a probe", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-modules-"));
+  mkdirSync(join(root, "node_modules", ".bin"), { recursive: true });
+  writeFileSync(join(root, "node_modules", ".bin", "tsc.cmd"), "@echo off\n");
+  const without = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  expect(without.modules).toEqual({ pytest: false, localTsc: false });
+
+  const injected = await scanWorkspace({
+    root,
+    contentHash: "h",
+    probe: okProbe,
+    probeModules: async () => ({ pytest: true, localTsc: true }),
+  });
+  expect(injected.modules).toEqual({ pytest: true, localTsc: true });
+});
+
+test("renderFrameDigest never includes a .env marker", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-secret-"));
+  const marker = "JARVIS_DIGEST_SECRET_MARKER_9F3A";
+  writeFileSync(join(root, ".env"), `export ${marker}=yes\n`);
+  writeFileSync(join(root, "api.key"), `${marker}\n`);
+  writeFileSync(join(root, "readme.txt"), "safe text\n");
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  const digest = renderFrameDigest(facts, root, 4000);
+
+  expect(digest).not.toContain(marker);
+  expect(digest).not.toContain("--- .env ---");
+  expect(digest).not.toContain("--- api.key ---");
+  expect(digest).toContain("--- readme.txt ---");
+});
+
+test("probeModules checks local tsc and isolates the pytest probe from the workspace", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-probe-modules-"));
+  mkdirSync(join(root, "node_modules", ".bin"), { recursive: true });
+  writeFileSync(join(root, "node_modules", ".bin", "tsc.cmd"), "@echo off\n");
+  const marker = join(root, "pytest-ran-marker.txt");
+  writeFileSync(join(root, "pytest.py"), `open(${JSON.stringify(marker)}, "w").write("ran")\n`);
+
+  const result = await probeModules(new AbortController().signal, root);
+
+  expect(result.localTsc).toBe(true);
+  expect(typeof result.pytest).toBe("boolean");
+  expect(existsSync(marker)).toBe(false);
+});
