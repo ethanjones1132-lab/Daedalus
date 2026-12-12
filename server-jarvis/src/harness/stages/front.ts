@@ -283,7 +283,7 @@ export async function runFront(input: FrontInput): Promise<FrontResult> {
 
   const attemptFrame = async (
     repair?: string,
-  ): Promise<{ result: FrameResult; usage: UsageAcc }> => {
+  ): Promise<{ result: FrameResult; usage: UsageAcc; failed: boolean }> => {
     const prompt = buildFramePrompt({
       request: input.request,
       kind: input.kind,
@@ -309,11 +309,11 @@ export async function runFront(input: FrontInput): Promise<FrontResult> {
     } catch (error) {
       recordUsage(usage, now() - startedAt);
       if (isAbortError(error)) throw error;
-      return { result: floorResult(`frame failed: ${errorMessage(error)}`), usage };
+      return { result: floorResult(`frame failed: ${errorMessage(error)}`), usage, failed: true };
     }
     const draft = parseFrame(raw);
     if (draft === undefined) {
-      return { result: floorResult(`frame failed: ${parseFailureMessage(raw)}`), usage };
+      return { result: floorResult(`frame failed: ${parseFailureMessage(raw)}`), usage, failed: true };
     }
     const result = validateFrame({
       draft,
@@ -323,7 +323,7 @@ export async function runFront(input: FrontInput): Promise<FrontResult> {
       root: input.root,
       browserAllowed: input.browserAllowed,
     });
-    return { result, usage };
+    return { result, usage, failed: false };
   };
 
   // (1) Survey the workspace.
@@ -344,14 +344,18 @@ export async function runFront(input: FrontInput): Promise<FrontResult> {
   facts = confirmCommands(facts, frameResult.commands, input.root);
   const reasons = repairReasons(frameResult, facts.commandChecks);
 
-  // (4) One repair Frame turn when anything cannot run.
+  // (4) One repair Frame turn when anything cannot run. A failed first attempt
+  // stands on the floor with its note; a failed repair keeps the first-pass
+  // validated result rather than falling back to the floor.
   let repaired = false;
-  if (reasons.length > 0) {
+  if (!firstFrame.failed && reasons.length > 0) {
     repaired = true;
     const repairAttempt = await attemptFrame(reasons.join("; "));
     foldUsage(frameUsage, repairAttempt.usage);
-    frameResult = repairAttempt.result;
-    facts = confirmCommands(facts, frameResult.commands, input.root);
+    if (!repairAttempt.failed) {
+      frameResult = repairAttempt.result;
+      facts = confirmCommands(facts, frameResult.commands, input.root);
+    }
   }
 
   // (5) Downgrade whatever is still unrunnable; record the gap when nothing
@@ -364,8 +368,43 @@ export async function runFront(input: FrontInput): Promise<FrontResult> {
     criteria = downgraded.criteria;
     commands = downgraded.commands;
   }
-  const executable = criteria.some((criterion) => criterion.method.kind !== "judged_at_review");
-  if (!executable) gaps.push("G-no-executable-check");
+  let executable = criteria.some((criterion) => criterion.method.kind !== "judged_at_review");
+  const recordExecutableGap = (): void => {
+    executable = criteria.some((criterion) => criterion.method.kind !== "judged_at_review");
+    if (!executable && !gaps.includes("G-no-executable-check")) {
+      gaps.push("G-no-executable-check");
+    }
+  };
+  recordExecutableGap();
+
+  // (6) Drafted commands join an existing grant only with the owner's approval.
+  let grant = input.grant;
+  const detectedIds = new Set(input.detected.map((command) => command.id));
+  const draftedAccepted = commands.filter((command) => !detectedIds.has(command.id));
+  if (grant !== null && draftedAccepted.length > 0) {
+    const approved = await input.askGrantAddendum(draftedAccepted);
+    if (approved) {
+      grant = {
+        ...grant,
+        commandIds: [...new Set([...grant.commandIds, ...draftedAccepted.map((command) => command.id)])],
+      };
+    } else {
+      const declined = downgradeUnrunnable(
+        { criteria, commands },
+        draftedAccepted.map((command) => ({
+          commandId: command.id,
+          runnable: false,
+          reason: "the owner did not approve it",
+        })),
+      );
+      criteria = declined.criteria;
+      commands = declined.commands;
+    }
+  }
+
+  // A declined addendum may have downgraded the last executable criterion, so
+  // recompute before recording the frame trace.
+  recordExecutableGap();
 
   traces.push({
     stage: "frame",
@@ -390,35 +429,6 @@ export async function runFront(input: FrontInput): Promise<FrontResult> {
     },
     usage: { durationMs: scanDurationMs },
   });
-
-  // (6) Drafted commands join an existing grant only with the owner's approval.
-  let grant = input.grant;
-  const detectedIds = new Set(input.detected.map((command) => command.id));
-  const draftedAccepted = commands.filter((command) => !detectedIds.has(command.id));
-  if (grant !== null && draftedAccepted.length > 0) {
-    const approved = await input.askGrantAddendum(draftedAccepted);
-    if (approved) {
-      const existing = new Set(grant.commandIds);
-      grant = {
-        ...grant,
-        commandIds: [
-          ...grant.commandIds,
-          ...draftedAccepted.map((command) => command.id).filter((id) => !existing.has(id)),
-        ],
-      };
-    } else {
-      const declined = downgradeUnrunnable(
-        { criteria, commands },
-        draftedAccepted.map((command) => ({
-          commandId: command.id,
-          runnable: false,
-          reason: "the owner did not approve it",
-        })),
-      );
-      criteria = declined.criteria;
-      commands = declined.commands;
-    }
-  }
 
   // (7) Plan the steps.
   const labels: Record<string, string> = {};

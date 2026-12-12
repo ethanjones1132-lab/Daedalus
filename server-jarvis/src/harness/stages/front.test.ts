@@ -283,6 +283,66 @@ test("a garbage frame reply falls back to the floor, and a thrown frame ask is c
   expect(thrownOutput.notes.join("\n")).toContain("frame failed: model down");
 });
 
+test("a garbage first frame reply sends no repair turn even when the floor would trigger one", async () => {
+  const root = makeRoot();
+  const floor = [judgedCriterion("R1", "the CLI behaves as requested")];
+
+  const garbage = scriptedAsk(["this is not json", planReply("file:src/a.ts")]);
+  const garbageResult = await runFront(baseInput({
+    root,
+    floor,
+    detected: [],
+    ask: garbage.ask,
+  }));
+  expect(garbage.turns.filter((turn) => turn.stage === "frame")).toHaveLength(1);
+  expect(garbageResult.criteria).toEqual(floor);
+  const garbageTrace = garbageResult.traces.find((trace) => trace.stage === "frame")!;
+  const garbageOutput = garbageTrace.output as { notes: string[]; repaired: boolean };
+  expect(garbageOutput.notes.join("\n")).toContain("frame failed:");
+  expect(garbageOutput.repaired).toBe(false);
+
+  const thrown = scriptedAsk([new Error("model down"), planReply("file:src/a.ts")]);
+  const thrownResult = await runFront(baseInput({
+    root,
+    floor,
+    detected: [],
+    ask: thrown.ask,
+  }));
+  expect(thrown.turns.filter((turn) => turn.stage === "frame")).toHaveLength(1);
+  expect(thrownResult.criteria).toEqual(floor);
+});
+
+test("a failed frame repair keeps the first validated frame instead of the floor", async () => {
+  const root = makeRoot();
+  const first = frameReply(
+    [{ text: "rust things work", method: "judged_at_review", commandId: "", path: "" }],
+  );
+  const frameInput = {
+    root,
+    probe: cargoMissingProbe,
+    floor: [commandCriterion("R1", "cargo_test", "rust tests pass")],
+    detected: [cargoCommand],
+  };
+
+  const garbageRepair = scriptedAsk([first, "this is not json", planReply("file:src/a.ts")]);
+  const garbageResult = await runFront(baseInput({ ...frameInput, ask: garbageRepair.ask }));
+  expect(garbageRepair.turns.filter((turn) => turn.stage === "frame")).toHaveLength(2);
+  expect(
+    garbageResult.criteria.some((criterion) => criterion.id === "F1" && criterion.text === "rust things work"),
+  ).toBe(true);
+  expect(garbageResult.commands.map((command) => command.id)).not.toContain("cargo_test");
+  const garbageTrace = garbageResult.traces.find((trace) => trace.stage === "frame")!;
+  expect((garbageTrace.output as { notes: string[] }).notes.join("\n")).not.toContain("frame failed:");
+
+  const thrownRepair = scriptedAsk([first, new Error("repair boom"), planReply("file:src/a.ts")]);
+  const thrownResult = await runFront(baseInput({ ...frameInput, ask: thrownRepair.ask }));
+  expect(thrownRepair.turns.filter((turn) => turn.stage === "frame")).toHaveLength(2);
+  expect(
+    thrownResult.criteria.some((criterion) => criterion.id === "F1" && criterion.text === "rust things work"),
+  ).toBe(true);
+  expect(thrownResult.commands.map((command) => command.id)).not.toContain("cargo_test");
+});
+
 test("declined addendum drops drafted commands and downgrades their criteria; the grant is unchanged", async () => {
   const root = makeRoot();
   const grant = makeGrant(root);
@@ -305,6 +365,32 @@ test("declined addendum drops drafted commands and downgrades their criteria; th
   expect(result.grant!.commandIds).toEqual(["test"]);
 });
 
+test("a declined addendum that leaves nothing executable records the gap and the frame trace shows executable:false", async () => {
+  const root = makeRoot();
+  const grant = makeGrant(root);
+  const addendum = addendumSpy(false);
+  const scripted = scriptedAsk([pytestDraftFrame, planReply("file:src/a.ts")]);
+
+  const result = await runFront(baseInput({
+    root,
+    floor: [judgedCriterion("R1", "the CLI behaves as requested")],
+    detected: [],
+    grant,
+    ask: scripted.ask,
+    askGrantAddendum: addendum.fn,
+  }));
+
+  expect(addendum.calls).toHaveLength(1);
+  expect(result.commands.map((command) => command.id)).not.toContain("pytest");
+  expect(result.gaps.filter((gap) => gap === "G-no-executable-check")).toHaveLength(1);
+  const frameTrace = result.traces.find((trace) => trace.stage === "frame")!;
+  const output = frameTrace.output as { criteria: Criterion[]; executable: boolean };
+  expect(output.executable).toBe(false);
+  const drafted = output.criteria.find((criterion) => criterion.id === "F1")!;
+  expect(drafted.method).toEqual({ kind: "judged_at_review" });
+  expect(drafted.text.endsWith("[cannot be run here: the owner did not approve it]")).toBe(true);
+});
+
 test("approved addendum adds the ids to a copy of the grant", async () => {
   const root = makeRoot();
   const grant = makeGrant(root);
@@ -322,6 +408,23 @@ test("approved addendum adds the ids to a copy of the grant", async () => {
   expect(result.grant!.commandIds).toEqual(["test", "pytest"]);
   expect(grant.commandIds).toEqual(["test"]);
   expect(result.commands.map((command) => command.id)).toContain("pytest");
+});
+
+test("approved addendum dedupes ids in the grant commandIds", async () => {
+  const root = makeRoot();
+  const grant: SessionGrant = { ...makeGrant(root), commandIds: ["test", "test"] };
+  const addendum = addendumSpy(true);
+  const scripted = scriptedAsk([pytestDraftFrame, planReply("command:pytest")]);
+
+  const result = await runFront(baseInput({
+    root,
+    grant,
+    ask: scripted.ask,
+    askGrantAddendum: addendum.fn,
+  }));
+
+  expect(result.grant!.commandIds).toEqual(["test", "pytest"]);
+  expect(grant.commandIds).toEqual(["test", "test"]);
 });
 
 test("no grant: no addendum prompt and drafted commands stay", async () => {
@@ -418,7 +521,7 @@ test("a thrown plan ask gives no steps", async () => {
   expect(output.problems.join("\n")).toContain("plan boom");
 });
 
-test("qualityCore on puts the plan page into the plan system text; off does not", async () => {
+test("qualityCore on puts the plan page into the plan user text; off does not", async () => {
   const root = makeRoot();
   const judged = frameReply(
     [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
