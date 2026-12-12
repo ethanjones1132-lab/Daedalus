@@ -42,8 +42,8 @@ export const FRAME_SCHEMA = {
             type: "string",
             enum: ["command", "browser_probe", "file_present", "judged_at_review"],
           },
-          commandId: { type: "string" },
-          path: { type: "string" },
+          commandId: { type: "string", maxLength: 120 },
+          path: { type: "string", maxLength: 120 },
         },
       },
     },
@@ -114,7 +114,7 @@ export function parseFrame(raw: string): FrameDraft | undefined {
     const path = item["path"];
     if (!isBoundedString(text, 1, 200)) return undefined;
     if (typeof method !== "string" || !FRAME_METHODS.has(method)) return undefined;
-    if (typeof commandId !== "string" || typeof path !== "string") return undefined;
+    if (!isBoundedString(commandId, 0, 120) || !isBoundedString(path, 0, 120)) return undefined;
     criteria.push({ text, method: method as FrameCriterionMethod, commandId, path });
   }
 
@@ -258,9 +258,46 @@ function isAbsolutePath(path: string): boolean {
 }
 
 function isUsableFilePath(path: string): boolean {
-  if (!path || path.startsWith("-")) return false;
+  if (typeof path !== "string" || !path || path !== path.trim() || path.startsWith("-")) return false;
   if (isAbsolutePath(path)) return false;
   return !path.split(/[\\/]+/).includes("..");
+}
+
+const SHELL_METACHARACTER = /[;&|<>\`$()%^\n\r]/;
+const DANGEROUS_ARGS: ReadonlySet<string> = new Set([
+  "-c", "-e", "-p", "-r", "--eval", "--print", "--import", "--require",
+  "--preload", "--loader", "--config", "--manifest-path", "--target-dir",
+]);
+
+function dangerousArg(argv: string[]): string | undefined {
+  for (const arg of argv) {
+    if (DANGEROUS_ARGS.has(arg)) return arg;
+    const eq = arg.indexOf("=");
+    if (eq > 0 && DANGEROUS_ARGS.has(arg.slice(0, eq))) return arg;
+  }
+  return undefined;
+}
+
+/** A structurally malformed draft is treated as no draft at all: the floor wins. */
+function sanitizedDraft(draft: unknown): FrameDraft | undefined {
+  if (!isRecord(draft)) return undefined;
+  const criteria = draft["criteria"];
+  const commands = draft["commands"];
+  if (!Array.isArray(criteria) || !Array.isArray(commands)) return undefined;
+  for (const criterion of criteria) {
+    if (!isRecord(criterion)) return undefined;
+    if (typeof criterion["text"] !== "string") return undefined;
+    if (typeof criterion["method"] !== "string") return undefined;
+    if (typeof criterion["commandId"] !== "string") return undefined;
+    if (typeof criterion["path"] !== "string") return undefined;
+  }
+  for (const command of commands) {
+    if (!isRecord(command)) return undefined;
+    if (typeof command["id"] !== "string") return undefined;
+    const argv = command["argv"];
+    if (!Array.isArray(argv) || !argv.every((part) => typeof part === "string")) return undefined;
+  }
+  return draft as unknown as FrameDraft;
 }
 
 /** Validate a Frame draft against the floor contract. The floor always wins. */
@@ -274,8 +311,9 @@ export function validateFrame(input: {
 }): FrameResult {
   const notes: string[] = [];
   const commands: ContractCommand[] = [...input.detected];
+  const draft = sanitizedDraft(input.draft);
 
-  if (input.draft === undefined) {
+  if (draft === undefined) {
     notes.push("frame draft unavailable; using the floor contract");
     return {
       criteria: [...input.floor],
@@ -290,7 +328,7 @@ export function validateFrame(input: {
   const usableCommandIds = new Set(takenIds);
   let acceptedDrafted = 0;
 
-  for (const command of input.draft.commands) {
+  for (const command of draft.commands) {
     const label = command.argv.join(" ");
     if (!COMMAND_ID_PATTERN.test(command.id)) {
       notes.push(`dropped command ${command.id}: id does not match ^[a-z][a-z0-9_]{1,23}$ (${label})`);
@@ -302,6 +340,22 @@ export function validateFrame(input: {
     }
     if (takenArgv.has(argvKey(command.argv))) {
       notes.push(`dropped command ${command.id}: argv duplicates an existing command (${label})`);
+      continue;
+    }
+    // Drafted commands run unattended once approved, so they are vetted harder
+    // than detected ones: only a bare executable name may be proposed.
+    const executable = command.argv[0] ?? "";
+    if (/[/\\:]/.test(executable)) {
+      notes.push(`dropped command ${command.id}: executable "${executable}" is not a bare executable name (${label})`);
+      continue;
+    }
+    if (command.argv.some((part) => SHELL_METACHARACTER.test(part))) {
+      notes.push(`dropped command ${command.id}: argv contains a shell metacharacter (${label})`);
+      continue;
+    }
+    const dangerous = dangerousArg(command.argv);
+    if (dangerous !== undefined) {
+      notes.push(`dropped command ${command.id}: argv contains dangerous argument "${dangerous}" (${label})`);
       continue;
     }
     if (classifyCommand(command.argv, input.packageJson, input.root) !== "allowlisted") {
@@ -327,19 +381,26 @@ export function validateFrame(input: {
   }
 
   const floorTexts = new Set(input.floor.map((criterion) => normalizeText(criterion.text)));
+  const draftedTexts = new Set<string>();
   const criteria: Criterion[] = [...input.floor];
   let nextNumber = 1;
 
-  for (const drafted of input.draft.criteria) {
-    if (floorTexts.has(normalizeText(drafted.text))) {
+  for (const drafted of draft.criteria) {
+    const normalized = normalizeText(drafted.text);
+    if (floorTexts.has(normalized)) {
       const clash = input.floor.find(
-        (criterion) => normalizeText(criterion.text) === normalizeText(drafted.text),
+        (criterion) => normalizeText(criterion.text) === normalized,
       );
       notes.push(
         `dropped frame criterion${clash ? ` duplicating ${clash.id}` : ""}: "${drafted.text}" repeats a floor criterion`,
       );
       continue;
     }
+    if (draftedTexts.has(normalized)) {
+      notes.push(`dropped frame criterion: "${drafted.text}" duplicates an earlier drafted criterion`);
+      continue;
+    }
+    draftedTexts.add(normalized);
 
     let method: Criterion["method"];
     switch (drafted.method) {
@@ -359,7 +420,7 @@ export function validateFrame(input: {
         } else {
           method = { kind: "judged_at_review" };
           notes.push(
-            `downgraded frame criterion "${drafted.text}": file path "${drafted.path}" is empty, absolute, contains .., or starts with -`,
+            `downgraded frame criterion "${drafted.text}": file path "${drafted.path}" is empty, absolute, contains .., starts with -, or has surrounding whitespace`,
           );
         }
         break;

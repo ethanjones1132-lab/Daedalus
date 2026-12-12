@@ -130,7 +130,18 @@ function safeScript(scripts: Record<string, string> | undefined, name: string): 
   const body = scripts?.[name];
   if (typeof body !== "string" || !body.trim()) return false;
   if (/[;&|`$<>\n\r]/.test(body) || /https?:\/\//i.test(body)) return false;
+  if (/\b(?:npm\s+(?:run|i|ci|exec)\b|bun\s+(?:run|i|x)\b|bun\s+-e\b|node\s+-e\b|python3?\s+-c\b|iwr\b|certutil\b|bitsadmin\b)/i.test(body)) return false;
   return !/\b(?:install|uninstall|add|publish|fetch|clone|pull|push|curl|wget|ssh|scp|nc|netcat|sudo|apt(?:-get)?|brew|yum|pip(?:\d)?|pipx|npx|bunx|yarn|pnpm|uv|poetry|rm|rmdir|del)\b/i.test(body);
+}
+
+/** A script is only unattended-safe when its own body and any pre/post lifecycle hook are safe. */
+function scriptAllowlisted(scripts: Record<string, string> | undefined, name: string): boolean {
+  if (!safeScript(scripts, name)) return false;
+  for (const hook of [`pre${name}`, `post${name}`]) {
+    const body = scripts?.[hook];
+    if (typeof body === "string" && body.trim() && !safeScript(scripts, hook)) return false;
+  }
+  return true;
 }
 
 function resolvedUnder(root: string | undefined, target: string): string | undefined {
@@ -171,14 +182,14 @@ export function classifyCommand(
 
   if (name === "bun") {
     if (args[0] === "test") return "allowlisted";
-    if (args[0] === "run" && typeof args[1] === "string") return safeScript(scripts, args[1]) ? "allowlisted" : "ask";
+    if (args[0] === "run" && typeof args[1] === "string") return scriptAllowlisted(scripts, args[1]) ? "allowlisted" : "ask";
     // `bun x`/`bunx` can fetch a package, so it never runs unattended.
     if (args[0] === "x") return "ask";
     return isWorkspaceFile(root, args[0]) ? "allowlisted" : "ask";
   }
   if (name === "npm") {
-    if (args[0] === "test") return safeScript(scripts, "test") ? "allowlisted" : "ask";
-    if (args[0] === "run" && typeof args[1] === "string") return safeScript(scripts, args[1]) ? "allowlisted" : "ask";
+    if (args[0] === "test") return scriptAllowlisted(scripts, "test") ? "allowlisted" : "ask";
+    if (args[0] === "run" && typeof args[1] === "string") return scriptAllowlisted(scripts, args[1]) ? "allowlisted" : "ask";
     return "ask";
   }
   if (name === "node") {

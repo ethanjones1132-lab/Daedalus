@@ -149,6 +149,14 @@ test("parseFrame accepts a valid draft and rejects missing, extra or wrong-typed
     criteria: valid.criteria,
     commands: [{ id: "unittest", argv: ["x".repeat(121)] }],
   }))).toBeUndefined();
+  expect(parseFrame(JSON.stringify({
+    criteria: [draftCriterion({ commandId: "x".repeat(121) })],
+    commands: [],
+  }))).toBeUndefined();
+  expect(parseFrame(JSON.stringify({
+    criteria: [draftCriterion({ path: "x".repeat(121) })],
+    commands: [],
+  }))).toBeUndefined();
 });
 
 test("FRAME_SCHEMA is a strict object with the drafted bounds", () => {
@@ -168,6 +176,8 @@ test("FRAME_SCHEMA is a strict object with the drafted bounds", () => {
     type: "string",
     enum: ["command", "browser_probe", "file_present", "judged_at_review"],
   });
+  expect(criteriaProps["commandId"]).toMatchObject({ type: "string", maxLength: 120 });
+  expect(criteriaProps["path"]).toMatchObject({ type: "string", maxLength: 120 });
   const commandItems = properties["commands"]!["items"] as Record<string, unknown>;
   expect(commandItems["additionalProperties"]).toBe(false);
   expect(commandItems["required"]).toEqual(["id", "argv"]);
@@ -510,4 +520,136 @@ test("downgradeUnrunnable rewrites the criterion text with the reason and remove
   expect(result.commands).toEqual([testCommand]);
   // Inputs are not mutated.
   expect(criteria[0]?.method.kind).toBe("command");
+});
+
+test("a drafted command with a path-like executable is rejected even when its bare name would be allowlisted", () => {
+  const drafted: Array<{ id: string; argv: string[] }> = [
+    { id: "path_tsc", argv: ["node_modules/.bin/tsc", "--noEmit"] },
+    { id: "path_bun", argv: ["./bun", "test"] },
+    { id: "path_py", argv: ["/usr/bin/python", "-m", "pytest"] },
+    { id: "path_win", argv: ["C:\\tools\\bun.exe", "test"] },
+    { id: "bare_ok", argv: ["bun", "test"] },
+  ];
+  const result = validate({
+    draft: draft({
+      criteria: drafted.map((command) => draftCriterion({
+        text: `${command.id} passes`,
+        method: "command",
+        commandId: command.id,
+      })),
+      commands: drafted,
+    }),
+  });
+
+  expect(result.commands.map((command) => command.id)).toEqual(["bare_ok"]);
+  const byText = new Map(result.criteria.map((criterion) => [criterion.text, criterion]));
+  for (const command of drafted.slice(0, 4)) {
+    expect(byText.get(`${command.id} passes`)?.method).toEqual({ kind: "judged_at_review" });
+    expect(result.notes.join("\n")).toContain(command.id);
+  }
+  expect(byText.get("bare_ok passes")?.method).toEqual({ kind: "command", commandId: "bare_ok" });
+});
+
+test("every shell metacharacter or a newline in any drafted argv element rejects the command", () => {
+  const metachars = [";", "&", "|", "<", ">", "`", "$", "(", ")", "%", "^", "\n"];
+  for (const metachar of metachars) {
+    const result = validate({
+      draft: draft({
+        criteria: [draftCriterion({ text: "meta passes", method: "command", commandId: "meta_cmd" })],
+        commands: [{ id: "meta_cmd", argv: ["bun", "test", `src${metachar}evil`] }],
+      }),
+    });
+    expect(result.commands).toEqual([]);
+    expect(result.criteria[0]?.method).toEqual({ kind: "judged_at_review" });
+    expect(result.notes.join("\n")).toContain("meta_cmd");
+  }
+});
+
+test("every listed dangerous flag rejects an otherwise allowlisted drafted command", () => {
+  const tokens = [
+    "-c", "-e", "-p", "-r", "--eval", "--print", "--import", "--require",
+    "--preload", "--loader", "--config", "--manifest-path", "--target-dir",
+  ];
+  for (const token of tokens) {
+    const result = validate({
+      draft: draft({
+        criteria: [draftCriterion({ text: "danger passes", method: "command", commandId: "danger_cmd" })],
+        commands: [{ id: "danger_cmd", argv: ["cargo", "test", token, "evil"] }],
+      }),
+    });
+    expect(result.commands).toEqual([]);
+    expect(result.criteria[0]?.method).toEqual({ kind: "judged_at_review" });
+    expect(result.notes.join("\n")).toContain("danger_cmd");
+  }
+});
+
+test("a drafted criterion duplicating an earlier drafted criterion is dropped", () => {
+  const result = validate({
+    draft: draft({
+      criteria: [
+        draftCriterion({ text: "The new behaviour works" }),
+        draftCriterion({ text: "  the NEW   behaviour\nworks " }),
+        draftCriterion({ text: "something else entirely" }),
+      ],
+    }),
+  });
+
+  expect(result.criteria.map((criterion) => criterion.id)).toEqual(["F1", "F2"]);
+  expect(result.criteria.map((criterion) => criterion.text)).toEqual([
+    "The new behaviour works",
+    "something else entirely",
+  ]);
+  expect(result.notes.join("\n")).toContain("duplicates");
+});
+
+test("file_present with leading or trailing whitespace in the path is downgraded", () => {
+  const badPaths = [" src/app.ts", "src/app.ts ", "\tsrc/app.ts"];
+  const result = validate({
+    draft: draft({
+      criteria: [
+        ...badPaths.map((path, index) => draftCriterion({
+          text: `whitespace file ${index} exists`,
+          method: "file_present",
+          path,
+        })),
+        draftCriterion({ text: "good file exists", method: "file_present", path: "src/app.ts" }),
+      ],
+    }),
+  });
+
+  for (const criterion of result.criteria.slice(0, badPaths.length)) {
+    expect(criterion.method).toEqual({ kind: "judged_at_review" });
+  }
+  expect(result.criteria.at(-1)?.method).toEqual({ kind: "file_present", path: "src/app.ts" });
+});
+
+test("validateFrame never throws on a malformed draft and falls back to the floor with a note", () => {
+  const floor = [commandCriterion("R1", "test", "the test suite passes")];
+  const malformed: unknown[] = [
+    null,
+    "draft",
+    42,
+    [],
+    {},
+    { commands: [] },
+    { criteria: [draftCriterion()] },
+    { criteria: "nope", commands: [] },
+    { criteria: [draftCriterion()], commands: "nope" },
+    { criteria: [draftCriterion()], commands: [{ id: "a_cmd", argv: "bun test" }] },
+    { criteria: [{ ...draftCriterion(), text: 123 }], commands: [] },
+    { criteria: [null], commands: [] },
+    { criteria: [draftCriterion()], commands: [null] },
+    { criteria: [draftCriterion()], commands: [{ id: "a_cmd", argv: ["bun", 3] }] },
+  ];
+  for (const bad of malformed) {
+    const result = validate({
+      draft: bad as FrameDraft,
+      floor,
+      detected: [testCommand],
+    });
+    expect(result.criteria).toEqual(floor);
+    expect(result.commands).toEqual([testCommand]);
+    expect(result.notes.join("\n")).toContain("frame draft unavailable");
+    expect(result.executable).toBe(true);
+  }
 });

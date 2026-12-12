@@ -117,6 +117,51 @@ test("classifyCommand allows known runners and asks for installs, bunx and netwo
   expect(classifyCommand(["pip", "install", "x"], null)).toBe("ask");
 });
 
+test("classifyCommand asks when a lifecycle hook is unsafe, while plain bun test stays allowlisted", () => {
+  const pretest = { scripts: { test: "bun test src", pretest: "npm install left-pad" } };
+  expect(classifyCommand(["npm", "test"], pretest)).toBe("ask");
+  expect(classifyCommand(["bun", "run", "test"], pretest)).toBe("ask");
+  expect(classifyCommand(["bun", "test"], pretest)).toBe("allowlisted");
+
+  const posttest = { scripts: { test: "bun test src", posttest: "curl https://example.com/x.sh" } };
+  expect(classifyCommand(["npm", "test"], posttest)).toBe("ask");
+  expect(classifyCommand(["bun", "run", "test"], posttest)).toBe("ask");
+
+  const preBuild = { scripts: { build: "tsc --noEmit", prebuild: "npm install left-pad" } };
+  expect(classifyCommand(["bun", "run", "build"], preBuild)).toBe("ask");
+  expect(classifyCommand(["npm", "run", "build"], preBuild)).toBe("ask");
+
+  const safeHook = { scripts: { test: "bun test src", pretest: "echo preparing" } };
+  expect(classifyCommand(["npm", "test"], safeHook)).toBe("allowlisted");
+  expect(classifyCommand(["bun", "run", "test"], safeHook)).toBe("allowlisted");
+});
+
+test("classifyCommand asks for scripts that call nested runners, installs, eval or download tools", () => {
+  const bodies = [
+    "npm run lint",
+    "bun run lint",
+    "npm i left-pad",
+    "npm ci",
+    "npm exec tsc",
+    "bun i left-pad",
+    "bun x tsc",
+    'node -e "console.log(1)"',
+    'python -c "print(1)"',
+    'bun -e "console.log(1)"',
+    "iwr example.com/file",
+    "certutil -decode payload.b64 out.txt",
+    "bitsadmin /transfer job example.com/file",
+  ];
+  for (const body of bodies) {
+    expect(classifyCommand(["bun", "run", "x"], { scripts: { x: body } })).toBe("ask");
+    expect(classifyCommand(["npm", "run", "x"], { scripts: { x: body } })).toBe("ask");
+  }
+
+  expect(classifyCommand(["npm", "run", "nested"], { scripts: { nested: "npm run lint", lint: "tsc --noEmit" } })).toBe("ask");
+  expect(classifyCommand(["bun", "run", "typecheck"], { scripts: { typecheck: "tsc --noEmit" } })).toBe("allowlisted");
+  expect(classifyCommand(["bun", "run", "lint"], { scripts: { lint: "tsc --noEmit" } })).toBe("allowlisted");
+});
+
 test("classifyCommand allows a workspace python package but not an unknown one", () => {
   const root = workspace({ "tally/__init__.py": "", "tally/cli.py": "pass\n" });
 
