@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PY, classifyCommand } from "./commands";
+import { noNetworkEnv, spawnBounded } from "./experiment";
 import type { FactSheet } from "./types";
 import { namedTestCommand, suiteCommand, vetCallExample, vetCliExample, vetPath } from "./vetting";
 
@@ -12,6 +13,12 @@ function tempRoot(): string {
   const root = mkdtempSync(join(tmpdir(), "jarvis-stage-vetting-"));
   temps.push(root);
   return root;
+}
+
+function writeFixture(root: string, relative: string, contents: string): void {
+  const target = join(root, relative);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, contents);
 }
 
 function facts(overrides: Partial<FactSheet> = {}): FactSheet {
@@ -96,23 +103,75 @@ test("namedTestCommand refuses a test not in the index", () => {
   });
 });
 
-test("namedTestCommand builds a dotted unittest id", () => {
+test("namedTestCommand builds a discover command for a Class.method python test", () => {
   const indexed = facts({
     tests: [
       { file: "tests/test_x.py", name: "Paging.test_last", runner: "python" },
+      { file: "test_y.py", name: "Paging.test_last", runner: "python" },
       { file: "src/a.test.ts", name: "counts words correctly", runner: "bun" },
       { file: "src/b.test.ts", name: "a+b (fast)", runner: "bun" },
     ],
   });
 
   expect(namedTestCommand({ file: "tests/test_x.py", name: "Paging.test_last" }, indexed, 2)).toMatchObject({
-    command: { id: "t_2", argv: [PY, "-m", "unittest", "tests.test_x.Paging.test_last"] },
+    command: {
+      id: "t_2",
+      argv: [PY, "-m", "unittest", "discover", "-s", "tests", "--pattern", "test_x.py", "-k", "Paging.test_last"],
+    },
+  });
+  expect(namedTestCommand({ file: "test_y.py", name: "Paging.test_last" }, indexed, 3)).toMatchObject({
+    command: {
+      id: "t_3",
+      argv: [PY, "-m", "unittest", "discover", "-s", ".", "--pattern", "test_y.py", "-k", "Paging.test_last"],
+    },
   });
   expect(namedTestCommand({ file: "src/a.test.ts", name: "counts words correctly" }, indexed, 0)).toMatchObject({
-    command: { id: "t_0", argv: ["bun", "--no-install", "test", "src/a.test.ts", "-t", "counts words correctly"] },
+    command: { id: "t_0", argv: ["bun", "--no-install", "test", "./src/a.test.ts", "-t", "counts words correctly"] },
   });
   expect(namedTestCommand({ file: "src/b.test.ts", name: "a+b (fast)" }, indexed, 1)).toMatchObject({
-    command: { id: "t_1", argv: ["bun", "--no-install", "test", "src/b.test.ts", "-t", "a\\+b \\(fast\\)"] },
+    command: { id: "t_1", argv: ["bun", "--no-install", "test", "./src/b.test.ts", "-t", "a\\+b \\(fast\\)"] },
+  });
+});
+
+test("namedTestCommand uses a pytest node id for a bare python test function", () => {
+  const withPytest = facts({
+    tests: [{ file: "tests/test_x.py", name: "test_bare", runner: "python" }],
+    modules: { pytest: true, localTsc: false },
+  });
+  expect(namedTestCommand({ file: "tests/test_x.py", name: "test_bare" }, withPytest, 1)).toMatchObject({
+    command: { id: "t_1", argv: [PY, "-m", "pytest", "-q", "tests/test_x.py::test_bare"] },
+  });
+
+  const withoutPytest = facts({
+    tests: [{ file: "tests/test_x.py", name: "test_bare", runner: "python" }],
+  });
+  expect(namedTestCommand({ file: "tests/test_x.py", name: "test_bare" }, withoutPytest, 1)).toMatchObject({
+    problem: expect.stringContaining("pytest"),
+  });
+});
+
+test("classifyCommand allows the named python shapes and still asks for hostile variants", () => {
+  expect(classifyCommand(
+    [PY, "-m", "unittest", "discover", "-s", "tests", "--pattern", "test_x.py", "-k", "Paging.test_last"], null,
+  )).toBe("allowlisted");
+  expect(classifyCommand(
+    [PY, "-m", "unittest", "discover", "-s", ".", "--pattern", "test_y.py", "-k", "Paging.test_last"], null,
+  )).toBe("allowlisted");
+  expect(classifyCommand([PY, "-m", "pytest", "-q", "tests/test_x.py::test_bare"], null)).toBe("allowlisted");
+
+  expect(classifyCommand(
+    [PY, "-m", "unittest", "discover", "-s", "tests", "--pattern", "../evil.py", "-k", "Paging.test_last"], null,
+  )).toBe("ask");
+  expect(classifyCommand(
+    [PY, "-m", "unittest", "discover", "-s", "../outside", "--pattern", "test_x.py", "-k", "Paging.test_last"], null,
+  )).toBe("ask");
+  expect(classifyCommand([PY, "-m", "pytest", "-q", "tests/test_x.py::test_bare/../x"], null)).toBe("ask");
+
+  const hostile = facts({
+    tests: [{ file: "tests/test_x.py", name: "Paging.test_last/../x", runner: "python" }],
+  });
+  expect(namedTestCommand({ file: "tests/test_x.py", name: "Paging.test_last/../x" }, hostile, 0)).toMatchObject({
+    problem: expect.any(String),
   });
 });
 
@@ -129,15 +188,25 @@ test("vetCliExample rejects hostile args", () => {
     "$(x)",
     "%PATH%",
     "x".repeat(41),
+    "-o../out.txt",
+    "-o/etc/x",
+    "-o\\Users\\x",
+    "-o//host/share/x",
+    "@../x",
+    "@/etc/x",
+    "a\u0000b",
+    "a\nb",
+    "a\rb",
+    "a\tb",
   ];
 
   for (const arg of hostile) {
-    expect(vetCliExample({ ...base, args: [arg] }), arg).not.toBeNull();
+    expect(vetCliExample({ ...base, args: [arg] }), JSON.stringify(arg)).not.toBeNull();
   }
   expect(vetCliExample({ ...base, args: ["1", "2", "3", "4", "5"] })).not.toBeNull();
   expect(vetCliExample({ ...base, args: [], stdin: "x".repeat(201) })).not.toBeNull();
 
-  for (const arg of ["--ignore-case", "report.csv", "3"]) {
+  for (const arg of ["--ignore-case", "report.csv", "3", "--output=report.txt"]) {
     expect(vetCliExample({ ...base, args: [arg] }), arg).toBeNull();
   }
 });
@@ -187,6 +256,10 @@ test("vetPath accepts workspace-relative paths and rejects escapes and secret fi
   expect(vetPath("/etc/x")).not.toBeNull();
   expect(vetPath("C:\\x")).not.toBeNull();
   expect(vetPath("config/.env")).not.toBeNull();
+  expect(vetPath("config/.ENV")).not.toBeNull();
+  expect(vetPath("config/.Env.local")).not.toBeNull();
+  expect(vetPath("a/./b.py")).toBeNull();
+  expect(vetPath("a./b.py")).not.toBeNull();
   expect(vetPath("cert.pem")).not.toBeNull();
   expect(vetPath("a".repeat(120))).not.toBeNull();
 });
@@ -206,3 +279,81 @@ test("namedTestCommand refuses a file the vetter rejects and a title the vetter 
     problem: expect.any(String),
   });
 });
+
+test("vetPath rejects node_modules. forms that Windows strips to node_modules", () => {
+  const forms = ["node_modules./x.js", "a/node_modules./x.js", "NODE_MODULES./pkg/x.js"];
+  for (const path of forms) {
+    expect(vetPath(path), path).not.toBeNull();
+    expect(vetCliExample({ runtime: "bun", entry: path, args: [], stdin: "" }), path).not.toBeNull();
+    expect(vetCallExample({
+      runtime: "bun",
+      module: path,
+      exportName: "parse",
+      argsJson: "[]",
+      valueJson: "null",
+      outcome: "returns",
+    }), path).not.toBeNull();
+  }
+});
+
+test("vetting rejects prototype-chain runtime names with a problem, not a throw", () => {
+  for (const runtime of ["constructor", "__proto__", "toString"]) {
+    expect(vetCliExample({ runtime, entry: "app.py", args: [], stdin: "" }), runtime).not.toBeNull();
+    expect(vetCallExample({
+      runtime,
+      module: "src/lib.ts",
+      exportName: "parse",
+      argsJson: "[]",
+      valueJson: "null",
+      outcome: "returns",
+    }), runtime).not.toBeNull();
+  }
+});
+
+async function runNamedPythonTest(lastBody: string) {
+  const root = tempRoot();
+  writeFixture(root, "tests/test_x.py", [
+    "import unittest",
+    "",
+    "",
+    "class Paging(unittest.TestCase):",
+    "    def test_first(self):",
+    "        pass",
+    "",
+    "    def test_last(self):",
+    `        ${lastBody}`,
+    "",
+  ].join("\n"));
+  const indexed = facts({
+    tests: [{ file: "tests/test_x.py", name: "Paging.test_last", runner: "python" }],
+  });
+  const built = namedTestCommand({ file: "tests/test_x.py", name: "Paging.test_last" }, indexed, 0);
+  if (!("command" in built)) throw new Error(`named python test was refused: ${built.problem}`);
+  return spawnBounded({
+    argv: built.command.argv,
+    cwd: root,
+    env: noNetworkEnv(process.env),
+    timeoutMs: 20_000,
+    signal: new AbortController().signal,
+  });
+}
+
+test("namedTestCommand runs exactly the named python test", async () => {
+  const result = await runNamedPythonTest("self.assertEqual(1 + 1, 2)");
+
+  expect(result.spawnError).toBeNull();
+  expect(result.timedOut).toBe(false);
+  expect(result.exitCode).toBe(0);
+  expect(result.output).toContain("Ran 1 test");
+  expect(result.output).toContain("OK");
+}, 30_000);
+
+test("namedTestCommand reports a failing named python test with a non-zero exit", async () => {
+  const result = await runNamedPythonTest("self.assertEqual(1, 2)");
+
+  expect(result.spawnError).toBeNull();
+  expect(result.timedOut).toBe(false);
+  expect(result.exitCode).not.toBe(0);
+  expect(result.output).toContain("Ran 1 test");
+  expect(result.output).toContain("FAILED");
+}, 30_000);
