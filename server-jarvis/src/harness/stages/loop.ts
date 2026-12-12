@@ -1,9 +1,9 @@
 import { MAX_ATTACHMENTS, MIN_ATTACHMENT_MS, type AttachmentEvidence, type SelectorLoopResult } from "../selector-loop";
 import { renderStateCard, setPlan, type StateCardBudget, type WorkLedger } from "../work-ledger";
-import { passingCount, recordDecision } from "./ledger";
+import { criterionStatus, openCriteria, passingCount, recordDecision } from "./ledger";
 import { evaluateMove, normalizeCauseRef } from "./decide";
 import { renderStageReport } from "./deliver";
-import type { StageDecision, StageName, TaskKind } from "./types";
+import type { Criterion, StageDecision, StageName, TaskKind } from "./types";
 import { qualityFor } from "./quality";
 import { renderPlanCard, stepDone } from "./plan";
 import { renderFacts } from "./survey";
@@ -36,6 +36,38 @@ export const STAGE_WORKER_GUIDE = [
   "Contract commands: use the supplied command IDs and argv exactly as listed in the state card; do not invent commands.",
 ].join("\n");
 
+// Tiered ledgers only (R2): the contract at the current hash. A quote-origin
+// criterion already passing at the start keeps that label only while it still
+// passes; a current regression reads red again.
+function liveCriterionLine(ledger: WorkLedger, criterion: Criterion, currentHash: string): string {
+  const { status } = criterionStatus(ledger, criterion, currentHash);
+  if (status === "not_judged") return `${criterion.id} · judged · the reviewer will ask: ${criterion.text}`;
+  const method = criterion.method.kind === "judged_at_review" ? "judged"
+    : criterion.method.kind === "command" ? `command:${criterion.method.commandId}`
+      : criterion.method.kind;
+  const quoteAtStart = criterion.origin !== undefined && "quote" in criterion.origin
+    && (ledger.greenAtStart ?? []).includes(criterion.id);
+  const statusLabel = status === "passed" && quoteAtStart
+    ? "already passing at the start"
+    : status === "passed" ? "green"
+      : status === "failed" || status === "open" ? "red"
+        : status === "contested" ? "contested"
+          : "judged";
+  return `${criterion.id} · ${method} · ${statusLabel} · ${criterion.text}`;
+}
+
+function renderConstraints(ledger: WorkLedger): string {
+  const lines: string[] = [];
+  for (const criterion of ledger.criteria ?? []) {
+    const method = criterion.method;
+    if (method.kind === "unchanged") lines.push(`- do not change ${method.path}`);
+  }
+  if (ledger.sizeHint === "minimal") {
+    lines.push("- keep the change minimal: only what the request needs, no extra guards, comments or refactors");
+  }
+  return lines.length > 0 ? ["Limits set by the request:", ...lines].join("\n") : "";
+}
+
 export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopResult> {
   const now = input.now ?? Date.now;
   let attachments = 0;
@@ -58,16 +90,24 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
   const announceDoneSteps = (snapshot: WorkLedger, hash: string): void => {
     const steps = snapshot.steps ?? [];
     if (steps.length === 0) return;
+    const tiered = snapshot.tier !== undefined;
     for (const step of steps) {
-      // Task 12 owns the v2 step trace; until then the legacy trace stays
-      // strictly as it was. Steps still carry prediction/observation at
-      // runtime (persisted v1 steps and the legacy validator's output).
+      if (!stepDone(snapshot, step, hash)) continue;
+      if (tiered) {
+        // V2 steps trace once per step id, with the criteria they turn green.
+        if (announcedStepIds.has(step.id)) continue;
+        announcedStepIds.add(step.id);
+        const closes = [...(step.closes ?? [])];
+        const redAtStart = [...(step.redAtStart ?? [])];
+        trace("plan", [step.id], { stepId: step.id, closes, redAtStart, held: redAtStart.length > 0 });
+        continue;
+      }
+      // Legacy steps keep the prediction/observation trace exactly as it was.
       const legacy = step as unknown as { prediction?: unknown; observation?: unknown };
       const prediction = typeof legacy.prediction === "string" ? legacy.prediction : "";
       const observation = typeof legacy.observation === "string" ? legacy.observation : "";
       const key = `${step.id}|${observation}|${prediction}`;
       if (announcedStepIds.has(key)) continue;
-      if (!stepDone(snapshot, step, hash)) continue;
       announcedStepIds.add(key);
       trace("plan", [step.id], { stepId: step.id, prediction, observation, observed: "pass" });
     }
@@ -97,18 +137,48 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
     const quality = input.qualityCore
       ? qualityFor(harnessId === "worker" ? "worker" : "planner", kind)
       : { text: "", pages: [] as string[] };
-    const criteria = (ledger.criteria ?? []).map((criterion) => {
+    // Worker briefs on tiered ledgers sample one hash and then read one
+    // ledger snapshot for every section below; every other brief keeps
+    // today's rendering byte for byte.
+    const live = harnessId === "worker" && ledger.tier !== undefined;
+    let briefLedger = ledger;
+    let liveHash = currentHash;
+    if (live) {
+      liveHash = await input.contentHash();
+      currentHash = liveHash;
+      briefLedger = input.ledger();
+    }
+    const criteria = (briefLedger.criteria ?? []).map((criterion) => {
+      if (live) return liveCriterionLine(briefLedger, criterion, liveHash);
       const method = criterion.method.kind === "command" ? `command:${criterion.method.commandId}` : criterion.method.kind;
       return `${criterion.id} · ${method} · ${criterion.text}`;
     });
-    const commands = (ledger.commands ?? []).map((command) => `${command.id}: ${JSON.stringify(command.argv)}`);
+    const commands = (briefLedger.commands ?? []).map((command) => `${command.id}: ${JSON.stringify(command.argv)}`);
     const contract = [
-      criteria.length > 0 ? `Criteria (id · method · text):\n${criteria.join("\n")}` : "Criteria: none",
+      criteria.length > 0
+        ? `${live ? "Criteria (id · method · status · text):" : "Criteria (id · method · text):"}\n${criteria.join("\n")}`
+        : "Criteria: none",
       commands.length > 0 ? `Contract commands:\n${commands.join("\n")}` : "Contract commands: none",
     ].join("\n");
+    const constraints = live ? renderConstraints(briefLedger) : "";
+    const extrasLine = live && briefLedger.taskKind === "build" && (briefLedger.extras?.length ?? 0) > 0
+      && openCriteria(briefLedger, liveHash).length === 0
+      ? `All required items pass. Optional extras, only if each keeps every item green: ${briefLedger.extras!.join("; ")}`
+      : "";
     let factsText = "";
     let planCard = "";
-    if (harnessId === "worker" && (ledger.facts || ledger.steps?.length)) {
+    if (live) {
+      // Same sampled hash and snapshot as the contract above: no re-read, no
+      // second hash just for facts/plan.
+      if (briefLedger.steps?.length) announceDoneSteps(briefLedger, liveHash);
+      if (briefLedger.facts) {
+        const rendered = renderFacts(briefLedger.facts, liveHash, 400);
+        factsText = briefLedger.facts.contentHash !== liveHash
+          ? rendered.split("\n").filter((line) => !line.startsWith("Files:")).join("\n")
+          : rendered;
+      }
+      if (briefLedger.steps?.length) planCard = renderPlanCard(briefLedger, liveHash);
+    } else if (harnessId === "worker" && (ledger.facts || ledger.steps?.length)) {
       const attachHash = await input.contentHash();
       currentHash = attachHash;
       const fresh = input.ledger();
@@ -121,8 +191,8 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
       }
       if (fresh.steps?.length) planCard = renderPlanCard(fresh, attachHash);
     }
-    const brief = [firstLine, quality.text, STAGE_WORKER_GUIDE,
-      contract, factsText, planCard, stateCard("maker"), `Request: ${input.request}`].filter(Boolean).join("\n\n");
+    const brief = [firstLine, quality.text, STAGE_WORKER_GUIDE, constraints,
+      contract, factsText, planCard, extrasLine, stateCard("maker"), `Request: ${input.request}`].filter(Boolean).join("\n\n");
     const evidence = await input.runAttachment(harnessId, brief);
     attachments += 1;
     if (evidence.written_paths) changedFiles = [...new Set([...changedFiles, ...evidence.written_paths])];

@@ -21,6 +21,14 @@ function failFirstCheck(onState: StageLoopInput["onState"]): void {
   }).ledger);
 }
 
+function addExampleRecord(onState: StageLoopInput["onState"], exampleId: string, outcome: "pass" | "fail"): void {
+  onState((ledger) => addRecord(ledger, {
+    kind: "example", checkId: exampleId, label: exampleId, contentHash: "hash",
+    outcome, exitCode: outcome === "pass" ? 0 : 1,
+    durationMs: 1, errors: [], errorsOmitted: 0, tail: outcome === "pass" ? "passing" : "failing",
+  }).ledger);
+}
+
 function markFileWritten(onState: StageLoopInput["onState"]): void {
   onState((ledger) => ({
     ...ledger,
@@ -38,7 +46,12 @@ function setup(options: {
   replans?: number;
   deadlineAt?: number;
   hash?: string;
+  hashes?: string[];
   taskKind?: TaskKind;
+  tier?: WorkLedger["tier"];
+  criteria?: Criterion[];
+  greenAtStart?: string[];
+  sizeHint?: WorkLedger["sizeHint"];
   facts?: FactSheet;
   steps?: PlanStep[];
   extras?: string[];
@@ -46,8 +59,11 @@ function setup(options: {
   onAttachment?: (index: number, onState: StageLoopInput["onState"]) => void;
 } = {}) {
   let ledger: WorkLedger = { ...createLedger({ workId: "work", sessionId: "session", objective: "Update the cart total", workspace: "" }),
-    version: 3, engine: "stage", criteria: options.noCriteria ? [] : [criterion], commands: [], records: [], decisions: [],
+    version: 3, engine: "stage", criteria: options.criteria ?? (options.noCriteria ? [] : [criterion]), commands: [], records: [], decisions: [],
     taskKind: options.taskKind,
+    ...(options.tier ? { tier: options.tier } : {}),
+    ...(options.greenAtStart ? { greenAtStart: options.greenAtStart } : {}),
+    ...(options.sizeHint ? { sizeHint: options.sizeHint } : {}),
     ...(options.facts ? { facts: options.facts } : {}),
     ...(options.steps ? { steps: options.steps } : {}),
     ...(options.extras ? { extras: options.extras } : {}),
@@ -58,11 +74,17 @@ function setup(options: {
   const traces: StageName[] = [];
   const traceRows: Array<{ stage: StageName; refs: string[]; output: unknown }> = [];
   let decisionIndex = 0;
+  let hashCallCount = 0;
   const onState: StageLoopInput["onState"] = (update) => { ledger = update(ledger); };
   const input: StageLoopInput = {
     request: "Build it", signal: new AbortController().signal, deadlineAt: options.deadlineAt ?? 600_000, now: () => now,
     ledger: () => ledger, onState,
-    contentHash: async () => options.hash ?? "hash", gaps: [], planAtStart: options.planAtStart ?? false,
+    contentHash: async () => {
+      hashCallCount += 1;
+      return options.hashes
+        ? options.hashes[Math.min(hashCallCount - 1, options.hashes.length - 1)]!
+        : options.hash ?? "hash";
+    }, gaps: [], planAtStart: options.planAtStart ?? false,
     qualityCore: options.qualityCore ?? false,
     runAttachment: async (harnessId, brief) => {
       briefs.push(brief);
@@ -76,7 +98,7 @@ function setup(options: {
     review: options.review ?? (async () => ({ action: "deliver" })),
     trace: (stage, refs, output) => { traces.push(stage); traceRows.push({ stage, refs, output }); },
   };
-  return { input, briefs, harnesses, traces, traceRows, getLedger: () => ledger };
+  return { input, briefs, harnesses, traces, traceRows, getLedger: () => ledger, hashCalls: () => hashCallCount };
 }
 
 test("review followed by segment-review deliver returns final success", async () => {
@@ -375,4 +397,172 @@ test("the replan move calls input.replan and sends no planner attachment when it
   const without = setup({ decisions: [decision("replan", { reason: "typecheck still fails" }), decision("deliver_partial")] });
   await runStageLoop(without.input);
   expect(without.harnesses.filter((id) => id === "planner")).toHaveLength(1);
+});
+
+test("extras are absent while any required item is red and appear once all pass", async () => {
+  const ctx = setup({
+    tier: "M", taskKind: "build", extras: ["add usage docs", "add --json output"],
+    criteria: [{ id: "F1", text: "the cli sums numbers", method: { kind: "example", exampleId: "ex-1" }, source: "derived" }],
+    decisions: [decision("next_step"), decision("deliver_partial")],
+    onAttachment: (index, onState) => { if (index === 0) addExampleRecord(onState, "ex-1", "pass"); },
+  });
+  await runStageLoop(ctx.input);
+  expect(ctx.briefs[0]).not.toContain("All required items pass. Optional extras");
+  expect(ctx.briefs[0]).not.toContain("add usage docs");
+  expect(ctx.briefs[1]).toContain("All required items pass. Optional extras, only if each keeps every item green: add usage docs; add --json output");
+  // The extras line sits after the contract and before the request.
+  const extrasAt = ctx.briefs[1]!.indexOf("All required items pass.");
+  expect(extrasAt).toBeGreaterThan(ctx.briefs[1]!.indexOf("Criteria (id"));
+  expect(extrasAt).toBeLessThan(ctx.briefs[1]!.indexOf("Request: Build it"));
+});
+
+test("extras never appear for change or fix kinds", async () => {
+  for (const taskKind of ["change", "fix"] as const) {
+    const ctx = setup({
+      tier: "M", taskKind, extras: ["add usage docs"],
+      criteria: [{ id: "F1", text: "the cli sums numbers", method: { kind: "example", exampleId: "ex-1" }, source: "derived" }],
+      decisions: [decision("deliver_partial")],
+    });
+    addExampleRecord(ctx.input.onState, "ex-1", "pass");
+    await runStageLoop(ctx.input);
+    expect(ctx.briefs[0]).not.toContain("All required items pass. Optional extras");
+    expect(ctx.briefs[0]).not.toContain("add usage docs");
+  }
+});
+
+test("constraints come before the contract and carry the minimal line", async () => {
+  const ctx = setup({
+    tier: "M", taskKind: "change", sizeHint: "minimal",
+    criteria: [
+      { id: "F1", text: "the cli sums numbers", method: { kind: "example", exampleId: "ex-1" }, source: "derived" },
+      { id: "U1", text: "the parser stays as is", method: { kind: "unchanged", path: "src/keep.ts", sha256: "abc" }, source: "derived" },
+      { id: "U2", text: "the docs stay as is", method: { kind: "unchanged", path: "src/other.ts", sha256: null }, source: "derived" },
+    ],
+    decisions: [decision("deliver_partial")],
+  });
+  await runStageLoop(ctx.input);
+  const brief = ctx.briefs[0]!;
+  expect(brief).toContain([
+    "Limits set by the request:",
+    "- do not change src/keep.ts",
+    "- do not change src/other.ts",
+    "- keep the change minimal: only what the request needs, no extra guards, comments or refactors",
+  ].join("\n"));
+  const limitsAt = brief.indexOf("Limits set by the request:");
+  expect(limitsAt).toBeGreaterThan(brief.indexOf("do not invent commands"));
+  expect(limitsAt).toBeLessThan(brief.indexOf("Criteria (id"));
+
+  const unconstrained = setup({
+    tier: "M", taskKind: "change",
+    criteria: [{ id: "F1", text: "the cli sums numbers", method: { kind: "example", exampleId: "ex-1" }, source: "derived" }],
+    decisions: [decision("deliver_partial")],
+  });
+  await runStageLoop(unconstrained.input);
+  expect(unconstrained.briefs[0]).not.toContain("Limits set by the request:");
+});
+
+test("live status shows red, judged and already-passing", async () => {
+  const ctx = setup({
+    tier: "M", taskKind: "build", greenAtStart: ["F2"],
+    criteria: [
+      { id: "F3", text: "the cli sums numbers", method: { kind: "example", exampleId: "ex-3" }, source: "derived" },
+      { id: "F7", text: "the output reads clearly", method: { kind: "judged_at_review" }, source: "derived" },
+      { id: "F2", text: "the flag already works", method: { kind: "example", exampleId: "ex-2" }, source: "derived", origin: { quote: "works as requested" } },
+      { id: "F9", text: "the suite passes", method: { kind: "command", commandId: "check-9" }, source: "derived" },
+    ],
+    decisions: [decision("next_step"), decision("deliver_partial")],
+    onAttachment: (index, onState) => { if (index === 0) addExampleRecord(onState, "ex-2", "fail"); },
+  });
+  addExampleRecord(ctx.input.onState, "ex-2", "pass");
+  ctx.input.onState((ledger) => addRecord(ledger, {
+    kind: "command", checkId: "check-9", label: "check-9", contentHash: "hash", outcome: "pass", exitCode: 0,
+    durationMs: 1, errors: [], errorsOmitted: 0, tail: "passing",
+  }).ledger);
+  await runStageLoop(ctx.input);
+  expect(ctx.briefs[0]).toContain("F3 · example · red · the cli sums numbers");
+  expect(ctx.briefs[0]).toContain("F9 · command:check-9 · green · the suite passes");
+  expect(ctx.briefs[0]).toContain("F7 · judged · the reviewer will ask: the output reads clearly");
+  expect(ctx.briefs[0]).toContain("F2 · example · already passing at the start · the flag already works");
+  // A current regression is red again; the at-start label must not mask it.
+  expect(ctx.briefs[1]).toContain("F2 · example · red · the flag already works");
+  expect(ctx.briefs[1]).not.toContain("already passing at the start");
+});
+
+test("a ledger without the new fields gives today's brief", async () => {
+  const ctx = setup({ decisions: [decision("deliver_partial")] });
+  await runStageLoop(ctx.input);
+  expect(ctx.briefs[0]).toBe(`Run checks yourself with \`run_check\` whenever a step should be testable.
+Fix located errors at their file and line.
+Read only the lines you need with \`read_file\` offset and limit, then change them with \`edit_lines\`, using the \`sha8\` from the read footer.
+Create new files with \`write_file\`; never re-read a file you just wrote or edited, because the result shows the new lines and \`sha8\`.
+Finish with exactly one move.
+Use \`review\` only when every criterion has a passing run on the current files.
+When stuck, use \`deliver_partial\` with a cause (record id, criterion id or gap).
+Use \`ask\` only for a permission, credential or fact only the owner can give.
+Criteria: id · method · text. Methods: command (\`run_check\`), browser_probe, file_present, judged_at_review.
+Contract commands: use the supplied command IDs and argv exactly as listed in the state card; do not invent commands.
+
+Criteria (id · method · text):
+c1 · command:check · feature works
+Contract commands: none
+
+Objective: Update the cart total
+Budget: segment 1 · 1 segment left · 10 min left in segment · 10 min left in session · 4 attachments left
+
+Request: Build it`);
+});
+
+test("a done step is traced once with held", async () => {
+  const ctx = setup({
+    tier: "M", taskKind: "build",
+    criteria: [{ id: "F3", text: "the cli sums numbers", method: { kind: "example", exampleId: "ex-3" }, source: "derived" }],
+    steps: [{ id: "S1", intent: "make the cli sum", files: ["src/cli.ts"], closes: ["F3"], redAtStart: ["F3"] }],
+    decisions: [decision("next_step"), decision("deliver_partial")],
+    onAttachment: (index, onState) => { if (index === 0) addExampleRecord(onState, "ex-3", "pass"); },
+  });
+  await runStageLoop(ctx.input);
+  const planRows = ctx.traceRows.filter((row) => row.stage === "plan");
+  expect(planRows).toHaveLength(1);
+  expect(planRows[0]!.refs).toEqual(["S1"]);
+  expect(planRows[0]!.output).toEqual({ stepId: "S1", closes: ["F3"], redAtStart: ["F3"], held: true });
+
+  const alreadyGreen = setup({
+    tier: "M", taskKind: "build",
+    criteria: [{ id: "F2", text: "the flag already works", method: { kind: "example", exampleId: "ex-2" }, source: "derived" }],
+    steps: [{ id: "S1", intent: "keep the flag working", files: ["src/cli.ts"], closes: ["F2"], redAtStart: [] }],
+    decisions: [decision("deliver_partial")],
+  });
+  addExampleRecord(alreadyGreen.input.onState, "ex-2", "pass");
+  await runStageLoop(alreadyGreen.input);
+  const greenRows = alreadyGreen.traceRows.filter((row) => row.stage === "plan");
+  expect(greenRows).toHaveLength(1);
+  expect(greenRows[0]!.output).toEqual({ stepId: "S1", closes: ["F2"], redAtStart: [], held: false });
+});
+
+test("a tiered worker brief uses one hash for contract, extras and plan", async () => {
+  const hashAtAttach: number[] = [];
+  let hashCalls: () => number = () => 0;
+  const ctx = setup({
+    tier: "M", taskKind: "build", hashes: ["hash-1", "hash-2"], extras: ["add usage docs"],
+    criteria: [{ id: "F1", text: "the cli sums numbers", method: { kind: "example", exampleId: "ex-1" }, source: "derived" }],
+    steps: [{ id: "S1", intent: "make the cli sum", files: ["src/cli.ts"], closes: ["F1"], redAtStart: ["F1"] }],
+    decisions: [decision("deliver_partial")],
+    onAttachment: (index) => { if (index === 0) hashAtAttach.push(hashCalls()); },
+  });
+  hashCalls = ctx.hashCalls;
+  // Passing only at the first sampled hash: every brief section must use it.
+  ctx.input.onState((ledger) => addRecord(ledger, {
+    kind: "example", checkId: "ex-1", label: "ex-1", contentHash: "hash-1", outcome: "pass", exitCode: 0,
+    durationMs: 1, errors: [], errorsOmitted: 0, tail: "passing",
+  }).ledger);
+  await runStageLoop(ctx.input);
+  // Exactly one hash sampled before the first brief is built, plan included.
+  expect(hashAtAttach).toEqual([1]);
+  const brief = ctx.briefs[0]!;
+  expect(brief).toContain("Criteria (id · method · status · text):");
+  expect(brief).toContain("F1 · example · green · the cli sums numbers");
+  expect(brief).toContain("All required items pass. Optional extras, only if each keeps every item green: add usage docs");
+  const planRows = ctx.traceRows.filter((row) => row.stage === "plan");
+  expect(planRows).toHaveLength(1);
+  expect(planRows[0]!.output).toEqual({ stepId: "S1", closes: ["F1"], redAtStart: ["F1"], held: true });
 });
