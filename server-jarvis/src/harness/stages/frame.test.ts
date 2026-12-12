@@ -566,9 +566,13 @@ test("every shell metacharacter or a newline in any drafted argv element rejects
 });
 
 test("every listed dangerous flag rejects an otherwise allowlisted drafted command", () => {
+  // `-p` is omitted here: for cargo/tsc it is a legitimate package/project
+  // flag and is covered by the attached/dangerous test below. It still
+  // rejects for other runners there.
   const tokens = [
-    "-c", "-e", "-p", "-r", "--eval", "--print", "--import", "--require",
+    "-c", "-e", "-r", "--eval", "--print", "--import", "--require",
     "--preload", "--loader", "--config", "--manifest-path", "--target-dir",
+    "--experimental-loader", "--cwd", "--env-file",
   ];
   for (const token of tokens) {
     const result = validate({
@@ -580,6 +584,111 @@ test("every listed dangerous flag rejects an otherwise allowlisted drafted comma
     expect(result.commands).toEqual([]);
     expect(result.criteria[0]?.method).toEqual({ kind: "judged_at_review" });
     expect(result.notes.join("\n")).toContain("danger_cmd");
+  }
+});
+
+test("a drafted command with an absolute or .. argument after argv[0] is rejected, relative arguments are kept", () => {
+  const rejected: string[][] = [
+    ["node", "--test", "C:/Users/x/other.js"],
+    ["node", "--test", "/abs/other.js"],
+    ["node", "--test", "\\server\\share\\other.js"],
+    ["node", "--test", "../other.js"],
+    ["node", "--test", "src/../other.js"],
+    ["bun", "test", ".."],
+    ["bun", "test", "..\\other.js"],
+    ["python", "-m", "unittest", "discover", "-s", "../tests"],
+  ];
+  for (const argv of rejected) {
+    const result = validate({
+      draft: draft({
+        criteria: [draftCriterion({ text: "abs passes", method: "command", commandId: "abs_cmd" })],
+        commands: [{ id: "abs_cmd", argv }],
+      }),
+    });
+    expect(result.commands).toEqual([]);
+    expect(result.criteria[0]?.method).toEqual({ kind: "judged_at_review" });
+    expect(result.notes.join("\n")).toContain("abs_cmd");
+  }
+
+  const accepted: string[][] = [
+    ["python", "-m", "unittest", "discover", "-s", "tests"],
+    ["python", "-m", "pytest", "-q"],
+    ["bun", "test", "src"],
+    ["node", "--test", "tests/foo.test.js"],
+  ];
+  for (const argv of accepted) {
+    const name = argv[0] === "python" && argv.includes("unittest") ? "unittest"
+      : argv[0] === "python" ? "pytest"
+        : argv[0] === "bun" ? "bun_src"
+          : "node_rel";
+    const result = validate({
+      draft: draft({
+        criteria: [draftCriterion({ text: "rel passes", method: "command", commandId: name })],
+        commands: [{ id: name, argv }],
+      }),
+    });
+    expect(result.commands.map((command) => command.argv)).toEqual([argv]);
+    expect(result.criteria[0]?.method).toEqual({ kind: "command", commandId: name });
+  }
+});
+
+test("attached dangerous short flags and the new long flags reject, except -p for cargo and tsc", () => {
+  const rejected: string[][] = [
+    ["bun", "test", "-cfoo"],
+    ["bun", "test", "-efoo"],
+    ["bun", "test", "-pfoo"],
+    ["bun", "test", "-rfoo"],
+    ["bun", "test", "-p"],
+    ["bun", "test", "-c=foo"],
+    ["node", "--test", "-e1"],
+    ["python", "-m", "pytest", "-pfoo"],
+    ["bun", "test", "--experimental-loader", "./evil.mjs"],
+    ["bun", "test", "--experimental-loader=./evil.mjs"],
+    ["bun", "test", "--cwd", "evil-dir"],
+    ["bun", "test", "--cwd=evil-dir"],
+    ["bun", "test", "--env-file", ".env.evil"],
+    ["bun", "test", "--env-file=.env.evil"],
+    ["cargo", "test", "-cfoo"],
+    ["cargo", "test", "-efoo"],
+    ["cargo", "test", "-rfoo"],
+    ["tsc", "--noEmit", "-cfoo"],
+    ["tsc", "--noEmit", "-efoo"],
+    ["tsc", "--noEmit", "-rfoo"],
+    ["bun", "test", "-c\revil"],
+    ["bun", "test", "-e\revil"],
+    ["bun", "test", "-p\revil"],
+    ["bun", "test", "-r\revil"],
+    ["cargo", "test", "-c\revil"],
+    ["bun", "test", "src\revil"],
+  ];
+  for (const argv of rejected) {
+    const result = validate({
+      draft: draft({
+        criteria: [draftCriterion({ text: "danger passes", method: "command", commandId: "danger_cmd" })],
+        commands: [{ id: "danger_cmd", argv }],
+      }),
+    });
+    expect(result.commands).toEqual([]);
+    expect(result.criteria[0]?.method).toEqual({ kind: "judged_at_review" });
+    expect(result.notes.join("\n")).toContain("danger_cmd");
+  }
+
+  const accepted: Array<{ id: string; argv: string[] }> = [
+    { id: "cargo_p", argv: ["cargo", "test", "-pfoo"] },
+    { id: "cargo_pkg", argv: ["cargo", "test", "-p", "mypackage"] },
+    { id: "tsc_proj", argv: ["tsc", "--noEmit", "-p", "tsconfig.json"] },
+    { id: "tsc_pfoo", argv: ["tsc", "--noEmit", "-pfoo"] },
+    { id: "pytest_q", argv: ["python", "-m", "pytest", "-q"] },
+  ];
+  for (const command of accepted) {
+    const result = validate({
+      draft: draft({
+        criteria: [draftCriterion({ text: "safe passes", method: "command", commandId: command.id })],
+        commands: [command],
+      }),
+    });
+    expect(result.commands.map((acceptedCommand) => acceptedCommand.argv)).toEqual([command.argv]);
+    expect(result.criteria[0]?.method).toEqual({ kind: "command", commandId: command.id });
   }
 });
 

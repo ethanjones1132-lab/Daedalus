@@ -130,7 +130,7 @@ function safeScript(scripts: Record<string, string> | undefined, name: string): 
   const body = scripts?.[name];
   if (typeof body !== "string" || !body.trim()) return false;
   if (/[;&|`$<>\n\r]/.test(body) || /https?:\/\//i.test(body)) return false;
-  if (/\b(?:npm\s+(?:run|i|ci|exec)\b|bun\s+(?:run|i|x)\b|bun\s+-e\b|node\s+-e\b|python3?\s+-c\b|iwr\b|certutil\b|bitsadmin\b)/i.test(body)) return false;
+  if (/\b(?:npm\s+(?:run|i|ci|exec)\b|bun\s+(?:run|i|x)\b|bun\s+-e\b|bun\s+--eval\b|node\s+-e\b|node\s+--eval\b|node\s+-p\b|node\s+--print\b|python3?\b[^;&|`$<>\n\r]*?\s-c\b|powershell\b|pwsh\b|cmd(?:\.exe)?\s+\/c\b|invoke-webrequest\b|invoke-expression\b|start-bitstransfer\b|iwr\b|certutil\b|bitsadmin\b)/i.test(body)) return false;
   return !/\b(?:install|uninstall|add|publish|fetch|clone|pull|push|curl|wget|ssh|scp|nc|netcat|sudo|apt(?:-get)?|brew|yum|pip(?:\d)?|pipx|npx|bunx|yarn|pnpm|uv|poetry|rm|rmdir|del)\b/i.test(body);
 }
 

@@ -162,6 +162,33 @@ test("classifyCommand asks for scripts that call nested runners, installs, eval 
   expect(classifyCommand(["bun", "run", "lint"], { scripts: { lint: "tsc --noEmit" } })).toBe("allowlisted");
 });
 
+test("classifyCommand asks for script bodies that eval, print, or invoke a shell or downloader", () => {
+  const bodies = [
+    'node --eval "console.log(1)"',
+    'node -p "process.pid"',
+    'node --print "process.pid"',
+    'bun --eval "console.log(1)"',
+    'python -I -c "print(1)"',
+    'python3 -I -c "print(1)"',
+    'python -u -c "print(1)"',
+    'python --isolated -c "print(1)"',
+    'python -X utf8 -c "print(1)"',
+    "powershell -Command Get-Date",
+    "pwsh -Command Get-Date",
+    "cmd /c dir",
+    "Invoke-WebRequest example.com/file",
+    'Invoke-Expression "code"',
+    "Start-BitsTransfer example.com/file dest.txt",
+  ];
+  for (const body of bodies) {
+    expect(classifyCommand(["bun", "run", "x"], { scripts: { x: body } })).toBe("ask");
+    expect(classifyCommand(["npm", "run", "x"], { scripts: { x: body } })).toBe("ask");
+  }
+
+  expect(classifyCommand(["bun", "run", "test"], { scripts: { test: "bun test src" } })).toBe("allowlisted");
+  expect(classifyCommand(["bun", "run", "typecheck"], { scripts: { typecheck: "tsc --noEmit" } })).toBe("allowlisted");
+});
+
 test("classifyCommand allows a workspace python package but not an unknown one", () => {
   const root = workspace({ "tally/__init__.py": "", "tally/cli.py": "pass\n" });
 

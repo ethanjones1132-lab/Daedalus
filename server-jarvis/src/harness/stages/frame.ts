@@ -263,17 +263,36 @@ function isUsableFilePath(path: string): boolean {
   return !path.split(/[\\/]+/).includes("..");
 }
 
+function absoluteOrParentArg(argv: string[]): string | undefined {
+  for (const arg of argv.slice(1)) {
+    if (isAbsolutePath(arg)) return arg;
+    if (arg.split(/[\\/]+/).includes("..")) return arg;
+  }
+  return undefined;
+}
+
 const SHELL_METACHARACTER = /[;&|<>\`$()%^\n\r]/;
 const DANGEROUS_ARGS: ReadonlySet<string> = new Set([
   "-c", "-e", "-p", "-r", "--eval", "--print", "--import", "--require",
   "--preload", "--loader", "--config", "--manifest-path", "--target-dir",
+  "--experimental-loader", "--cwd", "--env-file",
 ]);
 
 function dangerousArg(argv: string[]): string | undefined {
+  const runner = executableName(argv[0] ?? "");
+  // `-p` is a legitimate package/project flag for cargo and tsc.
+  const allowShortP = runner === "cargo" || runner === "tsc";
   for (const arg of argv) {
-    if (DANGEROUS_ARGS.has(arg)) return arg;
     const eq = arg.indexOf("=");
-    if (eq > 0 && DANGEROUS_ARGS.has(arg.slice(0, eq))) return arg;
+    const head = eq > 0 ? arg.slice(0, eq) : arg;
+    if (DANGEROUS_ARGS.has(head) && !(allowShortP && head === "-p")) return arg;
+    // Attached short form, e.g. `-cfoo`, matching /^-[cepr]./ but with the
+    // third character allowed to be a line terminator such as `\r`, which
+    // `.` would not match.
+    if (arg.length >= 3 && arg[0] === "-" && "cepr".includes(arg[1] ?? "")) {
+      if (allowShortP && arg[1] === "p") continue;
+      return arg;
+    }
   }
   return undefined;
 }
@@ -356,6 +375,11 @@ export function validateFrame(input: {
     const dangerous = dangerousArg(command.argv);
     if (dangerous !== undefined) {
       notes.push(`dropped command ${command.id}: argv contains dangerous argument "${dangerous}" (${label})`);
+      continue;
+    }
+    const absoluteArg = absoluteOrParentArg(command.argv);
+    if (absoluteArg !== undefined) {
+      notes.push(`dropped command ${command.id}: argv contains absolute or parent path argument "${absoluteArg}" (${label})`);
       continue;
     }
     if (classifyCommand(command.argv, input.packageJson, input.root) !== "allowlisted") {
