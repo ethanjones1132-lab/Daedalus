@@ -26,7 +26,7 @@ export interface StructuredRequest {
   scheduler?: ChoiceRequest["scheduler"];
 }
 
-export async function requestStructured(input: StructuredRequest): Promise<string> {
+export async function requestStructured(input: StructuredRequest): Promise<{ content: string; truncated: boolean }> {
   const fetchImpl = input.fetch ?? fetch;
   const finishAttempt = startInferenceAttempt({
     ...(input.session_id ? { session_id: input.session_id } : {}),
@@ -96,7 +96,8 @@ export async function requestStructured(input: StructuredRequest): Promise<strin
     if (cause) throw new StopCauseError(cause);
     const choice = body?.choices?.[0];
     const content = choice?.message?.content;
-    finishAttempt(choice?.finish_reason === "length"
+    const truncated = choice?.finish_reason === "length";
+    finishAttempt(truncated
       ? "truncated"
       : typeof content === "string" && content.length > 0
         ? "success"
@@ -105,8 +106,10 @@ export async function requestStructured(input: StructuredRequest): Promise<strin
       const usage = body?.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined;
       await input.onUsage({ prompt: usage?.prompt_tokens ?? null, completion: usage?.completion_tokens ?? null });
     }
-    if (choice?.finish_reason === "length") return "";
-    return typeof content === "string" ? content : "";
+    return {
+      content: truncated || typeof content !== "string" ? "" : content,
+      truncated,
+    };
   } catch (error) {
     const cause: StopCause | undefined = deadlines?.cause()
       ?? stopCauseFrom(error)

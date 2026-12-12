@@ -311,7 +311,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       const frontAsk: FrontAsk = async (turn) => {
         let promptTokens: number | undefined;
         let completionTokens: number | undefined;
-        const raw = await requestStructured({
+        const structured = await requestStructured({
           url: choiceUrl(input.baseUrl), model: input.model,
           system: turn.system, user: turn.user,
           schemaName: turn.schemaName, schema: turn.schema, maxTokens: turn.maxTokens,
@@ -327,7 +327,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           deadlineAt: input.liveDeadlineAt?.() ?? input.deadlineAt,
         });
         return {
-          raw,
+          raw: structured.content,
+          truncated: structured.truncated,
           ...(promptTokens !== undefined ? { promptTokens } : {}),
           ...(completionTokens !== undefined ? { completionTokens } : {}),
         };

@@ -38,7 +38,7 @@ describe("requestStructured", () => {
       },
     }));
 
-    expect(result).toBe(content);
+    expect(result).toEqual({ content, truncated: false });
     expect(requestBody?.response_format.json_schema.strict).toBe(true);
     expect(requestBody?.response_format.json_schema.name).toBe("frame_draft");
     expect(requestBody?.response_format.json_schema.schema).toEqual(SCHEMA);
@@ -56,14 +56,24 @@ describe("requestStructured", () => {
     expect(requestBody?.messages[1]).toEqual({ role: "user", content: "Frame this objective." });
   });
 
-  it("a truncated completion returns an empty string", async () => {
+  it("a length finish returns truncated true and empty content", async () => {
     const result = await requestStructured(baseRequest({
       fetch: async () => Response.json({
         choices: [{ finish_reason: "length", message: { content: '{"ok":tr' } }],
       }),
     }));
 
-    expect(result).toBe("");
+    expect(result).toEqual({ content: "", truncated: true });
+  });
+
+  it("a stop finish returns truncated false", async () => {
+    const result = await requestStructured(baseRequest({
+      fetch: async () => Response.json({
+        choices: [{ finish_reason: "stop", message: { content: '{"ok":true}' } }],
+      }),
+    }));
+
+    expect(result).toEqual({ content: '{"ok":true}', truncated: false });
   });
 
   it("an HTTP error throws with the status", async () => {
@@ -82,7 +92,7 @@ describe("requestStructured", () => {
       }),
     }));
 
-    expect(result).toBe('{"ok":true}');
+    expect(result).toEqual({ content: '{"ok":true}', truncated: false });
     expect(usage).toEqual({ prompt: 12, completion: 5 });
   });
 
@@ -160,7 +170,7 @@ describe("requestStructured", () => {
       }),
     }));
 
-    expect(result).toBe('{"ok":true}');
+    expect(result).toEqual({ content: '{"ok":true}', truncated: false });
     expect(usage).toEqual({ prompt: null, completion: null });
   });
 });

@@ -44,7 +44,7 @@ export interface FrontTurn {
 
 export type FrontAsk = (
   turn: FrontTurn,
-) => Promise<{ raw: string; promptTokens?: number; completionTokens?: number }>;
+) => Promise<{ raw: string; truncated: boolean; promptTokens?: number; completionTokens?: number }>;
 
 export interface FrontTraceRow {
   stage: StageName;
