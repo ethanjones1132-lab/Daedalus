@@ -7,7 +7,7 @@
  *   bun scripts/stage-probes/run-front-probes.ts --dir scripts/stage-probes/step2 \
  *     --arm front --repeats 3 --out <results dir> [--fake-model] [--min-free-ram-gb 4]
  */
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { loadConfig } from "../../src/config";
 import { choiceUrl } from "../../src/harness/chat-selector";
@@ -314,8 +314,9 @@ async function runFrontArm(input: {
 }
 
 function sourceWorkspace(spec: FrontProbeSpec, probeDir: string): string {
-  const relative = spec.workspace ?? "workspace";
-  return path.isAbsolute(relative) ? relative : path.join(probeDir, relative);
+  // `spec.workspace` is validated as a plain folder name in front-spec.ts,
+  // so it always joins under the probe dir (never absolute).
+  return path.join(probeDir, spec.workspace ?? "workspace");
 }
 
 async function runOne(input: {
@@ -474,6 +475,48 @@ function errorFrontRun(
   };
 }
 
+/**
+ * FrontRun results already in `--out` from earlier invocations, in filename
+ * order. This runner writes `<probe>-<arm>-<n>.json` (`arm` is `baseline` or
+ * `front`); only files named exactly that way for a probe in this `--dir`
+ * count, so a shared output dir contributes no stray results.
+ */
+async function readExistingFrontRuns(
+  outDir: string,
+  specsById: Map<string, FrontProbeSpec>,
+): Promise<Array<{ spec: FrontProbeSpec; run: FrontRun }>> {
+  let names: string[];
+  try {
+    names = await readdir(outDir);
+  } catch {
+    return [];
+  }
+  const entries: Array<{ spec: FrontProbeSpec; run: FrontRun }> = [];
+  for (const name of names.sort()) {
+    if (!/-(?:baseline|front)-\d+\.json$/.test(name)) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readFile(path.join(outDir, name), "utf8"));
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const run = parsed as FrontRun;
+    if (typeof run.probeId !== "string"
+      || (run.arm !== "baseline" && run.arm !== "front")
+      || typeof run.repeat !== "number"
+      || !Number.isInteger(run.repeat)
+      || run.repeat < 1
+      || !Array.isArray(run.commands)
+      || !Array.isArray(run.gaps)) continue;
+    if (name !== `${run.probeId}-${run.arm}-${run.repeat}.json`) continue;
+    const spec = specsById.get(run.probeId);
+    if (!spec) continue;
+    entries.push({ spec, run });
+  }
+  return entries;
+}
+
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
   const entries = await loadFrontProbes(options.dir);
@@ -510,7 +553,24 @@ async function main(): Promise<void> {
       }
     }
   }
-  await writeFile(path.join(options.out, "contract-review.md"), renderReview(collected));
+  // contract-review.md is rebuilt from the union of this invocation's runs
+  // and any per-arm FrontRun files already in --out, so running `baseline`
+  // and then `front` into the same --out leaves one side-by-side review.
+  // Keyed by probe/arm/repeat: this invocation's runs win over the files
+  // they just overwrote, and no run appears twice.
+  const specsById = new Map(entries.map((entry) => [entry.spec.id, entry.spec]));
+  const union = new Map<string, { spec: FrontProbeSpec; run: FrontRun }>();
+  const addToUnion = ({ spec, run }: { spec: FrontProbeSpec; run: FrontRun }): void => {
+    union.set(`${run.probeId}\0${run.arm}\0${run.repeat}`, { spec, run });
+  };
+  for (const entry of await readExistingFrontRuns(options.out, specsById)) addToUnion(entry);
+  for (const entry of collected) addToUnion(entry);
+  const armOrder = (arm: FrontRun["arm"]): number => (arm === "baseline" ? 0 : 1);
+  const reviewEntries = [...union.values()].sort((a, b) =>
+    a.spec.id.localeCompare(b.spec.id)
+    || armOrder(a.run.arm) - armOrder(b.run.arm)
+    || a.run.repeat - b.run.repeat);
+  await writeFile(path.join(options.out, "contract-review.md"), renderReview(reviewEntries));
 }
 
 if (import.meta.main) {

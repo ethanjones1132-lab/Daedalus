@@ -65,6 +65,8 @@ export async function loadFrontProbes(dir: string): Promise<Array<{ spec: FrontP
     if (spec.workspace !== undefined
       && (typeof spec.workspace !== "string"
         || !spec.workspace.trim()
+        || spec.workspace !== spec.workspace.trim()
+        || spec.workspace === "."
         || spec.workspace.includes("/")
         || spec.workspace.includes("\\")
         || spec.workspace.includes("..")

@@ -465,7 +465,7 @@ async function runOne(input: {
         grantPreaccepted = true;
         return approve({ name: req.name, target: String(req.arguments.workspace ?? "workspace"), decision: "approve" }, "preaccepted session grant");
       }
-      if (req.name === "session_grant_addendum" && stageEngine) {
+      if (req.name === "session_grant_addendum" && flags.frontStages) {
         grantAddendumPreaccepted = true;
         return approve({ name: req.name, target: String(req.arguments.workspace ?? "workspace"), decision: "approve" }, "preaccepted session grant addendum");
       }
@@ -489,15 +489,18 @@ async function runOne(input: {
       const request = { ...grantRequest(workspace, commands), call_id: `session-grant:${workId}` };
       const approved = await requestApproval(request);
       grantPreaccepted = approved;
-      // Probe policy, recorded up front like the grant: a
-      // session_grant_addendum is pre-accepted in every stage arm, whether
-      // or not the arm drafts commands that need one.
-      await requestApproval({
-        call_id: `session-grant-addendum:${workId}`,
-        name: "session_grant_addendum",
-        arguments: { workspace, commands: commands.map((command) => command.label) },
-        policy_source: "session_grant",
-      });
+      // Probe policy, recorded up front like the grant, but only for arms
+      // with frontStages on: those are the only arms that ever request a
+      // session_grant_addendum. Other stage arms record nothing here, so
+      // their approval counts and fields stay as they were before Task 8.
+      if (flags.frontStages) {
+        await requestApproval({
+          call_id: `session-grant-addendum:${workId}`,
+          name: "session_grant_addendum",
+          arguments: { workspace, commands: commands.map((command) => command.label) },
+          policy_source: "session_grant",
+        });
+      }
       ledger = {
         ...ledger,
         grant: approved ? {
@@ -711,7 +714,8 @@ async function runOne(input: {
       readBacks,
       decisions: (finalLedger.decisions ?? []).map((decision) => decision.move as StageMove),
       grantPreaccepted,
-      grantAddendumPreaccepted,
+      // Recorded only for frontStages arms; omitted (not false) elsewhere.
+      ...(flags.frontStages ? { grantAddendumPreaccepted } : {}),
       flags,
       approvalDecisions: approvals,
       ...(resultError ? { error: resultError } : {}),

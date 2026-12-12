@@ -108,7 +108,7 @@ test("a malformed front probe.json error names the file", async () => {
 });
 
 test("front workspace must be a plain folder name", async () => {
-  for (const workspace of ["../escape", "a/b", "a\\b", "..", "C:evil", "C:\\evil", "", "  "]) {
+  for (const workspace of ["../escape", "a/b", "a\\b", "..", ".", "C:evil", "C:\\evil", "", "  ", " starting-files", "starting-files ", "\tstarting-files"]) {
     const { root, probesDir } = await makeFrontProbeDir(
       "front-ws",
       frontProbeJson("front-ws", { workspace }),
@@ -405,31 +405,30 @@ test("the stage-front arm turns on stageEngine and frontStages and leaves qualit
   }
 }, 120_000);
 
-test("session_grant_addendum is pre-accepted in stage, stage-quality and stage-front and not in baseline or candidate", async () => {
+test("session_grant_addendum is pre-accepted and recorded only in stage-front", async () => {
   const { root, probesDir } = await makeSingleStageProbe();
   try {
-    for (const arm of ["stage", "stage-quality", "stage-front"] as const) {
+    for (const arm of ["baseline", "candidate", "stage", "stage-quality", "stage-front"] as const) {
       const out = path.join(root, `out-${arm}`);
       const spawned = await spawnFakeRunProbes(probesDir, arm, out);
       expect(spawned.exitCode).toBe(0);
       const results = await readSpawnedRuns(out);
       expect(results).toHaveLength(1);
       expect(results[0]!.arm).toBe(arm);
-      expect(results[0]!.flags.stageEngine).toBe(true);
-      expect(results[0]!.grantAddendumPreaccepted).toBe(true);
-      expect(results[0]!.approvalDecisions).toContainEqual({ name: "session_grant_addendum", target: expect.any(String), decision: "approve" });
-    }
-
-    for (const arm of ["baseline", "candidate"] as const) {
-      const out = path.join(root, `out-${arm}`);
-      const spawned = await spawnFakeRunProbes(probesDir, arm, out);
-      expect(spawned.exitCode).toBe(0);
-      const results = await readSpawnedRuns(out);
-      expect(results).toHaveLength(1);
-      expect(results[0]!.arm).toBe(arm);
-      expect(results[0]!.flags.stageEngine).toBe(false);
-      expect(results[0]!.approvalDecisions.some((decision) => decision.name === "session_grant_addendum")).toBe(false);
-      expect(results[0]!.grantAddendumPreaccepted).toBe(false);
+      expect(results[0]!.flags.stageEngine).toBe(["stage", "stage-quality", "stage-front"].includes(arm));
+      if (arm === "stage-front") {
+        // Only arms with frontStages on ever request the addendum, so only
+        // they record its pre-acceptance (up front, like the grant).
+        expect(results[0]!.flags.frontStages).toBe(true);
+        expect(results[0]!.grantAddendumPreaccepted).toBe(true);
+        expect(results[0]!.approvalDecisions).toContainEqual({ name: "session_grant_addendum", target: expect.any(String), decision: "approve" });
+      } else {
+        // Step 1 arms keep their pre-Task-8 records: no addendum approval
+        // entry (so approval counts are unchanged) and no field at all.
+        expect(results[0]!.flags.frontStages).toBe(false);
+        expect("grantAddendumPreaccepted" in results[0]!).toBe(false);
+        expect(results[0]!.approvalDecisions.some((decision) => decision.name === "session_grant_addendum")).toBe(false);
+      }
     }
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -542,6 +541,71 @@ test("a failed front repeat records an error run JSON and review entry and exits
     await rm(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("contract review merges arms written by two run-front-probes invocations into one side-by-side review", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-front-merge-"));
+  try {
+    const probesDir = path.join(root, "probes");
+    const probeDir = path.join(probesDir, "front-merge");
+    await mkdir(path.join(probeDir, "workspace"), { recursive: true });
+    await writeFile(path.join(probeDir, "workspace", "main.ts"), "export const answer = 42;\n");
+    await writeFile(path.join(probeDir, "probe.json"), JSON.stringify({
+      id: "front-merge",
+      step: 2,
+      source: "replay",
+      catalogue: ["A1"],
+      request: "Fix the failing check in main.ts.",
+      expect: { minCriteria: 1 },
+    }));
+    const out = path.join(root, "out");
+    const spawnFront = async (arm: string): Promise<{ stdout: string; stderr: string; exitCode: number }> => {
+      const child = Bun.spawn({
+        cmd: [
+          process.execPath,
+          path.join(serverRoot, "scripts/stage-probes/run-front-probes.ts"),
+          "--dir", probesDir,
+          "--arm", arm,
+          "--repeats", "1",
+          "--out", out,
+          "--min-free-ram-gb", "0",
+          "--fake-model",
+        ],
+        cwd: serverRoot,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        child.stdout.text(),
+        child.stderr.text(),
+        child.exited,
+      ]);
+      return { stdout, stderr, exitCode };
+    };
+
+    const baselineRun = await spawnFront("baseline");
+    expect(baselineRun.exitCode).toBe(0);
+    expect(await readdir(out)).toContain("front-merge-baseline-1.json");
+    const baselineReview = await Bun.file(path.join(out, "contract-review.md")).text();
+    expect(baselineReview).toContain("### baseline repeat 1");
+    expect(baselineReview).not.toContain("### front repeat 1");
+
+    const frontRun = await spawnFront("front");
+    expect(frontRun.exitCode).toBe(0);
+    const files = await readdir(out);
+    expect(files).toContain("front-merge-baseline-1.json");
+    expect(files).toContain("front-merge-front-1.json");
+    const review = await Bun.file(path.join(out, "contract-review.md")).text();
+    // Both arms from the two invocations sit side by side under the one
+    // probe heading, each exactly once (the just-written front file is not
+    // duplicated by also being collected in memory).
+    expect(review.split("## front-merge")).toHaveLength(2);
+    expect(review.split("### baseline repeat 1")).toHaveLength(2);
+    expect(review.split("### front repeat 1")).toHaveLength(2);
+    expect(review.indexOf("### front repeat 1")).toBeGreaterThan(review.indexOf("### baseline repeat 1"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 120_000);
 
 test("a hand-written seed ledger that names only ids and outcomes is completed", () => {
   const seed = {

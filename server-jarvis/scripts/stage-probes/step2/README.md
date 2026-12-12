@@ -66,7 +66,10 @@ surveyed contract command was runnable) in both arms, and — front arm
 only — `stepOneRunnable` true and a prediction on every step. A baseline
 run can therefore pass on contract-only checks. A repeat that errors
 still writes its run JSON (`passed: false`, an `error` string) and a
-contract-review entry, and the runner exits 1.
+contract-review entry, and the runner exits 1. Failed repeats now count
+in the pass-rate denominators: an errored repeat is a recorded
+`passed: false` run, so it lowers its arm's pass rate instead of dropping
+out of the summary.
 
 ## Run
 
@@ -106,7 +109,11 @@ paths (paths only, at most 60), then the baseline run and the front runs
 side by side under the probe heading, each with the criteria and their
 observation methods, the final contract commands, the survey facts line
 and the steps. Mechanical pass/check labels stay in the JSON only, not in
-the reviewer-facing text. The local model never judges; quality verdicts
+the reviewer-facing text. After each invocation the review is rebuilt
+from the union of that invocation's runs and any `<probe>-<arm>-<n>.json`
+result files already in `--out`, so running `baseline` and then `front`
+into the same `--out` leaves a review showing both arms side by side per
+probe. The local model never judges; quality verdicts
 come from a frontier reviewer reading `contract-review.md`.
 
 ## Smoke test

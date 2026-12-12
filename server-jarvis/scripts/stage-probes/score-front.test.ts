@@ -206,4 +206,25 @@ test("summarizeFront reports pass rate, medians and spread per arm", () => {
   const consistentSummary = summarizeFront(consistent);
   expect(consistentSummary.spread).toBe(0);
   expect(consistentSummary.armGap).toBe(0);
+
+  // Groups with fewer than 2 repeats cannot spread, so they are excluded
+  // from the spread average instead of contributing a diluting 0.
+  const mixedGroupSizes: FrontRun[] = [
+    completed({ probeId: "front-b", arm: "baseline", repeat: 1, passed: true, frameMs: null, planMs: null, promptTokens: 0 }),
+    completed({ probeId: "front-b", arm: "front", repeat: 1, passed: true, frameMs: 100, planMs: 100, promptTokens: 10 }),
+    completed({ probeId: "front-b", arm: "front", repeat: 2, passed: false, frameMs: 100, planMs: 100, promptTokens: 10 }),
+    completed({ probeId: "front-a", arm: "baseline", repeat: 1, passed: true, frameMs: null, planMs: null, promptTokens: 0 }),
+    completed({ probeId: "front-a", arm: "baseline", repeat: 2, passed: true, frameMs: null, planMs: null, promptTokens: 0 }),
+  ];
+  // front-b/front spreads 1, front-a/baseline spreads 0; the single
+  // front-b/baseline repeat is excluded, so the average is 1/2.
+  expect(summarizeFront(mixedGroupSizes).spread).toBe(0.5);
+
+  // With no group of 2+ repeats there is no spread to average.
+  const singletons: FrontRun[] = [
+    completed({ arm: "baseline", repeat: 1, passed: true, frameMs: null, planMs: null, promptTokens: 0 }),
+    completed({ arm: "front", repeat: 1, passed: false, frameMs: 100, planMs: 100, promptTokens: 10 }),
+  ];
+  expect(summarizeFront(singletons).spread).toBeNull();
+  expect(summarizeFront([]).spread).toBeNull();
 });

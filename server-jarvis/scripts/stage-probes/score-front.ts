@@ -122,16 +122,18 @@ export interface FrontArmSummary {
 
 export interface FrontSummary {
   byArm: Record<string, FrontArmSummary>;
-  spread: number;
+  /** Null when no probe/arm group has 2+ repeats to spread over. */
+  spread: number | null;
   armGap: number;
 }
 
 /**
  * Per-arm pass rates and medians, plus two spreads. `spread` is the repeat
  * spread: per arm per probe, max minus min pass (1/0) across the repeats,
- * averaged over probe/arm groups. `armGap` is the between-arm gap: per
- * probe that ran in more than one arm, max minus min arm pass rate (each
- * averaged over that probe's repeats in the arm), averaged over probes.
+ * averaged over probe/arm groups with at least 2 repeats (a single repeat
+ * cannot spread); `null` when no group has 2+. `armGap` is the between-arm
+ * gap: per probe that ran in more than one arm, max minus min arm pass rate
+ * (each averaged over that probe's repeats in the arm), averaged over probes.
  */
 export function summarizeFront(runs: FrontRun[]): FrontSummary {
   const byArmRuns = new Map<string, FrontRun[]>();
@@ -167,7 +169,7 @@ export function summarizeFront(runs: FrontRun[]): FrontSummary {
   const repeatSpreads: number[] = [];
   for (const arms of probeArms.values()) {
     for (const group of arms.values()) {
-      if (group.length === 0) continue;
+      if (group.length < 2) continue;
       const outcomes = group.map((run) => (run.passed ? 1 : 0));
       repeatSpreads.push(Math.max(...outcomes) - Math.min(...outcomes));
     }
@@ -178,7 +180,7 @@ export function summarizeFront(runs: FrontRun[]): FrontSummary {
   }
   const armGap = gaps.length === 0 ? 0 : gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length;
   const spread = repeatSpreads.length === 0
-    ? 0
+    ? null
     : repeatSpreads.reduce((sum, value) => sum + value, 0) / repeatSpreads.length;
 
   return { byArm, spread, armGap };

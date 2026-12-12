@@ -36,9 +36,11 @@ turns both on. For Step 1, the `candidate` arm is the Phase 0 reference;
 `--arm stage` adds `stageEngine`, and `--arm stage-quality` additionally enables
 `qualityCore`. For Step 2, `--arm stage-front` is `stageEngine` plus
 `frontStages` with `qualityCore` off. Stage arms pre-accept the
-`session_grant` request and record that decision; stage arms also
-pre-accept `session_grant_addendum` (recorded as
-`grantAddendumPreaccepted`), and the fake model answers the `stage_frame`
+`session_grant` request and record that decision; only arms with
+`frontStages` on (`stage-front`) pre-accept `session_grant_addendum`
+(recorded as `grantAddendumPreaccepted`, with an approval entry recorded
+up front like the grant) — the other arms record no addendum approval
+entry and no such field, and the fake model answers the `stage_frame`
 and `stage_plan` structured turns with fixed valid drafts only for the
 `stage-front` arm. A probe without
 a budget uses 40 requests and 900,000 ms. Before every
@@ -101,7 +103,11 @@ The front runner writes `<out>/<probe>-<arm>-<n>.json` (a scored
 per probe, the source, catalogue, `expect` block, `hideTools` and
 workspace file paths, then the baseline and front runs side by side (the
 request, criteria with methods, final contract commands, facts line and
-steps) for a frontier reviewer; pass/check labels stay in the JSON. A
+steps) for a frontier reviewer; pass/check labels stay in the JSON. After
+each invocation the review is rebuilt from the union of that invocation's
+runs and any `<probe>-<arm>-<n>.json` result files already in `--out`, so
+running `baseline` and then `front` into the same `--out` leaves a review
+showing both arms side by side per probe. A
 repeat that errors still writes its run JSON (`passed: false`, an `error`
 string) and a review entry, and the runner exits 1. `--fake-model`
 answers Frame and Plan with fixed valid JSON so the runner can be
