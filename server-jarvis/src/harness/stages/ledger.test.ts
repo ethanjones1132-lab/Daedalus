@@ -227,9 +227,9 @@ test("facts, steps and extras survive a ledger clone and a checkpoint save and l
     id: "S1",
     intent: "Create the parser entry point",
     files: ["src/a.ts"],
-    closes: ["F1"],
-    redAtStart: ["F1"],
-  }];
+    prediction: "src/a.ts exists and exports the parser",
+    observation: "command:test",
+  }] as unknown as PlanStep[];
   const extras = ["Add usage docs"];
   const ledger: WorkLedger = { ...baseLedger(), version: 3, engine: "stage", facts, steps, extras };
 

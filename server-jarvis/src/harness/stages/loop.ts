@@ -59,11 +59,17 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
     const steps = snapshot.steps ?? [];
     if (steps.length === 0) return;
     for (const step of steps) {
-      const key = `${step.id}|${step.observation}|${step.prediction}`;
+      // Task 12 owns the v2 step trace; until then the legacy trace stays
+      // strictly as it was. Steps still carry prediction/observation at
+      // runtime (persisted v1 steps and the legacy validator's output).
+      const legacy = step as unknown as { prediction?: unknown; observation?: unknown };
+      const prediction = typeof legacy.prediction === "string" ? legacy.prediction : "";
+      const observation = typeof legacy.observation === "string" ? legacy.observation : "";
+      const key = `${step.id}|${observation}|${prediction}`;
       if (announcedStepIds.has(key)) continue;
       if (!stepDone(snapshot, step, hash)) continue;
       announcedStepIds.add(key);
-      trace("plan", [step.id], { stepId: step.id, prediction: step.prediction, observation: step.observation, observed: "pass" });
+      trace("plan", [step.id], { stepId: step.id, prediction, observation, observed: "pass" });
     }
   };
   const finish = async (outcome: "done" | "partial", cause: string | null, final: boolean, code?: string): Promise<SelectorLoopResult> => {

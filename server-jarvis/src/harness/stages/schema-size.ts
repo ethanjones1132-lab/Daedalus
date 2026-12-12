@@ -94,3 +94,75 @@ export function worstCaseChars(schema: object): number {
 export function worstCaseTokens(schema: object): number {
   return Math.ceil(worstCaseChars(schema) / 2.5);
 }
+
+// ---- Strict schema parsing, shared by the Frame and Plan v2 parsers ---------
+
+function hasExactlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+const INVALID_SCHEMA_VALUE = Symbol("invalid schema value");
+
+function parseSchemaValue(value: unknown, schema: Record<string, unknown>): unknown | typeof INVALID_SCHEMA_VALUE {
+  switch (schema["type"]) {
+    case "object": {
+      if (!isRecord(value) || schema["additionalProperties"] !== false) return INVALID_SCHEMA_VALUE;
+      const properties = schema["properties"];
+      if (!isRecord(properties)) return INVALID_SCHEMA_VALUE;
+      const keys = Object.keys(properties);
+      if (!hasExactlyKeys(value, keys)) return INVALID_SCHEMA_VALUE;
+      const parsed: Record<string, unknown> = {};
+      for (const key of keys) {
+        const child = parseSchemaValue(value[key], properties[key] as Record<string, unknown>);
+        if (child === INVALID_SCHEMA_VALUE) return INVALID_SCHEMA_VALUE;
+        parsed[key] = child;
+      }
+      return parsed;
+    }
+    case "array": {
+      if (!Array.isArray(value)) return INVALID_SCHEMA_VALUE;
+      const maxItems = schema["maxItems"];
+      const minItems = schema["minItems"];
+      if (typeof maxItems !== "number" || value.length > maxItems) return INVALID_SCHEMA_VALUE;
+      if (typeof minItems === "number" && value.length < minItems) return INVALID_SCHEMA_VALUE;
+      const items = schema["items"];
+      if (!isRecord(items)) return INVALID_SCHEMA_VALUE;
+      const parsed: unknown[] = [];
+      for (const item of value) {
+        const child = parseSchemaValue(item, items);
+        if (child === INVALID_SCHEMA_VALUE) return INVALID_SCHEMA_VALUE;
+        parsed.push(child);
+      }
+      return parsed;
+    }
+    case "string": {
+      if (typeof value !== "string") return INVALID_SCHEMA_VALUE;
+      const enumValues = schema["enum"];
+      if (Array.isArray(enumValues)) {
+        return enumValues.includes(value) ? value : INVALID_SCHEMA_VALUE;
+      }
+      const maxLength = schema["maxLength"];
+      if (typeof maxLength !== "number" || value.length > maxLength) return INVALID_SCHEMA_VALUE;
+      const minLength = schema["minLength"];
+      if (typeof minLength === "number" && value.length < minLength) return INVALID_SCHEMA_VALUE;
+      return value;
+    }
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value) ? value : INVALID_SCHEMA_VALUE;
+    case "boolean":
+      return typeof value === "boolean" ? value : INVALID_SCHEMA_VALUE;
+    default:
+      return INVALID_SCHEMA_VALUE;
+  }
+}
+
+/**
+ * Parse a value strictly against a schema of the shape this module bounds
+ * (closed objects, bounded arrays/strings, enums, integers, booleans), so a
+ * parser and its schema cannot drift. Returns `undefined` on any violation;
+ * a valid result is never `undefined`.
+ */
+export function parseStrictSchemaValue(value: unknown, schema: object): unknown | undefined {
+  const result = parseSchemaValue(value, schema as Record<string, unknown>);
+  return result === INVALID_SCHEMA_VALUE ? undefined : result;
+}

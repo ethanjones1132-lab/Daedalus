@@ -667,7 +667,7 @@ test("frontStages on: frame, survey and plan run once before the first worker br
     expect(ledger.facts).toBeDefined();
     expect(ledger.facts!.toolchain).toHaveLength(4);
     expect(ledger.steps).toHaveLength(1);
-    expect(ledger.steps![0]).toMatchObject({ id: "S1", observation: "file:src/parser.ts" });
+    expect(ledger.steps![0]).toMatchObject({ id: "S1", observation: "file:src/parser.ts", prediction: "src/parser.ts exists and exports parseFlag", closes: [], redAtStart: [] });
     expect(ledger.extras).toEqual(["document the flag"]);
     expect(ledger.criteria?.map((criterion) => criterion.id)).toContain("F1");
     expect(ledger.criteria?.find((criterion) => criterion.id === "F1")?.text).toBe("the flag output reads clearly");
@@ -728,7 +728,7 @@ test("resuming a ledger that has criteria and facts makes no frame, plan or adde
         contentHash: "stale-hash", files: [], filesOmitted: 0,
         toolchain: [{ tool: "bun" as const, available: true, version: "1.3.2" }], commandChecks: [],
       },
-      steps: [{ id: "S1", intent: "existing step", files: ["src/a.ts"], prediction: "it exists", observation: "file:src/a.ts" }],
+      steps: [{ id: "S1", intent: "existing step", files: ["src/a.ts"], prediction: "it exists", observation: "file:src/a.ts" }] as unknown as WorkLedger["steps"],
       grant: { workspace: root, edits: true as const, commandIds: ["test"], grantedAt: new Date().toISOString() },
     }),
   });
@@ -969,6 +969,8 @@ test("a failed replan (two invalid attempts) keeps the previous steps and extras
       files: ["src/parser.ts"],
       prediction: "src/parser.ts exists and exports parseFlag",
       observation: "file:src/parser.ts",
+      closes: [],
+      redAtStart: [],
     }]);
     expect(run.result.ledger?.extras).toEqual(["document the flag"]);
   } finally {
@@ -997,6 +999,8 @@ test("a stalled replan keeps the previous steps and extras", async () => {
       files: ["src/parser.ts"],
       prediction: "src/parser.ts exists and exports parseFlag",
       observation: "file:src/parser.ts",
+      closes: [],
+      redAtStart: [],
     }]);
     expect(run.result.ledger?.extras).toEqual(["document the flag"]);
   } finally {

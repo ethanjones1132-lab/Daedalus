@@ -443,7 +443,11 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             const current = ledger;
             const stepsNow = current.steps ?? [];
             const statuses = stepsNow.length > 0
-              ? stepsNow.map((step) => `${step.id} ${step.observation.trim() === "review" ? "review" : stepDone(current, step, hash) ? "done" : "open"}`).join(", ")
+              ? stepsNow.map((step) => {
+                // Only steps persisted before Plan v2 carry an observation.
+                const observation = (step as unknown as { observation?: unknown }).observation;
+                return `${step.id} ${typeof observation === "string" && observation.trim() === "review" ? "review" : stepDone(current, step, hash) ? "done" : "open"}`;
+              }).join(", ")
               : "none";
             const labels: Record<string, string> = {};
             for (const command of current.commands ?? []) labels[command.id] = command.label;

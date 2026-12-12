@@ -106,10 +106,8 @@ export interface PlanStep {
   id: string;
   intent: string;
   files: string[];
-  prediction: string;
-  observation: string;
-  closes?: string[];
-  redAtStart?: string[];
+  closes: string[];
+  redAtStart: string[];
 }
 
 export interface ContractCommand {

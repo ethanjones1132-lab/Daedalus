@@ -9,6 +9,7 @@
 
 import { basename, isAbsolute } from "node:path";
 import { classifyCommand, unsafeArgvArgument } from "./commands";
+import { parseStrictSchemaValue } from "./schema-size";
 import { TIER_BUDGET, impliedCap, impliedMenu } from "./tier";
 import type {
   AcceptExample,
@@ -588,61 +589,6 @@ export function frameSchema(tier: Exclude<Tier, "XS">, kind: TaskKind): object {
   });
 }
 
-const INVALID_SCHEMA_VALUE = Symbol("invalid schema value");
-
-/** Parse strictly against the supplied schema, so parser and schema cannot drift. */
-function parseSchemaValue(value: unknown, schema: Record<string, unknown>): unknown | typeof INVALID_SCHEMA_VALUE {
-  switch (schema["type"]) {
-    case "object": {
-      if (!isRecord(value) || schema["additionalProperties"] !== false) return INVALID_SCHEMA_VALUE;
-      const properties = schema["properties"];
-      if (!isRecord(properties)) return INVALID_SCHEMA_VALUE;
-      const keys = Object.keys(properties);
-      if (!hasExactlyKeys(value, keys)) return INVALID_SCHEMA_VALUE;
-      const parsed: Record<string, unknown> = {};
-      for (const key of keys) {
-        const child = parseSchemaValue(value[key], properties[key] as Record<string, unknown>);
-        if (child === INVALID_SCHEMA_VALUE) return INVALID_SCHEMA_VALUE;
-        parsed[key] = child;
-      }
-      return parsed;
-    }
-    case "array": {
-      if (!Array.isArray(value)) return INVALID_SCHEMA_VALUE;
-      const maxItems = schema["maxItems"];
-      const minItems = schema["minItems"];
-      if (typeof maxItems !== "number" || value.length > maxItems) return INVALID_SCHEMA_VALUE;
-      if (typeof minItems === "number" && value.length < minItems) return INVALID_SCHEMA_VALUE;
-      const items = schema["items"];
-      if (!isRecord(items)) return INVALID_SCHEMA_VALUE;
-      const parsed: unknown[] = [];
-      for (const item of value) {
-        const child = parseSchemaValue(item, items);
-        if (child === INVALID_SCHEMA_VALUE) return INVALID_SCHEMA_VALUE;
-        parsed.push(child);
-      }
-      return parsed;
-    }
-    case "string": {
-      if (typeof value !== "string") return INVALID_SCHEMA_VALUE;
-      const enumValues = schema["enum"];
-      if (Array.isArray(enumValues)) {
-        return enumValues.includes(value) ? value : INVALID_SCHEMA_VALUE;
-      }
-      const maxLength = schema["maxLength"];
-      const minLength = schema["minLength"];
-      if (typeof maxLength !== "number" || value.length > maxLength) return INVALID_SCHEMA_VALUE;
-      if (typeof minLength === "number" && value.length < minLength) return INVALID_SCHEMA_VALUE;
-      return value;
-    }
-    case "integer":
-      return typeof value === "number" && Number.isInteger(value) ? value : INVALID_SCHEMA_VALUE;
-    case "boolean":
-      return typeof value === "boolean" ? value : INVALID_SCHEMA_VALUE;
-    default:
-      return INVALID_SCHEMA_VALUE;
-  }
-}
 
 /** Parse a structured v2 reply; any shape violation yields `undefined`. */
 export function parseFrameV2(raw: string, schema: object): FrameDraftV2 | undefined {
@@ -652,9 +598,8 @@ export function parseFrameV2(raw: string, schema: object): FrameDraftV2 | undefi
   } catch {
     return undefined;
   }
-  const result = parseSchemaValue(parsed, schema as Record<string, unknown>);
-  if (result === INVALID_SCHEMA_VALUE) return undefined;
-  return result as FrameDraftV2;
+  const result = parseStrictSchemaValue(parsed, schema);
+  return result === undefined ? undefined : result as FrameDraftV2;
 }
 
 export type FrameExampleShape = "cliExamples" | "callExamples";

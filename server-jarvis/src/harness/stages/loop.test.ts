@@ -270,10 +270,11 @@ const frontFacts: FactSheet = {
   toolchain: [{ tool: "bun", available: true, version: "1.3.2" }, { tool: "cargo", available: false, version: null }],
   commandChecks: [{ commandId: "cargo_test", runnable: false, reason: "cargo was not found on this machine" }],
 };
+// Legacy v1 steps as persisted before Plan v2 (Task 12 owns the v2 trace).
 const frontSteps: PlanStep[] = [
   { id: "S1", intent: "create the parser", files: ["src/a.ts"], prediction: "the parser module exists", observation: "file:src/parser.ts" },
   { id: "S2", intent: "wire the flag", files: ["src/a.ts"], prediction: "the flag parses", observation: "command:check" },
-];
+] as unknown as PlanStep[];
 
 test("the worker brief carries the plan card and fact line when the ledger has steps and facts, and is unchanged when it has neither", async () => {
   const withFront = setup({ decisions: [decision("deliver_partial")], facts: frontFacts, steps: frontSteps, extras: ["add usage docs"] });
@@ -308,7 +309,7 @@ test("the worker brief carries the plan card and fact line when the ledger has s
 test("a step that becomes done is traced once with its prediction", async () => {
   const steps: PlanStep[] = [
     { id: "S1", intent: "run the check", files: ["src/a.ts"], prediction: "the check passes", observation: "command:check" },
-  ];
+  ] as unknown as PlanStep[];
   const ctx = setup({
     steps,
     decisions: [decision("next_step"), decision("review")],
@@ -332,11 +333,11 @@ test("a step that becomes done is traced once with its prediction", async () => 
 test("a replan that keeps an identical done step does not re-announce it", async () => {
   const steps: PlanStep[] = [
     { id: "S1", intent: "run the check", files: ["src/a.ts"], prediction: "the check passes", observation: "command:check" },
-  ];
+  ] as unknown as PlanStep[];
   const replannedSteps: PlanStep[] = [
     steps[0]!,
     { id: "S2", intent: "write the docs", files: ["src/a.ts"], prediction: "the docs exist", observation: "file:src/missing.ts" },
-  ];
+  ] as unknown as PlanStep[];
   const ctx = setup({
     steps,
     decisions: [decision("replan", { reason: "plan changed" }), decision("review")],
