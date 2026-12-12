@@ -172,3 +172,45 @@ test("should throw an error is not a defect", () => {
   expect(classify({ message, fileCount: 0 })).toBe("build");
   expect(classify({ message, fileCount: 3 })).toBe("change");
 });
+
+test("an explanation request in an empty folder is not a build", () => {
+  const messages = [
+    "Explain how a word counter tallies words",
+    "How do word counters tally words",
+    "What does a word counter tally",
+    "Why do word counters tally words",
+    "Tell me how word counters tally words",
+    "Describe how a word counter tallies words",
+    "Show me how word counters tally words",
+    "Does a word counter tally words",
+    "Is a word counter tallying words",
+    "Are word counters tallying words",
+  ];
+  for (const message of messages) {
+    expect(classify({ message, fileCount: 0 })).toBe("change");
+  }
+  expect(classify({ message: "How does a word counter work?", fileCount: 0, question: true })).toBe("change");
+});
+
+test("a polite build request in an empty folder is a build even with a question mark", () => {
+  expect(classify({ message: "Could you make a word counter?", fileCount: 0, question: true })).toBe("build");
+  expect(classify({ message: "Can you make a word counter?", fileCount: 0, question: true })).toBe("build");
+  expect(classify({ message: "Please make a word counter?", fileCount: 0, question: true })).toBe("build");
+  expect(classify({ message: "Could you explain how a word counter works?", fileCount: 0, question: true })).toBe("change");
+  expect(classify({ message: "Could you explain how a word counter works", fileCount: 0 })).toBe("change");
+  expect(classify({ message: "Make a word counter?", fileCount: 0, question: true })).toBe("change");
+});
+
+test("a broken-error match only inside a should-throw span is not a fix", () => {
+  // Control: the broken phrase on its own matches BROKEN_ERROR and is a fix.
+  expect(classify({ message: "It returns an error when the input is empty", fileCount: 3 })).toBe("fix");
+  // Here that same phrase sits inside the should...error span, so removing the span leaves no defect.
+  expect(classify({ message: "For bad input the function should return a marker, but it returns an error", fileCount: 3 })).toBe("change");
+});
+
+test("a real broken error outside a should-throw span is a fix", () => {
+  expect(classify({
+    message: "The parser should throw an error for bad input, but it throws an error on empty input too",
+    fileCount: 3,
+  })).toBe("fix");
+});

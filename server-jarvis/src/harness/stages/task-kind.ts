@@ -7,7 +7,13 @@ const ALWAYS_DEFECT =
 const BROKEN_ERROR =
   /(?:\b(?:throws|threw|throwing|thrown|getting|gets|got|returns|returned|returning|raises|raised|raising|hits|hitting)\b[^.\n]{0,40}\berror\b|\b(?:i|we|it|you)\s+(?:get|see|hit)\b[^.\n]{0,40}\berror\b|\berrors?\s+out\b|\berror\s*:|\b(?:an?|the)\s+error\s+(?:occurs|appears|happens|is thrown)\b|\b(?:Type|Reference|Syntax)Error\b)/i;
 // Desired behaviour ("bad input should throw an error"), not a defect report.
-const SHOULD_THROW_ERROR = /\bshould\s+(?:throw|raise|return)\b[^.\n]{0,40}\berror\b/i;
+// Only the matched span is removed before testing for a broken error, so a real
+// defect elsewhere in the message still counts.
+const SHOULD_THROW_ERROR = /\bshould\s+(?:throw|raise|return)\b[^.\n]{0,40}\berror\b/gi;
+// Openers that ask for an explanation rather than new work.
+const EXPLANATION_OPENER =
+  /^(?:explain\b|how\s+|what\s+|why\s+|tell\s+me\b|describe\b|show\s+me\s+how\b|does\s+|is\s+|are\s+)/i;
+const POLITE_OPENER = /^(?:(?:can|could|would|will)\s+you|please)\b[\s,]*/i;
 const FIX_WORD = /\b(fix|fixes|fixing|repair)\b/i;
 const POLITENESS =
   /^(?:please|can\s+you|could\s+you|i\s+want\s+you\s+to|let'?s|lets|we\s+need\s+to|i'd\s+like\s+you\s+to|i\s+would\s+like\s+you\s+to)\b[\s,]*/i;
@@ -59,11 +65,20 @@ export function classifyTaskKind(input: {
 }): TaskKind {
   const message = input.message.replace(/[\u2018\u2019]/g, "'");
   if (input.readOnly || input.audit) return input.question ? "answer" : "review";
-  if (isArtifactRequest(message) && !isPlanningRequest(message) && input.fileCount === 0) return "build";
-  // Nothing exists yet to change or fix, so any other empty-folder request is a build.
-  if (input.fileCount === 0 && !input.question) return "build";
+  const trimmed = message.trim();
+  const polite = POLITE_OPENER.exec(trimmed);
+  const afterPolite = polite ? trimmed.slice(polite[0].length) : "";
+  const explanation = EXPLANATION_OPENER.test(trimmed)
+    || (polite !== null && EXPLANATION_OPENER.test(afterPolite));
+  const politeBuild = polite !== null && !EXPLANATION_OPENER.test(afterPolite);
+  const isQuestion = input.question || trimmed.endsWith("?");
+  if (isArtifactRequest(message) && !isPlanningRequest(message) && input.fileCount === 0 && !explanation) return "build";
+  // Nothing exists yet to change or fix, so an empty-folder request is a build,
+  // unless it asks for an explanation. A polite opener ("Could you make...?")
+  // still counts as a build request despite the question mark.
+  if (input.fileCount === 0 && !explanation && (politeBuild || !isQuestion)) return "build";
   if (isFeatureRequest(message) && !FIX_WORD.test(message)) return "change";
-  const brokenError = BROKEN_ERROR.test(message) && !SHOULD_THROW_ERROR.test(message);
+  const brokenError = BROKEN_ERROR.test(message.replace(SHOULD_THROW_ERROR, " "));
   if (input.seededFailingCheck || DEFECT.test(message) || ALWAYS_DEFECT.test(message) || brokenError) return "fix";
   return "change";
 }
