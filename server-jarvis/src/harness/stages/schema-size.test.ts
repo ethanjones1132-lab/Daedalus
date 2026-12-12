@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { FRAME_SCHEMA } from "./frame";
-import { PLAN_SCHEMA } from "./plan";
+import { frameSchema } from "./frame";
+import { planSchema } from "./plan";
 import { worstCaseChars, worstCaseTokens } from "./schema-size";
 
 describe("worstCaseChars", () => {
@@ -95,8 +95,8 @@ describe("worstCaseChars", () => {
     })).toThrow();
   });
 
-  it("the in-repo frame and plan schemas stay boundable", () => {
-    for (const schema of [FRAME_SCHEMA, PLAN_SCHEMA]) {
+  it("the in-repo v2 frame and plan schemas stay boundable", () => {
+    for (const schema of [frameSchema("M", "build"), planSchema("M")]) {
       expect(() => worstCaseChars(schema)).not.toThrow();
       expect(worstCaseTokens(schema)).toBeGreaterThan(0);
     }

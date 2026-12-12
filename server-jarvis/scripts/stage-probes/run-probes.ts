@@ -271,31 +271,34 @@ function isReviewRequest(init: RequestInit | undefined): boolean {
 }
 
 /**
- * Fixed valid Frame draft for `--fake-model` smoke runs. The drafted
- * `node_test` command (`node --test`) is allowlisted and is never a
- * detected command, so validation accepts it and the front stages ask
- * for the grant addendum.
+ * Fixed valid v2 Frame draft for `--fake-model` smoke runs. The app-built
+ * suite command is allowlisted and is normally not a detected command, so
+ * validation accepts it and the front stages ask for the grant addendum.
+ * A short quote from the request is kept as one judged criterion.
  */
-export function fakeStageFrameDraft(): unknown {
+export function fakeStageFrameDraft(request = ""): unknown {
+  const from = request.split(/\s+/).filter(Boolean).slice(0, 3).join(" ");
   return {
-    criteria: [
-      { text: "The probe check passes", method: "command", commandId: "node_test", path: "" },
-      { text: "The requested behaviour works as described", method: "judged_at_review", commandId: "", path: "" },
-    ],
-    commands: [{ id: "node_test", argv: ["node", "--test"] }],
+    entry: { runtime: "none", path: "" },
+    suite: "bun_test",
+    plannedFiles: [],
+    cliExamples: [],
+    callExamples: [],
+    namedTests: [],
+    judged: from ? [{ from, question: "Does the requested behaviour work as described?" }] : [],
+    constraints: [],
+    extras: [],
   };
 }
 
-/** Fixed valid Plan draft for `--fake-model` smoke runs; step 1 observes a file. */
-export function fakeStagePlanDraft(): unknown {
+/** Fixed valid v2 Plan draft for `--fake-model` smoke runs. */
+export function fakeStagePlanDraft(closes: string[] = ["C-suite"]): unknown {
   return {
     steps: [{
       intent: "Run the probe check",
       files: ["README.md"],
-      prediction: "The probe check succeeds",
-      observation: "file:README.md",
+      closes,
     }],
-    extras: [],
   };
 }
 
@@ -359,7 +362,7 @@ async function runOne(input: {
     countRequest();
     if (options.fakeModel) {
       const schemaName = structuredSchemaName(init);
-      if (flags.frontStages && schemaName === "stage_frame") return fakeReply(fakeStageFrameDraft());
+      if (flags.frontStages && schemaName === "stage_frame") return fakeReply(fakeStageFrameDraft(spec.request));
       if (flags.frontStages && schemaName === "stage_plan") return fakeReply(fakeStagePlanDraft());
       return fakeReply(isReviewRequest(init)
         ? { decision: "continue", next: "Recheck the report against the request.", why: "The gate was refused." }

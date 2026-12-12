@@ -15,11 +15,12 @@ import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evalua
 import { fingerprintTextFiles, runBrowserInteractionVerifier, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-verify";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
 import { HarnessStore, serverStateDbPath } from "./store";
+import { runAcceptance } from "./stages/accept";
 import { runBaselineCheck } from "./stages/baseline";
 import { detectContractCommands, criteriaFromContract } from "./stages/commands";
 import { runExperiment } from "./stages/experiment";
 import { libraryCheckIds, runConsumerCheck, runReadmeCheck } from "./stages/library-checks";
-import { createRunCheckTool, renderRecord } from "./stages/run-check-tool";
+import { createContestTool, createRunCheckTool, renderRecord } from "./stages/run-check-tool";
 import { createEditLinesTool } from "./stages/edit-lines-tool";
 import { addRecord, criterionStatus, recordDecision, remapSeenAfterEdit, toStageLedger } from "./stages/ledger";
 import { runStageLoop } from "./stages/loop";
@@ -29,12 +30,13 @@ import { workspaceContentHash } from "./stages/workspace-hash";
 import { seenRangesCover } from "./stages/seen-ranges";
 import { STAGE_BROWSER_MAX_MS } from "./selector-browser-runtime";
 import { createGrantedApproval } from "./stages/grant";
-import { replanFront, runFront, type FrontAsk } from "./stages/front";
-import { stepDone } from "./stages/plan";
+import { runFront, type FrontAsk } from "./stages/front";
+import { renderStepLine, runPlanV2, stepDone } from "./stages/plan";
+import { classifyTier } from "./stages/tier";
 import { requestStructured } from "./stages/structured";
 import { defaultToolProbe, renderFacts } from "./stages/survey";
 import { parseSegmentReview, requestSegmentReview } from "./segment-review";
-import type { RecordDraft, StageName } from "./stages/types";
+import type { AcceptExample, ContractCommand, Criterion, RecordDraft, StageName } from "./stages/types";
 import type { HarnessMakerActivityEvent, HarnessMakerConversation, HarnessMakerReadRange } from "./inkling-maker";
 import type { HarnessRunResult } from "./controller";
 import {
@@ -236,10 +238,16 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           promptTokens: usage?.promptTokens ?? null, completionTokens: usage?.completionTokens ?? null },
         input.handoff?.dbPath ?? serverStateDbPath());
       };
-      const resumed = Boolean(ledger.criteria?.length || ledger.facts);
+      // On the flagged path an explicitly saved (even empty) contract is a
+      // resume: do not re-derive it, run the baseline or call the front stages.
+      // Flag-off keeps the existing length-based behaviour byte-for-byte.
+      const resumed = flags.frontStages
+        ? ledger.criteria !== undefined || ledger.facts !== undefined
+        : Boolean(ledger.criteria?.length || ledger.facts);
       const commands = await detectContractCommands(input.workspace);
       const criteria = criteriaFromContract(contract, commands);
-      if (!(ledger.criteria?.length)) {
+      const keepSavedEmptyContract = flags.frontStages && ledger.criteria !== undefined && ledger.criteria.length === 0;
+      if (!keepSavedEmptyContract && !(ledger.criteria?.length)) {
         ledger = toStageLedger(ledger, { commands, criteria });
       }
       const stageGrant = () => ledger.grant ?? null;
@@ -256,6 +264,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       let baselineNote: string | undefined;
       if (!ledger.taskKind
         && (ledger.records ?? []).length === 0
+        && !(flags.frontStages && resumed)
         && fileCount > 0
         && classifyTaskKind({
           message: input.message,
@@ -333,7 +342,66 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           ...(completionTokens !== undefined ? { completionTokens } : {}),
         };
       };
+      let latestHash = ledger.facts?.contentHash ?? "";
+      const stageContentHash = async (): Promise<string> => {
+        latestHash = await contentHash();
+        return latestHash;
+      };
       if (flags.frontStages && !resumed) {
+        // Tier classification belongs to the new front path only: a resumed
+        // ledger (or flag off) must not re-run Tier.
+        const baselineFailedLocated = (ledger.records ?? []).some((record) =>
+          record.outcome === "fail" && record.errors.some((error) => error.file && error.line));
+        const tier = classifyTier({
+          kind: ledger.taskKind ?? "change",
+          fileCount,
+          request: input.message,
+          baselineFailedLocated,
+        }).tier;
+        // `runFront` has already enforced the effective grant: these lists
+        // contain only authorized checks. Records must be attributed to the
+        // criteria they belong to, so the contract and tier are on the ledger
+        // before any start check runs. Only checks that actually started can
+        // contribute to greenAtStart, and green is judged at the final hash.
+        const runStartChecks = async (
+          checkCriteria: Criterion[],
+          checkCommands: ContractCommand[],
+          checkExamples: AcceptExample[],
+        ): Promise<string[]> => {
+          if (checkCommands.length === 0 && checkExamples.length === 0) return [];
+          ledger = {
+            ...ledger, tier,
+            criteria: checkCriteria, commands: checkCommands, examples: checkExamples,
+          };
+          const started = new Set<string>();
+          const link = (draft: RecordDraft): void => {
+            const added = addRecord(ledger, draft);
+            ledger = added.ledger;
+            trace("experiment", [added.record.id], added.record);
+            for (const id of added.record.criterionIds) started.add(id);
+          };
+          for (const command of checkCommands) {
+            const draft = await runExperiment({
+              root: input.workspace, command, signal: input.signal, contentHash: stageContentHash,
+            });
+            // A check may edit the workspace; the live hash moves to post-run.
+            await stageContentHash();
+            link(draft);
+          }
+          if (checkExamples.length > 0) {
+            const drafts = await runAcceptance({
+              root: input.workspace, examples: checkExamples, signal: input.signal, contentHash: stageContentHash,
+            });
+            await stageContentHash();
+            for (const draft of drafts) link(draft);
+          }
+          const finalHash = await stageContentHash();
+          return [...started].filter((id) => {
+            const criterion = checkCriteria.find((item) => item.id === id);
+            return criterion !== undefined
+              && criterionStatus(ledger, criterion, finalHash).status === "passed";
+          });
+        };
         const front = await runFront({
           request: input.message,
           kind: ledger.taskKind ?? "change",
@@ -344,34 +412,48 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           packageJson: packageJson(),
           browserAllowed,
           qualityCore: flags.qualityCore,
-          contentHash: await contentHash(),
+          contentHash: await stageContentHash(),
           probe: defaultToolProbe(input.signal),
           ask: frontAsk,
           isCancelled: () => input.signal.aborted,
           ...(baselineForSurvey ? { baseline: baselineForSurvey } : {}),
           grant: stageGrant(),
-          askGrantAddendum: (drafted) => stageAsk({
+          askGrantAddendum: (labels) => stageAsk({
             call_id: `session-grant-addendum:${ledger.workId}`,
             name: "session_grant_addendum",
             arguments: {
               workspace: input.workspace,
-              commands: drafted.map((command) =>
-                command.argv.map((part) => part.includes(" ") ? `"${part}"` : part).join(" ")),
+              commands: labels,
               edits_inside_workspace: false,
             },
             policy_source: "session_grant",
+          }),
+          tier,
+          examplesEnabled: flags.frontStages && flags.frontExamples,
+          runStartChecks,
+          plan: (args) => runPlanV2({
+            ...args,
+            ask: frontAsk,
+            isCancelled: () => input.signal.aborted,
+            ...(input.now ? { now: input.now } : {}),
           }),
           ...(input.now ? { now: input.now } : {}),
         });
         ledger = {
           ...ledger,
+          tier: front.tier,
           criteria: front.criteria,
           commands: front.commands,
           facts: front.facts,
+          examples: front.examples,
+          ...(front.entry ? { entry: front.entry } : {}),
+          plannedFiles: front.plannedFiles,
+          ...(front.sizeHint !== undefined ? { sizeHint: front.sizeHint } : {}),
           steps: front.steps,
           extras: front.extras,
           grant: front.grant,
           gaps: [...(ledger.gaps ?? []), ...front.gaps],
+          greenAtStart: front.greenAtStart,
         };
         for (const row of front.traces) trace(row.stage, row.refs, row.output, row.usage);
       }
@@ -386,13 +468,35 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         return libraryCache.ids;
       };
       const initialLibraryIds = await idsForCurrentContent();
+      const onContest = (criterionId: string, reason: string): string | null => {
+        const criterion = (ledger.criteria ?? []).find((item) => item.id === criterionId);
+        if (!criterion) return `No criterion ${criterionId}.`;
+        if (criterion.method.kind !== "example") return `Criterion ${criterionId} is not an example.`;
+        if ((ledger.criteria ?? []).some((item) => item.contested !== undefined)) {
+          return "Only one example can be contested this session.";
+        }
+        ledger = {
+          ...ledger,
+          criteria: (ledger.criteria ?? []).map((item) =>
+            item.id === criterionId ? { ...item, contested: reason } : item),
+        };
+        return null;
+      };
+      const contest = flags.frontStages && flags.frontExamples
+        ? createContestTool({ onContest }) : null;
       const runCheck = createRunCheckTool({
         root: input.workspace, commands: () => ledger.commands ?? commands, packageJson, grant: stageGrant, ask: stageAsk,
-        run: (command, signal) => runExperiment({ root: input.workspace, command, signal, contentHash }),
+        run: async (command, signal) => {
+          const draft = await runExperiment({ root: input.workspace, command, signal, contentHash: stageContentHash });
+          // Only the new path renders a plan line after a check; flag off keeps
+          // the original single-hash cost.
+          if (flags.frontStages) await stageContentHash();
+          return draft;
+        },
         runBrowser: async (signal): Promise<RecordDraft> => {
           // Attribute the probe to the workspace it started from. The browser
           // fingerprint is a different hash and cannot satisfy a criterion.
-          const probedHash = await contentHash();
+          const probedHash = await stageContentHash();
           const browserFilesNow = browserFiles?.() ?? [];
           const fingerprint = fingerprintTextFiles(browserFilesNow);
           const runtime = await (input.browserVerifier ?? runBrowserInteractionVerifier)({
@@ -415,6 +519,24 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           trace("experiment", [added.record.id], added.record);
           return added.record;
         }, signal: input.signal,
+        // Flag off stays byte-identical: no accept line, no plan line, no contest hook.
+        // A persisted tier ledger with frontExamples off keeps its stored examples
+        // readable but the live tool sees none: accept is neither advertised nor
+        // runnable, and `accept` cannot fall through to an ad-hoc command.
+        ...(flags.frontStages ? {
+          examples: () => flags.frontExamples ? (ledger.examples ?? []) : [],
+          runAccept: async (signal: AbortSignal) => {
+            const drafts = await runAcceptance({
+              root: input.workspace,
+              examples: flags.frontExamples ? (ledger.examples ?? []) : [],
+              signal, contentHash: stageContentHash,
+            });
+            await stageContentHash();
+            return drafts;
+          },
+          ...(flags.frontExamples ? { onContest } : {}),
+          afterRecords: () => renderStepLine(ledger, latestHash),
+        } : {}),
       });
       const editLines = createEditLinesTool({
         root: input.workspace, seen: (filePath, from, to, sha256) => {
@@ -434,12 +556,12 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
       const selected = await runStageLoop({
         request: input.message, signal: input.signal, deadlineAt: input.deadlineAt,
         ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}), ...(input.now ? { now: input.now } : {}),
-        ledger: () => ledger, onState: applyState, contentHash,
+        ledger: () => ledger, onState: applyState, contentHash: stageContentHash,
         gaps: flags.frontStages ? [...plan.gaps, ...(ledger.gaps ?? [])] : plan.gaps,
         planAtStart: false, qualityCore: flags.qualityCore, trace,
         ...(flags.frontStages ? {
           replan: async (reason: string): Promise<void> => {
-            const hash = await contentHash();
+            const hash = await stageContentHash();
             const current = ledger;
             const stepsNow = current.steps ?? [];
             const statuses = stepsNow.length > 0
@@ -451,31 +573,30 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               : "none";
             const labels: Record<string, string> = {};
             for (const command of current.commands ?? []) labels[command.id] = command.label;
-            const facts = current.facts ?? {
-              contentHash: hash, files: [], filesOmitted: 0, toolchain: [], commandChecks: [],
-              tests: [], modules: { pytest: false, localTsc: false },
-            };
-            const factsText = current.facts ? renderFacts(current.facts, hash, 1200, labels) : "";
-            const replanned = await replanFront({
+            const digest = current.facts ? renderFacts(current.facts, hash, 1200, labels) : "";
+            // A replan plans from the live state, not the historical startup
+            // snapshot; the stored greenAtStart remains untouched on the ledger.
+            const greenNow = (current.criteria ?? [])
+              .filter((criterion) => criterionStatus(current, criterion, hash).status === "passed")
+              .map((criterion) => criterion.id);
+            const replanned = await runPlanV2({
+              tier: current.tier === "L" ? "L" : "M",
               request: input.message,
               kind: current.taskKind ?? "change",
               criteria: current.criteria ?? criteria,
-              commands: current.commands ?? commands,
-              facts,
-              factsText,
+              greenAtStart: greenNow,
+              digest,
               statuses,
               reason,
-              qualityCore: flags.qualityCore,
-              browserAllowed,
               ask: frontAsk,
               isCancelled: () => input.signal.aborted,
               ...(input.now ? { now: input.now } : {}),
             });
             // Only an accepted replan replaces the plan; a failed, stalled or
             // empty one (two invalid attempts, a stall, or an error) keeps the
-            // previous steps and extras.
-            if (replanned.accepted) {
-              applyState((state) => ({ ...state, steps: replanned.steps, extras: replanned.extras }));
+            // previous steps.
+            if (replanned.steps.length > 0) {
+              applyState((state) => ({ ...state, steps: replanned.steps }));
             }
             for (const row of replanned.traces) trace(row.stage, row.refs, row.output, row.usage);
           },
@@ -494,7 +615,9 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               // in-workspace writes and anything else goes to the owner.
               requestApproval: grantedApproval,
               continueConversation: flags.continueConversation, chat_authority: true, stageFinish: true,
-              stageTools: true, extraTools: [runCheck, editLines], alreadySeen: (filePath, from, to, sha256) => {
+              stageTools: true,
+              extraTools: [runCheck, editLines, ...(contest ? [contest] : [])],
+              alreadySeen: (filePath, from, to, sha256) => {
                 const file = ledger.files.find((item) => item.path === filePath && item.sha256 === sha256);
                 return Boolean(file && seenRangesCover(file.seen, from, to, sha256));
               },

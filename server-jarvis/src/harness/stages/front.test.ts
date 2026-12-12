@@ -4,15 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StopCauseError } from "../../orchestration/turn-budget";
 import {
-  replanFront,
   runFront,
   type FrontAsk,
   type FrontInput,
+  type FrontPlanArgs,
   type FrontTurn,
 } from "./front";
-import { STAGE_PAGES } from "./quality";
+import { frameSchema, type FrameDraftV2 } from "./frame";
 import type { ToolProbe } from "./survey";
-import type { ContractCommand, Criterion, SessionGrant } from "./types";
+import type { ContractCommand, Criterion, PlanStep, SessionGrant } from "./types";
+
+const TRUNCATION_LINE =
+  "Your reply was cut off at the token limit. Use fewer items and one short sentence per text field.";
 
 const testCommand: ContractCommand = {
   id: "test",
@@ -22,22 +25,9 @@ const testCommand: ContractCommand = {
   family: "node",
 };
 
-const cargoCommand: ContractCommand = {
-  id: "cargo_test",
-  argv: ["cargo", "test"],
-  label: "cargo test",
-  timeoutMs: 600_000,
-  family: "rust",
-};
-
 const okProbe: ToolProbe = async () => ({ available: true, version: "1.0.0" });
-const cargoMissingProbe: ToolProbe = async (tool) =>
-  tool === "cargo" ? { available: false, version: null } : { available: true, version: "1.0.0" };
 
-type ScriptEntry =
-  | string
-  | Error
-  | { raw: string; promptTokens?: number; completionTokens?: number };
+type ScriptEntry = string | Error | { raw: string; truncated?: boolean; promptTokens?: number; completionTokens?: number };
 
 function scriptedAsk(entries: ScriptEntry[]) {
   const turns: FrontTurn[] = [];
@@ -47,8 +37,13 @@ function scriptedAsk(entries: ScriptEntry[]) {
     const entry = entries[index++];
     if (entry === undefined) throw new Error(`no scripted reply for ${turn.stage}`);
     if (entry instanceof Error) throw entry;
-    if (typeof entry === "string") return { raw: entry, promptTokens: 10, completionTokens: 20 };
-    return entry;
+    if (typeof entry === "string") return { raw: entry, truncated: false, promptTokens: 10, completionTokens: 20 };
+    return {
+      raw: entry.raw,
+      truncated: entry.truncated === true,
+      ...(entry.promptTokens !== undefined ? { promptTokens: entry.promptTokens } : {}),
+      ...(entry.completionTokens !== undefined ? { completionTokens: entry.completionTokens } : {}),
+    };
   };
   return { ask, turns };
 }
@@ -61,31 +56,28 @@ function judgedCriterion(id: string, text: string): Criterion {
   return { id, text, method: { kind: "judged_at_review" }, source: "derived" };
 }
 
-function frameReply(
-  criteria: Array<{ text: string; method: string; commandId: string; path: string }>,
-  commands: Array<{ id: string; argv: string[] }> = [],
-): string {
-  return JSON.stringify({ criteria, commands });
-}
-
-function planReply(observation = "command:test", overrides: Record<string, unknown> = {}): string {
-  return JSON.stringify({
-    steps: [
-      {
-        intent: "create the parser",
-        files: ["src/a.ts"],
-        prediction: "the parser module exists",
-        observation,
-      },
-    ],
-    extras: ["add usage docs"],
+/** A valid v2 Frame reply; `from` values must be words from the request. */
+function frameV2(overrides: Partial<FrameDraftV2> = {}): FrameDraftV2 {
+  return {
+    entry: { runtime: "bun", path: "main.ts" },
+    suite: "none",
+    plannedFiles: [],
+    cliExamples: [],
+    callExamples: [],
+    namedTests: [],
+    judged: [],
+    constraints: [],
+    extras: [],
     ...overrides,
-  });
+  };
 }
 
-function makeRoot(): string {
+const REQUEST = "greets names and prints a summary";
+const frameReply = (draft: FrameDraftV2): string => JSON.stringify(draft);
+
+function makeRoot(withFiles = true): string {
   const root = mkdtempSync(join(tmpdir(), "jarvis-front-"));
-  writeFileSync(join(root, "a.ts"), "export const a = 1;\n");
+  if (withFiles) writeFileSync(join(root, "main.ts"), "export const a = 1;\n");
   return root;
 }
 
@@ -99,21 +91,42 @@ function makeGrant(root: string): SessionGrant {
 }
 
 function addendumSpy(approved: boolean) {
-  const calls: ContractCommand[][] = [];
-  const fn = async (commands: ContractCommand[]): Promise<boolean> => {
-    calls.push(commands);
+  const calls: string[][] = [];
+  const fn = async (labels: string[]): Promise<boolean> => {
+    calls.push(labels);
     return approved;
   };
   return { fn, calls };
 }
 
+interface PlanCall {
+  args: FrontPlanArgs;
+}
+
+function planSpy(steps: PlanStep[] = []) {
+  const calls: PlanCall[] = [];
+  const plan = async (args: FrontPlanArgs) => {
+    calls.push({ args });
+    return {
+      steps,
+      traces: [{
+        stage: "plan",
+        refs: steps.map((step) => step.id),
+        output: { steps, accepted: true, problems: [] },
+        usage: { durationMs: 0 },
+      }],
+    };
+  };
+  return { plan, calls };
+}
+
 function baseInput(overrides: Partial<FrontInput> = {}): FrontInput {
   const root = overrides.root ?? makeRoot();
   return {
-    request: "add a parser flag",
+    request: REQUEST,
     kind: "build",
     root,
-    files: ["src/a.ts"],
+    files: ["main.ts"],
     floor: [commandCriterion("R1", "test", "the test suite passes")],
     detected: [testCommand],
     packageJson: null,
@@ -121,563 +134,395 @@ function baseInput(overrides: Partial<FrontInput> = {}): FrontInput {
     qualityCore: false,
     contentHash: "hash-1",
     probe: okProbe,
-    ask: async () => ({ raw: "{}" }),
+    ask: async () => ({ raw: "{}", truncated: false }),
     isCancelled: () => false,
     grant: null,
     askGrantAddendum: async () => true,
+    tier: "M",
+    examplesEnabled: true,
+    runStartChecks: async () => [],
+    plan: async () => ({ steps: [], traces: [] }),
     ...overrides,
     root,
   };
 }
 
-const pytestDraftFrame = frameReply(
-  [{ text: "python tests pass", method: "command", commandId: "pytest", path: "" }],
-  [{ id: "pytest", argv: ["python", "-m", "pytest", "-q"] }],
-);
+test("tier XS makes no model turn and returns the floor", async () => {
+  const scripted = scriptedAsk([]);
+  const checks = planSpy();
+  const addendum = addendumSpy(true);
+  let startChecks = 0;
+  const result = await runFront(baseInput({
+    tier: "XS",
+    ask: scripted.ask,
+    plan: checks.plan,
+    askGrantAddendum: addendum.fn,
+    runStartChecks: async () => { startChecks++; return []; },
+  }));
 
-test("happy path: frame adds a criterion and an allowlisted command, plan is accepted", async () => {
-  const root = makeRoot();
+  expect(scripted.turns).toHaveLength(0);
+  expect(checks.calls).toHaveLength(0);
+  expect(startChecks).toBe(0);
+  expect(addendum.calls).toHaveLength(0);
+  expect(result.criteria.map((criterion) => criterion.id)).toEqual(["R1"]);
+  expect(result.examples).toEqual([]);
+  expect(result.steps).toEqual([]);
+  expect(result.greenAtStart).toEqual([]);
+  const frame = result.traces.find((trace) => trace.stage === "frame")!;
+  expect(frame.output).toMatchObject({ skipped: "tier XS" });
+});
+
+test("tier S makes one frame turn and no plan turn", async () => {
+  const scripted = scriptedAsk([frameReply(frameV2({
+    cliExamples: [{
+      from: "greets names", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: ["Ada"], stderrHas: [],
+    }],
+    judged: [{ from: "prints a summary", question: "Does it print a summary?" }],
+  }))]);
+  const plan = planSpy();
+  const result = await runFront(baseInput({
+    tier: "S",
+    floor: [],
+    detected: [],
+    ask: scripted.ask,
+    plan: plan.plan,
+  }));
+
+  expect(scripted.turns.filter((turn) => turn.stage === "frame")).toHaveLength(1);
+  expect(scripted.turns.filter((turn) => turn.stage === "plan")).toHaveLength(0);
+  expect(plan.calls).toHaveLength(0);
+  expect(result.steps).toEqual([]);
+  expect(result.tier).toBe("S");
+  const frame = result.traces.find((trace) => trace.stage === "frame")!;
+  expect((frame.output as { criteria: Criterion[] }).criteria.some((c) => c.id === "F1")).toBe(true);
+  expect(frame.usage?.durationMs).toBeGreaterThanOrEqual(0);
+  expect(scripted.turns[0]!.schemaName).toBe("stage_frame");
+  expect(scripted.turns[0]!.schema).toEqual(frameSchema("S", "build"));
+});
+
+test("a truncated reply sends one repair carrying the truncation line", async () => {
+  const scripted = scriptedAsk([
+    { raw: frameReply(frameV2()), truncated: true },
+    frameReply(frameV2({ judged: [{ from: "greets names", question: "Does it greet names?" }] })),
+  ]);
+  const result = await runFront(baseInput({ tier: "S", floor: [], detected: [], ask: scripted.ask }));
+
+  const frameTurns = scripted.turns.filter((turn) => turn.stage === "frame");
+  expect(frameTurns).toHaveLength(2);
+  expect(frameTurns[1]!.user).toContain(TRUNCATION_LINE);
+  const frame = result.traces.find((trace) => trace.stage === "frame")!;
+  expect((frame.output as { repaired: boolean }).repaired).toBe(true);
+  // Any clipped attempt is reported, even though the repair was accepted.
+  expect((frame.output as { truncated: boolean }).truncated).toBe(true);
+  expect((frame.output as { attempts: number }).attempts).toBe(2);
+  expect(result.truncated).toBe(true);
+  // A clipped reply never wins: the first result has only the floor, and the
+  // repair is accepted because it preserves the floor and adds an item.
+  expect((frame.output as { criteria: Criterion[] }).criteria).toHaveLength(1);
+});
+
+test("a clipped repair cannot replace a usable first draft", async () => {
+  const first = frameV2({
+    cliExamples: [{
+      from: "greets names", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: ["Ada"], stderrHas: [],
+    }],
+    judged: [{ from: "not from the request", question: "Does it work?" }],
+  });
+  const scripted = scriptedAsk([
+    frameReply(first),
+    { raw: frameReply(frameV2({
+      judged: [{ from: "greets names", question: "Does it greet names?" }],
+    })), truncated: true },
+  ]);
+  const result = await runFront(baseInput({ tier: "S", floor: [], detected: [], ask: scripted.ask }));
+
+  expect(scripted.turns.filter((turn) => turn.stage === "frame")).toHaveLength(2);
+  const frame = result.traces.find((trace) => trace.stage === "frame")!;
+  expect((frame.output as { truncated: boolean }).truncated).toBe(true);
+  expect((frame.output as { criteria: Criterion[] }).criteria.some((criterion) =>
+    criterion.method.kind === "example")).toBe(true);
+  expect(result.truncated).toBe(true);
+});
+
+test("a repair carries every problem line from validation", async () => {
+  const bad = frameV2({
+    cliExamples: [{
+      from: "not in the request", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: [], stderrHas: [],
+    }],
+    judged: [{ from: "also absent", question: "Does it work?" }],
+  });
+  const scripted = scriptedAsk([
+    frameReply(bad),
+    frameReply(frameV2({ judged: [{ from: "greets names", question: "Does it greet names?" }] })),
+  ]);
+  await runFront(baseInput({ tier: "S", floor: [], detected: [], ask: scripted.ask }));
+
+  const repair = scripted.turns.filter((turn) => turn.stage === "frame")[1]!.user;
+  expect(repair).toContain('cliExamples[0]: "not in the request" is not words from the request');
+  expect(repair).toContain('judged[0]: "also absent" is not words from the request');
+});
+
+test("an empty folder with entry and examples is executable and asks the addendum with the acceptance line", async () => {
+  const root = makeRoot(false);
   const grant = makeGrant(root);
   const addendum = addendumSpy(true);
-  const scripted = scriptedAsk([pytestDraftFrame, planReply("command:pytest")]);
-
+  const draft = frameV2({
+    cliExamples: [{
+      from: "greets names", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: ["Ada"], stderrHas: [],
+    }],
+  });
+  const scripted = scriptedAsk([frameReply(draft)]);
   const result = await runFront(baseInput({
-    root,
-    grant,
-    ask: scripted.ask,
+    root, floor: [], detected: [], tier: "S", grant, ask: scripted.ask,
     askGrantAddendum: addendum.fn,
   }));
 
-  expect(result.criteria.map((criterion) => criterion.id)).toContain("F1");
-  expect(result.criteria.find((criterion) => criterion.id === "F1")).toEqual({
-    id: "F1",
-    text: "python tests pass",
-    method: { kind: "command", commandId: "pytest" },
-    source: "frame",
-  });
-  expect(result.commands.map((command) => command.id)).toContain("pytest");
-  expect(result.steps.length).toBeGreaterThan(0);
-  expect(result.traces.map((trace) => trace.stage)).toEqual(["frame", "survey", "plan"]);
-  for (const trace of result.traces) {
-    expect(typeof trace.usage?.durationMs).toBe("number");
-    expect(trace.usage!.durationMs).toBeGreaterThanOrEqual(0);
-  }
   expect(addendum.calls).toHaveLength(1);
-  expect(addendum.calls[0]).toHaveLength(1);
-  expect(addendum.calls[0]![0]).toEqual({
-    id: "pytest",
-    argv: ["python", "-m", "pytest", "-q"],
-    label: "python -m pytest -q",
-    timeoutMs: 180_000,
-    family: "python",
+  expect(addendum.calls[0]).toContain("acceptance examples: 1 checks, offline, in a temporary copy");
+  expect(result.criteria.some((criterion) => criterion.method.kind === "example")).toBe(true);
+  expect(result.examples).toHaveLength(1);
+  expect(result.grant!.commandIds).toContain("accept");
+  expect(grant.commandIds).not.toContain("accept");
+  const frame = result.traces.find((trace) => trace.stage === "frame")!;
+  expect((frame.output as { executable: boolean }).executable).toBe(true);
+  expect((frame.output as { examples: unknown[] }).examples).toHaveLength(1);
+});
+
+test("a declined addendum turns examples into judged and drops app-built commands", async () => {
+  const root = makeRoot(false);
+  const grant = makeGrant(root);
+  const addendum = addendumSpy(false);
+  const draft = frameV2({
+    suite: "bun_test",
+    cliExamples: [{
+      from: "greets names", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: ["Ada"], stderrHas: [],
+    }],
   });
-  const frameTurn = scripted.turns.find((turn) => turn.stage === "frame")!;
-  const planTurn = scripted.turns.find((turn) => turn.stage === "plan")!;
-  expect(frameTurn.schemaName).toBe("stage_frame");
-  expect(frameTurn.maxTokens).toBe(700);
-  expect(planTurn.schemaName).toBe("stage_plan");
-  expect(planTurn.maxTokens).toBe(900);
-});
-
-test("an unrunnable command triggers exactly one frame repair", async () => {
-  const root = makeRoot();
-  const first = frameReply(
-    [{ text: "rust things work", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const second = frameReply(
-    [{ text: "the output file exists", method: "file_present", commandId: "", path: "src/a.ts" }],
-  );
-  const scripted = scriptedAsk([first, second, planReply("file:src/a.ts")]);
-
+  const scripted = scriptedAsk([frameReply(draft)]);
   const result = await runFront(baseInput({
-    root,
-    probe: cargoMissingProbe,
-    floor: [commandCriterion("R1", "cargo_test", "rust tests pass")],
-    detected: [cargoCommand],
-    ask: scripted.ask,
+    root, floor: [], detected: [], tier: "S", grant, ask: scripted.ask,
+    askGrantAddendum: addendum.fn,
   }));
 
-  const frameTurns = scripted.turns.filter((turn) => turn.stage === "frame");
-  expect(frameTurns).toHaveLength(2);
-  expect(frameTurns[1]!.user).toContain("cargo was not found");
-  expect(
-    result.criteria.some(
-      (criterion) => criterion.method.kind === "command" && criterion.method.commandId === "cargo_test",
-    ),
-  ).toBe(false);
-  expect(result.commands.map((command) => command.id)).not.toContain("cargo_test");
-  const frameTrace = result.traces.find((trace) => trace.stage === "frame")!;
-  expect((frameTrace.output as { repaired: boolean }).repaired).toBe(true);
-});
-
-test("still unrunnable after repair: criterion is downgraded with the reason and the gap is recorded when nothing executable remains", async () => {
-  const root = makeRoot();
-  const judged = frameReply(
-    [{ text: "rust things work", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const scripted = scriptedAsk([judged, judged, planReply("file:src/a.ts")]);
-
-  const result = await runFront(baseInput({
-    root,
-    probe: cargoMissingProbe,
-    floor: [commandCriterion("R1", "cargo_test", "rust tests pass")],
-    detected: [cargoCommand],
-    ask: scripted.ask,
-  }));
-
-  const criterion = result.criteria.find((item) => item.id === "R1")!;
-  expect(criterion.method).toEqual({ kind: "judged_at_review" });
-  expect(criterion.text.endsWith("[cannot be run here: cargo was not found on this machine]")).toBe(true);
-  expect(result.gaps).toContain("G-no-executable-check");
-});
-
-test("no executable criterion triggers one repair, then a gap", async () => {
-  const root = makeRoot();
-  const judged = frameReply(
-    [{ text: "the style looks right", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const scripted = scriptedAsk([judged, judged, planReply("file:src/a.ts")]);
-
-  const result = await runFront(baseInput({
-    root,
-    floor: [judgedCriterion("R1", "the CLI behaves as requested")],
-    detected: [],
-    ask: scripted.ask,
-  }));
-
-  const frameTurns = scripted.turns.filter((turn) => turn.stage === "frame");
-  expect(frameTurns).toHaveLength(2);
-  expect(frameTurns[1]!.user).toContain("no criterion has an executable observation");
+  expect(addendum.calls).toHaveLength(1);
+  expect(result.commands).toEqual([]);
+  expect(result.examples).toEqual([]);
+  expect(result.grant).toBe(grant);
   expect(result.gaps).toContain("G-no-executable-check");
   expect(result.criteria.every((criterion) => criterion.method.kind === "judged_at_review")).toBe(true);
+  const example = result.criteria.find((criterion) => criterion.id === "F1")!;
+  expect(example.text).toContain("Does it do this:");
+  const suite = result.criteria.find((criterion) => criterion.id === "C-suite")!;
+  expect(suite.text).toContain("[cannot be run here: the owner did not approve it]");
+  const frame = result.traces.find((trace) => trace.stage === "frame")!;
+  expect((frame.output as { executable: boolean }).executable).toBe(false);
 });
 
-test("a garbage frame reply falls back to the floor, and a thrown frame ask is caught", async () => {
-  const root = makeRoot();
-  const floor = [commandCriterion("R1", "test", "the test suite passes")];
-
-  const garbage = scriptedAsk(["this is not json", planReply()]);
-  const garbageResult = await runFront(baseInput({
-    root,
-    floor,
-    detected: [testCommand],
-    ask: garbage.ask,
-  }));
-  expect(garbageResult.criteria).toEqual(floor);
-  expect(garbageResult.commands).toEqual([testCommand]);
-  expect(garbage.turns.filter((turn) => turn.stage === "frame")).toHaveLength(1);
-  const garbageTrace = garbageResult.traces.find((trace) => trace.stage === "frame")!;
-  const garbageOutput = garbageTrace.output as { notes: string[] };
-  expect(garbageOutput.notes.join("\n")).toContain("frame failed:");
-
-  const thrown = scriptedAsk([new Error("model down"), planReply()]);
-  const thrownResult = await runFront(baseInput({
-    root,
-    floor,
-    detected: [testCommand],
-    ask: thrown.ask,
-  }));
-  expect(thrownResult.criteria).toEqual(floor);
-  expect(thrownResult.commands).toEqual([testCommand]);
-  const thrownTrace = thrownResult.traces.find((trace) => trace.stage === "frame")!;
-  const thrownOutput = thrownTrace.output as { notes: string[] };
-  expect(thrownOutput.notes.join("\n")).toContain("frame failed: model down");
-});
-
-test("a garbage first frame reply sends no repair turn even when the floor would trigger one", async () => {
-  const root = makeRoot();
-  const floor = [judgedCriterion("R1", "the CLI behaves as requested")];
-
-  const garbage = scriptedAsk(["this is not json", planReply("file:src/a.ts")]);
-  const garbageResult = await runFront(baseInput({
-    root,
-    floor,
-    detected: [],
-    ask: garbage.ask,
-  }));
-  expect(garbage.turns.filter((turn) => turn.stage === "frame")).toHaveLength(1);
-  expect(garbageResult.criteria).toEqual(floor);
-  const garbageTrace = garbageResult.traces.find((trace) => trace.stage === "frame")!;
-  const garbageOutput = garbageTrace.output as { notes: string[]; repaired: boolean };
-  expect(garbageOutput.notes.join("\n")).toContain("frame failed:");
-  expect(garbageOutput.repaired).toBe(false);
-
-  const thrown = scriptedAsk([new Error("model down"), planReply("file:src/a.ts")]);
-  const thrownResult = await runFront(baseInput({
-    root,
-    floor,
-    detected: [],
-    ask: thrown.ask,
-  }));
-  expect(thrown.turns.filter((turn) => turn.stage === "frame")).toHaveLength(1);
-  expect(thrownResult.criteria).toEqual(floor);
-});
-
-test("a failed frame repair keeps the first validated frame instead of the floor", async () => {
-  const root = makeRoot();
-  const first = frameReply(
-    [{ text: "rust things work", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const frameInput = {
-    root,
-    probe: cargoMissingProbe,
-    floor: [commandCriterion("R1", "cargo_test", "rust tests pass")],
-    detected: [cargoCommand],
-  };
-
-  const garbageRepair = scriptedAsk([first, "this is not json", planReply("file:src/a.ts")]);
-  const garbageResult = await runFront(baseInput({ ...frameInput, ask: garbageRepair.ask }));
-  expect(garbageRepair.turns.filter((turn) => turn.stage === "frame")).toHaveLength(2);
-  expect(
-    garbageResult.criteria.some((criterion) => criterion.id === "F1" && criterion.text === "rust things work"),
-  ).toBe(true);
-  expect(garbageResult.commands.map((command) => command.id)).not.toContain("cargo_test");
-  const garbageTrace = garbageResult.traces.find((trace) => trace.stage === "frame")!;
-  expect((garbageTrace.output as { notes: string[] }).notes.join("\n")).not.toContain("frame failed:");
-
-  const thrownRepair = scriptedAsk([first, new Error("repair boom"), planReply("file:src/a.ts")]);
-  const thrownResult = await runFront(baseInput({ ...frameInput, ask: thrownRepair.ask }));
-  expect(thrownRepair.turns.filter((turn) => turn.stage === "frame")).toHaveLength(2);
-  expect(
-    thrownResult.criteria.some((criterion) => criterion.id === "F1" && criterion.text === "rust things work"),
-  ).toBe(true);
-  expect(thrownResult.commands.map((command) => command.id)).not.toContain("cargo_test");
-});
-
-test("declined addendum drops drafted commands and downgrades their criteria; the grant is unchanged", async () => {
+test("greenAtStart comes from runStartChecks and is passed to the plan", async () => {
   const root = makeRoot();
   const grant = makeGrant(root);
-  const addendum = addendumSpy(false);
-  const scripted = scriptedAsk([pytestDraftFrame, planReply()]);
-
+  const draft = frameV2({ judged: [{ from: "greets names", question: "Does it greet names?" }] });
+  const scripted = scriptedAsk([frameReply(draft)]);
+  const plan = planSpy([{
+    id: "S1", intent: "greet names", files: ["main.ts"], closes: ["F1"], redAtStart: ["F1"],
+  }]);
+  const seen: Array<{ criteria: Criterion[]; commands: ContractCommand[]; examples: unknown[] }> = [];
   const result = await runFront(baseInput({
-    root,
-    grant,
-    ask: scripted.ask,
-    askGrantAddendum: addendum.fn,
-  }));
-
-  expect(addendum.calls).toHaveLength(1);
-  expect(result.commands.map((command) => command.id)).not.toContain("pytest");
-  const drafted = result.criteria.find((criterion) => criterion.id === "F1")!;
-  expect(drafted.method).toEqual({ kind: "judged_at_review" });
-  expect(drafted.text.endsWith("[cannot be run here: the owner did not approve it]")).toBe(true);
-  expect(result.grant).toBe(grant);
-  expect(result.grant!.commandIds).toEqual(["test"]);
-});
-
-test("a declined addendum that leaves nothing executable records the gap and the frame trace shows executable:false", async () => {
-  const root = makeRoot();
-  const grant = makeGrant(root);
-  const addendum = addendumSpy(false);
-  const scripted = scriptedAsk([pytestDraftFrame, planReply("file:src/a.ts")]);
-
-  const result = await runFront(baseInput({
-    root,
-    floor: [judgedCriterion("R1", "the CLI behaves as requested")],
-    detected: [],
-    grant,
-    ask: scripted.ask,
-    askGrantAddendum: addendum.fn,
-  }));
-
-  expect(addendum.calls).toHaveLength(1);
-  expect(result.commands.map((command) => command.id)).not.toContain("pytest");
-  expect(result.gaps.filter((gap) => gap === "G-no-executable-check")).toHaveLength(1);
-  const frameTrace = result.traces.find((trace) => trace.stage === "frame")!;
-  const output = frameTrace.output as { criteria: Criterion[]; executable: boolean };
-  expect(output.executable).toBe(false);
-  const drafted = output.criteria.find((criterion) => criterion.id === "F1")!;
-  expect(drafted.method).toEqual({ kind: "judged_at_review" });
-  expect(drafted.text.endsWith("[cannot be run here: the owner did not approve it]")).toBe(true);
-});
-
-test("approved addendum adds the ids to a copy of the grant", async () => {
-  const root = makeRoot();
-  const grant = makeGrant(root);
-  const addendum = addendumSpy(true);
-  const scripted = scriptedAsk([pytestDraftFrame, planReply("command:pytest")]);
-
-  const result = await runFront(baseInput({
-    root,
-    grant,
-    ask: scripted.ask,
-    askGrantAddendum: addendum.fn,
-  }));
-
-  expect(result.grant).not.toBe(grant);
-  expect(result.grant!.commandIds).toEqual(["test", "pytest"]);
-  expect(grant.commandIds).toEqual(["test"]);
-  expect(result.commands.map((command) => command.id)).toContain("pytest");
-});
-
-test("approved addendum dedupes ids in the grant commandIds", async () => {
-  const root = makeRoot();
-  const grant: SessionGrant = { ...makeGrant(root), commandIds: ["test", "test"] };
-  const addendum = addendumSpy(true);
-  const scripted = scriptedAsk([pytestDraftFrame, planReply("command:pytest")]);
-
-  const result = await runFront(baseInput({
-    root,
-    grant,
-    ask: scripted.ask,
-    askGrantAddendum: addendum.fn,
-  }));
-
-  expect(result.grant!.commandIds).toEqual(["test", "pytest"]);
-  expect(grant.commandIds).toEqual(["test", "test"]);
-});
-
-test("no grant: no addendum prompt and drafted commands stay", async () => {
-  const root = makeRoot();
-  const addendum = addendumSpy(true);
-  const scripted = scriptedAsk([pytestDraftFrame, planReply("command:pytest")]);
-
-  const result = await runFront(baseInput({
-    root,
-    grant: null,
-    ask: scripted.ask,
-    askGrantAddendum: addendum.fn,
-  }));
-
-  expect(addendum.calls).toHaveLength(0);
-  expect(result.grant).toBeNull();
-  expect(result.commands.map((command) => command.id)).toContain("pytest");
-  expect(result.criteria.find((criterion) => criterion.id === "F1")?.method).toEqual({
-    kind: "command",
-    commandId: "pytest",
-  });
-});
-
-test("no addendum prompt when every command was detected", async () => {
-  const root = makeRoot();
-  const addendum = addendumSpy(true);
-  const judged = frameReply(
-    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const scripted = scriptedAsk([judged, planReply()]);
-
-  const result = await runFront(baseInput({
-    root,
-    grant: makeGrant(root),
-    ask: scripted.ask,
-    askGrantAddendum: addendum.fn,
-  }));
-
-  expect(addendum.calls).toHaveLength(0);
-  expect(result.commands.map((command) => command.id)).toEqual(["test"]);
-});
-
-test("plan invalid twice gives no steps and an accepted:false trace with the problems", async () => {
-  const root = makeRoot();
-  const judged = frameReply(
-    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const scripted = scriptedAsk([judged, planReply("command:nope"), planReply("command:nope")]);
-
-  const result = await runFront(baseInput({ root, ask: scripted.ask }));
-
-  expect(result.steps).toEqual([]);
-  expect(result.extras).toEqual([]);
-  expect(scripted.turns.filter((turn) => turn.stage === "plan")).toHaveLength(2);
-  const planTrace = result.traces.find((trace) => trace.stage === "plan")!;
-  const output = planTrace.output as { steps: unknown[]; accepted: boolean; problems: string[] };
-  expect(output.accepted).toBe(false);
-  expect(output.problems.length).toBeGreaterThan(0);
-  expect(output.problems.join("\n")).toContain("nope");
-});
-
-test("plan repair succeeds on the second reply", async () => {
-  const root = makeRoot();
-  const judged = frameReply(
-    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const scripted = scriptedAsk([judged, planReply("command:nope"), planReply()]);
-
-  const result = await runFront(baseInput({ root, ask: scripted.ask }));
-
-  expect(result.steps.length).toBeGreaterThan(0);
-  expect(scripted.turns.filter((turn) => turn.stage === "plan")).toHaveLength(2);
-  const planTrace = result.traces.find((trace) => trace.stage === "plan")!;
-  const output = planTrace.output as { accepted: boolean; problems: string[] };
-  expect(output.accepted).toBe(true);
-  expect(output.problems).toEqual([]);
-});
-
-test("a thrown plan ask gives no steps", async () => {
-  const root = makeRoot();
-  const judged = frameReply(
-    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const scripted = scriptedAsk([judged, new Error("plan boom")]);
-
-  const result = await runFront(baseInput({ root, ask: scripted.ask }));
-
-  expect(result.steps).toEqual([]);
-  expect(result.extras).toEqual([]);
-  expect(scripted.turns.filter((turn) => turn.stage === "plan")).toHaveLength(1);
-  const planTrace = result.traces.find((trace) => trace.stage === "plan")!;
-  const output = planTrace.output as { accepted: boolean; problems: string[] };
-  expect(output.accepted).toBe(false);
-  expect(output.problems.join("\n")).toContain("plan boom");
-});
-
-test("qualityCore on puts the plan page into the plan user text; off does not", async () => {
-  const root = makeRoot();
-  const judged = frameReply(
-    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
-  );
-
-  const on = scriptedAsk([judged, planReply()]);
-  await runFront(baseInput({ root, qualityCore: true, ask: on.ask }));
-  const onTurn = on.turns.find((turn) => turn.stage === "plan")!;
-  expect(onTurn.user).toContain(STAGE_PAGES.plan);
-
-  const off = scriptedAsk([judged, planReply()]);
-  await runFront(baseInput({ root, qualityCore: false, ask: off.ask }));
-  const offTurn = off.turns.find((turn) => turn.stage === "plan")!;
-  expect(`${offTurn.system}\n${offTurn.user}`).not.toContain(STAGE_PAGES.plan);
-});
-
-test("replanFront sends statuses and reason and returns new steps", async () => {
-  const scripted = scriptedAsk([planReply()]);
-  const result = await replanFront({
-    request: "add a parser flag",
-    kind: "build",
-    criteria: [commandCriterion("R1", "test", "the test suite passes")],
-    commands: [testCommand],
-    facts: {
-      contentHash: "hash-1",
-      files: [],
-      filesOmitted: 0,
-      toolchain: [{ tool: "bun", available: true, version: "1.3.2" }],
-      commandChecks: [],
+    root, grant, tier: "M", ask: scripted.ask, plan: plan.plan,
+    runStartChecks: async (criteria, commands, examples) => {
+      seen.push({ criteria, commands, examples });
+      return ["F1"];
     },
-    factsText: "Toolchain: bun 1.3.2",
-    statuses: "S1 done, S2 open",
-    reason: "typecheck still fails",
-    qualityCore: false,
-    browserAllowed: true,
-    ask: scripted.ask,
-    isCancelled: () => false,
+  }));
+
+  expect(result.greenAtStart).toEqual(["F1"]);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.criteria).toEqual(result.criteria);
+  expect(seen[0]!.commands).toEqual(result.commands);
+  expect(seen[0]!.examples).toEqual(result.examples);
+  expect(plan.calls).toHaveLength(1);
+  expect(plan.calls[0]!.args.greenAtStart).toEqual(["F1"]);
+  expect(plan.calls[0]!.args.criteria).toEqual(result.criteria);
+  expect(result.steps).toHaveLength(1);
+  expect(result.traces.some((trace) => trace.stage === "plan")).toBe(true);
+});
+
+test("only the effective grant reaches start checks; the full contract is still returned", async () => {
+  const root = makeRoot();
+  const lintCommand: ContractCommand = {
+    id: "lint", argv: ["bun", "run", "lint"], label: "bun run lint", timeoutMs: 180_000, family: "node",
+  };
+  const grant = { ...makeGrant(root), commandIds: ["lint"] };
+  const addendum = addendumSpy(true);
+  const draft = frameV2({
+    suite: "bun_test",
+    cliExamples: [{
+      from: "greets names", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: ["Ada"], stderrHas: [],
+    }],
   });
+  const scripted = scriptedAsk([frameReply(draft)]);
+  const seen: Array<{ commands: string[]; examples: number }> = [];
+  const result = await runFront(baseInput({
+    root, floor: [], detected: [lintCommand], tier: "S", grant, ask: scripted.ask,
+    askGrantAddendum: addendum.fn,
+    runStartChecks: async (_criteria, commands, examples) => {
+      seen.push({ commands: commands.map((command) => command.id), examples: examples.length });
+      return [];
+    },
+  }));
 
-  expect(result.steps.length).toBeGreaterThan(0);
-  expect(result.steps[0]!.id).toBe("S1");
-  expect(scripted.turns).toHaveLength(1);
-  expect(scripted.turns[0]!.stage).toBe("plan");
-  expect(scripted.turns[0]!.user).toContain("S1 done, S2 open");
-  expect(scripted.turns[0]!.user).toContain("typecheck still fails");
-  expect(result.traces.map((trace) => trace.stage)).toEqual(["plan"]);
+  expect(addendum.calls).toHaveLength(1);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.commands).toEqual(["lint", "suite"]);
+  expect(seen[0]!.examples).toBe(1);
+  // The caller still receives every framed command and example.
+  expect(result.commands.map((command) => command.id)).toEqual(["lint", "suite"]);
+  expect(result.examples).toHaveLength(1);
+  expect(result.grant!.commandIds).toEqual(["lint", "suite", "accept"]);
+  expect(typeof result.startCheckMs).toBe("number");
+  expect(result.startCheckMs).toBeGreaterThanOrEqual(0);
+  expect(result.frameTurns).toBe(1);
+  expect(result.droppedItems).toBeGreaterThanOrEqual(0);
 });
 
-test("an abort error is rethrown", async () => {
+test("a denied addendum keeps unapproved commands and examples out of start checks", async () => {
   const root = makeRoot();
-  const judged = frameReply(
-    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
-  );
-
-  const abortError = new Error("aborted by the owner");
-  abortError.name = "AbortError";
-  const scriptedAbort = scriptedAsk([abortError]);
-  let caughtAbort: unknown;
-  try {
-    await runFront(baseInput({ root, ask: scriptedAbort.ask, isCancelled: () => true }));
-  } catch (error) {
-    caughtAbort = error;
-  }
-  expect(caughtAbort).toBe(abortError);
-
-  const stopError = new StopCauseError("user_cancelled");
-  const scriptedStop = scriptedAsk([stopError]);
-  let caughtStop: unknown;
-  try {
-    await runFront(baseInput({ root, ask: scriptedStop.ask, isCancelled: () => true }));
-  } catch (error) {
-    caughtStop = error;
-  }
-  expect(caughtStop).toBe(stopError);
-
-  const planAbort = new Error("plan aborted");
-  planAbort.name = "AbortError";
-  const scriptedPlanAbort = scriptedAsk([judged, planAbort]);
-  let caughtPlan: unknown;
-  try {
-    await runFront(baseInput({ root, ask: scriptedPlanAbort.ask, isCancelled: () => true }));
-  } catch (error) {
-    caughtPlan = error;
-  }
-  expect(caughtPlan).toBe(planAbort);
+  const grant = makeGrant(root);
+  const addendum = addendumSpy(false);
+  const draft = frameV2({
+    suite: "bun_test",
+    cliExamples: [{
+      from: "greets names", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: ["Ada"], stderrHas: [],
+    }],
+  });
+  const scripted = scriptedAsk([frameReply(draft)]);
+  const seen: Array<{ commands: string[]; examples: number }> = [];
+  await runFront(baseInput({
+    root, floor: [], detected: [testCommand], tier: "S", grant, ask: scripted.ask,
+    askGrantAddendum: addendum.fn,
+    runStartChecks: async (_criteria, commands, examples) => {
+      seen.push({ commands: commands.map((command) => command.id), examples: examples.length });
+      return [];
+    },
+  }));
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.commands).toEqual(["test"]);
+  expect(seen[0]!.examples).toBe(0);
 });
 
-test("a stalled_model stop cause falls back when the session is not cancelled and rethrows when it is", async () => {
-  const root = makeRoot();
-  const floor = [commandCriterion("R1", "test", "the test suite passes")];
+test("dropped draft items are counted from the parsed candidate, not from notes", async () => {
+  const scripted = scriptedAsk([frameReply(frameV2({
+    cliExamples: [{
+      from: "not from the request", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: [], stderrHas: [],
+    }],
+  }))]);
+  const result = await runFront(baseInput({ tier: "S", floor: [], detected: [], ask: scripted.ask }));
+  const frame = result.traces.find((trace) => trace.stage === "frame")!;
+  expect((frame.output as { droppedItems: number }).droppedItems).toBeGreaterThanOrEqual(1);
+  expect(result.droppedItems).toBeGreaterThanOrEqual(1);
+});
 
-  const stalledFrame = scriptedAsk([new StopCauseError("stalled_model"), planReply()]);
-  const frameResult = await runFront(baseInput({
-    root,
-    floor,
-    detected: [testCommand],
-    ask: stalledFrame.ask,
-    isCancelled: () => false,
+test("start checks run on the tier S contract even though there is no plan", async () => {
+  const grant = makeGrant(makeRoot());
+  let startChecks = 0;
+  const scripted = scriptedAsk([frameReply(frameV2({
+    cliExamples: [{
+      from: "greets names", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: [], stderrHas: [],
+    }],
+  }))]);
+  const result = await runFront(baseInput({
+    tier: "S", floor: [], detected: [], grant, ask: scripted.ask,
+    runStartChecks: async () => { startChecks++; return ["F1"]; },
   }));
-  expect(frameResult.criteria).toEqual(floor);
-  expect(frameResult.commands).toEqual([testCommand]);
-  expect(stalledFrame.turns.filter((turn) => turn.stage === "frame")).toHaveLength(1);
-  const frameTrace = frameResult.traces.find((trace) => trace.stage === "frame")!;
-  expect((frameTrace.output as { notes: string[] }).notes.join("\n")).toContain("frame failed: stalled model");
+  expect(startChecks).toBe(1);
+  expect(result.greenAtStart).toEqual(["F1"]);
+  expect(result.steps).toEqual([]);
+});
 
-  const judged = frameReply(
-    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const stalledPlan = scriptedAsk([judged, new StopCauseError("stalled_model")]);
-  const planResult = await runFront(baseInput({
-    root,
-    ask: stalledPlan.ask,
-    isCancelled: () => false,
-  }));
-  expect(planResult.steps).toEqual([]);
-  expect(planResult.extras).toEqual([]);
-  expect(stalledPlan.turns.filter((turn) => turn.stage === "plan")).toHaveLength(1);
-  const planTrace = planResult.traces.find((trace) => trace.stage === "plan")!;
-  const planOutput = planTrace.output as { accepted: boolean; problems: string[] };
-  expect(planOutput.accepted).toBe(false);
-  expect(planOutput.problems.join("\n")).toContain("stalled model");
-
-  const cancelledStall = new StopCauseError("stalled_model");
-  const scriptedCancelled = scriptedAsk([cancelledStall]);
+test("abort is rethrown only when the session was cancelled", async () => {
+  const abort = new Error("aborted by the owner");
+  abort.name = "AbortError";
+  const cancelled = scriptedAsk([abort]);
   let caught: unknown;
   try {
-    await runFront(baseInput({
-      root,
-      ask: scriptedCancelled.ask,
-      isCancelled: () => true,
-    }));
+    await runFront(baseInput({ ask: cancelled.ask, isCancelled: () => true }));
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBe(abort);
+
+  const stop = new StopCauseError("user_cancelled");
+  const cancelledStop = scriptedAsk([stop]);
+  try {
+    await runFront(baseInput({ ask: cancelledStop.ask, isCancelled: () => true }));
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBe(stop);
+
+  const notCancelled = scriptedAsk([
+    abort,
+    frameReply(frameV2({ judged: [{ from: "greets names", question: "Does it greet names?" }] })),
+  ]);
+  const result = await runFront(baseInput({
+    tier: "S", floor: [], detected: [], ask: notCancelled.ask, isCancelled: () => false,
+  }));
+  expect(result.criteria).toEqual([]);
+  const frame = result.traces.find((trace) => trace.stage === "frame")!;
+  expect((frame.output as { notes: string[] }).notes.join("\n")).toContain("frame failed: aborted by the owner");
+});
+
+test("a stalled model falls back when the session is not cancelled and rethrows when it is", async () => {
+  const stalled = scriptedAsk([
+    new StopCauseError("stalled_model"),
+    frameReply(frameV2({ judged: [{ from: "greets names", question: "Does it greet names?" }] })),
+  ]);
+  const result = await runFront(baseInput({
+    tier: "S", floor: [], detected: [], ask: stalled.ask, isCancelled: () => false,
+  }));
+  const frame = result.traces.find((trace) => trace.stage === "frame")!;
+  expect((frame.output as { notes: string[] }).notes.join("\n")).toContain("frame failed: stalled model");
+
+  const cancelledStall = new StopCauseError("stalled_model");
+  const cancelled = scriptedAsk([cancelledStall]);
+  let caught: unknown;
+  try {
+    await runFront(baseInput({ ask: cancelled.ask, isCancelled: () => true }));
   } catch (error) {
     caught = error;
   }
   expect(caught).toBe(cancelledStall);
 });
 
-test("the survey trace carries the baseline when one is supplied and omits it otherwise", async () => {
+test("no grant means no addendum and no start checks", async () => {
   const root = makeRoot();
-  const judged = frameReply(
-    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
-  );
-  const baseline = { ran: true, check: "unittest", outcome: "fail", durationMs: 12, recorded: true };
-
-  const withBaseline = scriptedAsk([judged, planReply("file:src/a.ts")]);
-  const withResult = await runFront(baseInput({
-    root,
-    ask: withBaseline.ask,
-    baseline,
+  const addendum = addendumSpy(true);
+  const scripted = scriptedAsk([frameReply(frameV2({
+    cliExamples: [{
+      from: "greets names", args: ["Ada"], stdin: "", exit: "zero", stdoutHas: [], stderrHas: [],
+    }],
+  }))]);
+  let startChecks = 0;
+  const result = await runFront(baseInput({
+    root, grant: null, tier: "S", ask: scripted.ask, askGrantAddendum: addendum.fn,
+    runStartChecks: async () => { startChecks++; return []; },
   }));
-  const withSurvey = withResult.traces.find((trace) => trace.stage === "survey")!;
-  expect((withSurvey.output as { baseline?: unknown }).baseline).toEqual(baseline);
 
-  const withoutBaseline = scriptedAsk([judged, planReply("file:src/a.ts")]);
-  const withoutResult = await runFront(baseInput({ root, ask: withoutBaseline.ask }));
-  const withoutSurvey = withoutResult.traces.find((trace) => trace.stage === "survey")!;
-  expect(withoutSurvey.output).not.toHaveProperty("baseline");
+  expect(addendum.calls).toHaveLength(0);
+  expect(startChecks).toBe(0);
+  expect(result.grant).toBeNull();
+  expect(result.examples).toHaveLength(1);
+});
+
+test("the survey trace carries the baseline when one is supplied", async () => {
+  const baseline = { ran: true as const, check: "test", outcome: "fail", durationMs: 12, recorded: true };
+  const scripted = scriptedAsk([frameReply(frameV2({
+    judged: [{ from: "greets names", question: "Does it greet names?" }],
+  }))]);
+  const result = await runFront(baseInput({
+    tier: "S", floor: [], detected: [], ask: scripted.ask, baseline,
+  }));
+  const survey = result.traces.find((trace) => trace.stage === "survey")!;
+  expect((survey.output as { baseline?: unknown }).baseline).toEqual(baseline);
+  expect((survey.output as { modules: unknown }).modules).toBeDefined();
 });

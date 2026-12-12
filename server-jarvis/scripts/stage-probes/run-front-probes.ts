@@ -16,7 +16,9 @@ import { isAuditTurn, isPlanningRequest, isReadOnlyTurn } from "../../src/harnes
 import { criteriaFromContract, detectContractCommands } from "../../src/harness/stages/commands";
 import { downgradeUnrunnable } from "../../src/harness/stages/frame";
 import { runFront, type FrontAsk, type FrontTraceRow } from "../../src/harness/stages/front";
+import { runPlanV2 } from "../../src/harness/stages/plan";
 import { requestStructured } from "../../src/harness/stages/structured";
+import { classifyTier } from "../../src/harness/stages/tier";
 import { confirmCommands, defaultToolProbe, renderFacts, scanWorkspace, type ToolProbe } from "../../src/harness/stages/survey";
 import { classifyTaskKind, meaningfulFileCount } from "../../src/harness/stages/task-kind";
 import type { Criterion, PlanStep, SessionGrant, TaskKind } from "../../src/harness/stages/types";
@@ -104,6 +106,9 @@ function methodLabel(criterion: Criterion): string {
     case "browser_probe": return "browser_probe";
     case "file_present": return `file_present:${criterion.method.path}`;
     case "judged_at_review": return "judged_at_review";
+    case "named_test": return `named_test:${criterion.method.commandId}`;
+    case "example": return `example:${criterion.method.exampleId}`;
+    case "unchanged": return `unchanged:${criterion.method.path}`;
   }
 }
 
@@ -116,22 +121,14 @@ function methodCounts(criteria: Criterion[]): Record<string, number> {
   return methods;
 }
 
-function isRunnableStepOne(steps: PlanStep[], commandIds: Set<string>, criteria: Criterion[]): boolean {
+const EXECUTABLE_METHODS = new Set(["command", "example", "named_test", "browser_probe"]);
+
+/** V2 steps close criterion ids; step 1 is runnable when it closes a red executable criterion. */
+function isRunnableStepOne(steps: PlanStep[], criteria: Criterion[]): boolean {
   const first = steps[0];
-  if (!first) return false;
-  const observation = first.observation.trim();
-  if (observation.startsWith("command:")) {
-    return commandIds.has(observation.slice("command:".length).trim());
-  }
-  if (observation === "browser_probe") {
-    return criteria.some((criterion) => criterion.method.kind === "browser_probe");
-  }
-  if (observation.startsWith("file:")) {
-    const filePath = observation.slice("file:".length).trim();
-    if (!filePath || path.isAbsolute(filePath) || /^[a-zA-Z]:/.test(filePath)) return false;
-    return !filePath.split(/[\\/]+/).includes("..");
-  }
-  return false;
+  if (!first || first.closes.length === 0) return false;
+  return first.closes.some((id) =>
+    criteria.some((criterion) => criterion.id === id && EXECUTABLE_METHODS.has(criterion.method.kind)));
 }
 
 function traceStageMs(traces: FrontTraceRow[], stage: FrontTraceRow["stage"]): number | null {
@@ -232,14 +229,19 @@ async function runFrontArm(input: {
     grantedAt: new Date().toISOString(),
   };
 
-  const fakeAsk: FrontAsk = async (turn) => turn.stage === "frame"
-    ? { raw: JSON.stringify(fakeStageFrameDraft()), promptTokens: 0, completionTokens: 0 }
-    : { raw: JSON.stringify(fakeStagePlanDraft()), promptTokens: 0, completionTokens: 0 };
+  const fakeAsk: FrontAsk = async (turn) => ({
+    raw: turn.stage === "frame"
+      ? JSON.stringify(fakeStageFrameDraft(spec.request))
+      : JSON.stringify(fakeStagePlanDraft()),
+    truncated: false,
+    promptTokens: 0,
+    completionTokens: 0,
+  });
 
   const liveAsk: FrontAsk = async (turn) => {
     let promptTokens: number | undefined;
     let completionTokens: number | undefined;
-    const raw = await requestStructured({
+    const structured = await requestStructured({
       url: choiceUrl(config.llama_cpp.base_url),
       model: config.llama_cpp.model,
       system: turn.system,
@@ -257,12 +259,17 @@ async function runFrontArm(input: {
       },
     });
     return {
-      raw,
+      raw: structured.content,
+      truncated: structured.truncated,
       ...(promptTokens !== undefined ? { promptTokens } : {}),
       ...(completionTokens !== undefined ? { completionTokens } : {}),
     };
   };
 
+  const ask = options.fakeModel ? fakeAsk : liveAsk;
+  const tier = classifyTier({
+    kind, fileCount: files.length, request: spec.request, baselineFailedLocated: false,
+  }).tier;
   const front = await runFront({
     request: spec.request,
     kind,
@@ -275,11 +282,20 @@ async function runFrontArm(input: {
     qualityCore: false,
     contentHash,
     probe: probeFor(spec, signal),
-    ask: options.fakeModel ? fakeAsk : liveAsk,
+    ask,
     isCancelled: () => signal.aborted,
     grant,
     // Fixed probe rule: a drafted command joins the grant whenever one exists.
     askGrantAddendum: async () => grant !== null,
+    tier,
+    examplesEnabled: false,
+    // The probe measures the front contract, not the checks themselves.
+    runStartChecks: async () => [],
+    plan: (args) => runPlanV2({
+      ...args,
+      ask,
+      isCancelled: () => signal.aborted,
+    }),
   });
 
   const labels: Record<string, string> = {};
@@ -296,8 +312,8 @@ async function runFrontArm(input: {
     commands: front.commands.map((command) => command.label),
     commandsRunnable: front.facts.commandChecks.every((check) => check.runnable),
     stepCount: front.steps.length,
-    everyStepPredicted: front.steps.length > 0 && front.steps.every((step) => step.prediction.trim().length > 0),
-    stepOneRunnable: isRunnableStepOne(front.steps, new Set(front.commands.map((command) => command.id)), front.criteria),
+    everyStepPredicted: front.steps.length > 0 && front.steps.every((step) => step.intent.trim().length > 0),
+    stepOneRunnable: isRunnableStepOne(front.steps, front.criteria),
     gaps: front.gaps,
     frameMs: traceStageMs(front.traces, "frame"),
     planMs: traceStageMs(front.traces, "plan"),
@@ -306,7 +322,6 @@ async function runFrontArm(input: {
     wallMs: Date.now() - startedAt,
     criteriaDetail: front.criteria,
     steps: front.steps,
-    stepOneObservation: front.steps[0]?.observation,
     factsLine: renderFacts(front.facts, contentHash, 1_200, labels),
     request: spec.request,
     workspaceFiles: [...files].sort(),
@@ -421,10 +436,16 @@ export function renderReview(entries: Array<{ spec: FrontProbeSpec; run: FrontRu
         lines.push("Steps:", "");
         if (run.steps && run.steps.length > 0) {
           for (const step of run.steps) {
+            const closes = Array.isArray(step.closes) ? step.closes : [];
+            const red = Array.isArray(step.redAtStart) ? step.redAtStart : [];
+            const legacy = step as unknown as { prediction?: string; observation?: string };
             lines.push(
               `- ${step.id} · ${step.intent} · files: ${step.files.join(", ") || "none"}`,
-              `  Expect: ${step.prediction}`,
-              `  Observe: ${step.observation}`,
+              `  Closes: ${closes.join(", ") || "none"}`,
+              `  Red at start: ${red.join(", ") || "none"}`,
+              ...(closes.length === 0 && legacy.prediction
+                ? [`  Expect: ${legacy.prediction}`, `  Observe: ${legacy.observation ?? "none"}`]
+                : []),
             );
           }
         } else {

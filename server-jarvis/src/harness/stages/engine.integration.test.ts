@@ -9,6 +9,7 @@ import { runChatHarnessSelector } from "../chat-selector";
 import { runInklingMaker } from "../inkling-maker";
 import { createHarnessMakerTools } from "../maker-tools";
 import { createEditLinesTool } from "./edit-lines-tool";
+import { criterionStatus } from "./ledger";
 import { workspaceContentHash } from "./workspace-hash";
 import { listStageTraces } from "./traces";
 import { STAGE_PAGES, TASK_PAGES } from "./quality";
@@ -510,34 +511,66 @@ test("baseline: a feature request gets no baseline even when the check would fai
   }
 });
 
-const frameReplyOf = (
-  criteria: Array<{ text: string; method: string; commandId: string; path: string }>,
-  commands: Array<{ id: string; argv: string[] }> = [],
-): string => JSON.stringify({ criteria, commands });
+const frameReplyOf = (draft: Record<string, unknown> = {}): string => JSON.stringify({
+  entry: { runtime: "bun", path: "src/a.ts" },
+  suite: "none",
+  plannedFiles: [],
+  cliExamples: [],
+  callExamples: [],
+  namedTests: [],
+  judged: [],
+  constraints: [],
+  extras: [],
+  ...draft,
+});
 
-const planReplyOf = (observation = "file:src/parser.ts"): string => JSON.stringify({
+const cliExample = (from: string) => ({
+  from, args: ["--flag"], stdin: "", exit: "zero", stdoutHas: [], stderrHas: [],
+});
+
+/** Executable v2 Frame reply: one acceptance example closes F1. */
+const exampleFrameReply = frameReplyOf({ cliExamples: [cliExample("parser flag")] });
+/** An example that starts but cannot pass, so its criterion stays red for the plan. */
+const failingExampleFrameReply = frameReplyOf({
+  cliExamples: [{
+    from: "parser flag", args: ["--flag"], stdin: "", exit: "zero",
+    stdoutHas: ["never printed by this fixture"], stderrHas: [],
+  }],
+});
+
+const START_CHECK_FILES = {
+  "main.ts": "export const answer = 42;\n",
+  "main.test.ts": "import { test, expect } from 'bun:test';\nimport { answer } from './main';\ntest('greets', () => { expect(answer).toBe(42); });\n",
+};
+const START_CHECK_MESSAGE = "Build a tool where answer is 42";
+/** One CLI example (F1) and one app-built named test (F2). */
+const startCheckFrameReply = frameReplyOf({
+  entry: { runtime: "bun", path: "main.ts" },
+  cliExamples: [{
+    from: "answer is 42", args: [], stdin: "", exit: "zero", stdoutHas: [], stderrHas: [],
+  }],
+  namedTests: [{ from: "answer is 42", file: "main.test.ts", name: "greets" }],
+});
+const judgedFrameReply = frameReplyOf({
+  judged: [{ from: "parser flag", question: "the flag output reads clearly" }],
+});
+/** Five behaviours in a non-empty workspace classify as tier M (a plan runs). */
+const M_MESSAGE = "Add a parser flag, log each use, save a summary, print help text and validate input now";
+
+const planReplyOf = (closes: string[] = ["F1"]): string => JSON.stringify({
   steps: [{
     intent: "create the parser module",
     files: ["src/parser.ts"],
-    prediction: "src/parser.ts exists and exports parseFlag",
-    observation,
+    closes,
   }],
-  extras: ["document the flag"],
 });
-
-const judgedFrameReply = frameReplyOf([
-  { text: "the flag output reads clearly", method: "judged_at_review", commandId: "", path: "" },
-]);
-const pytestFrameReply = frameReplyOf(
-  [{ text: "python tests pass", method: "command", commandId: "pytest", path: "" }],
-  [{ id: "pytest", argv: ["python", "-m", "pytest", "-q"] }],
-);
 
 async function frontStageRun(input: {
   workId: string;
   message: string;
   files?: Record<string, string>;
   frontStages?: boolean;
+  frontExamples?: boolean;
   omitFrontStagesFlag?: boolean;
   reuseRoot?: string;
   ledger?: (root: string) => WorkLedger;
@@ -546,6 +579,7 @@ async function frontStageRun(input: {
   planContent: (requestIndex: number) => string;
   makerMove?: string;
   makerMoves?: string[];
+  makerCalls?: Array<{ tool: string; arguments: Record<string, unknown> }>;
   makerCauseRef?: string;
   delayFrontMs?: number;
   deadlineInMs?: number;
@@ -559,6 +593,8 @@ async function frontStageRun(input: {
   const briefs: string[] = [];
   const schemaNames: string[] = [];
   const approvals: Array<{ name?: string; call_id?: string; arguments?: Record<string, unknown> }> = [];
+  const toolDefs: Array<{ name: string; description: string }> = [];
+  const toolResults: Array<{ tool: string; ok: boolean; summary: string }> = [];
   let frameRequests = 0;
   let planRequests = 0;
   try {
@@ -594,7 +630,11 @@ async function frontStageRun(input: {
     }) as typeof fetch;
     const flags = input.omitFrontStagesFlag
       ? { stageEngine: true, qualityCore: false }
-      : { stageEngine: true, qualityCore: false, frontStages: input.frontStages ?? false };
+      : {
+        stageEngine: true, qualityCore: false,
+        frontStages: input.frontStages ?? false,
+        frontExamples: input.frontExamples ?? true,
+      };
     const result = await runChatHarnessSelector({
       workspace: root, message: input.message, baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
       deadlineAt: Date.now() + (input.deadlineInMs ?? 600_000),
@@ -610,34 +650,50 @@ async function frontStageRun(input: {
         }
         return input.approved ?? true;
       },
+      onActivity: (event) => {
+        if (event.type === "tool_result") {
+          toolResults.push({ tool: event.tool, ok: event.ok, summary: event.summary });
+        }
+      },
       runMaker: async (maker) => {
         briefs.push(maker.briefValues?.task ?? "");
+        for (const tool of maker.extraTools ?? []) {
+          toolDefs.push({ name: tool.definition.name, description: tool.definition.description });
+        }
         const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true,
           onFileEvidence: maker.onFileEvidence, requestApproval: maker.requestApproval, extraTools: maker.extraTools, stageTools: maker.stageTools,
           runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
         const move = input.makerMoves?.[briefs.length - 1] ?? input.makerMove ?? "review";
         const causeRef = input.makerCauseRef ?? "";
+        const scriptedCalls = input.makerCalls ?? [];
+        let callIndex = 0;
         return runInklingMaker({ prompt: maker.briefValues?.task ?? "work", backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" },
           round: maker.round, signal: maker.signal, tools, recordEvent: () => {}, onActivity: maker.onActivity,
           stageFinish: maker.stageFinish, onAction: maker.onAction, alreadySeen: maker.alreadySeen,
-          request: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(STAGE_REPLY(move, causeRef ? { cause_ref: causeRef } : {})) } }] }) });
+          request: async () => {
+            const call = scriptedCalls[callIndex++];
+            const action = call
+              ? { action: "tool_call", tool: call.tool, arguments: call.arguments }
+              : STAGE_REPLY(move, causeRef ? { cause_ref: causeRef } : {});
+            return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(action) } }] });
+          } });
       },
       sensors: async () => ({ counter_vector: {}, sensors: [] }),
     });
-    return { root, dbPath, briefs, result, schemaNames, approvals };
+    return { root, dbPath, briefs, result, schemaNames, approvals, toolDefs, toolResults };
   } catch (error) {
     await cleanupStageRun({ root, dbPath });
     throw error;
   }
 }
 
-test("frontStages on: frame, survey and plan run once before the first worker brief, which contains the facts, the current step and the drafted criterion", async () => {
+test("frontStages on: frame and plan run once before the first worker brief, which carries the v2 contract and plan", async () => {
   const run = await frontStageRun({
     workId: "front-on",
-    message: "Add a parser flag to src/a.ts",
-    files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
+    message: M_MESSAGE,
+    files: { "src/a.ts": "export const a = 1;\n" },
     frontStages: true,
-    frameContent: () => judgedFrameReply,
+    frameContent: () => exampleFrameReply,
     planContent: () => planReplyOf(),
     delayFrontMs: 15,
   });
@@ -653,26 +709,169 @@ test("frontStages on: frame, survey and plan run once before the first worker br
     expect(frameTrace.promptTokens).toBe(10);
     expect(frameTrace.completionTokens).toBe(5);
     const planTrace = traces.find((row) => row.stage === "plan")!;
-    expect(typeof planTrace.promptTokens).toBe("number");
     expect(planTrace.promptTokens).toBe(10);
     expect(planTrace.completionTokens).toBe(5);
     expect(run.briefs.length).toBeGreaterThan(0);
     expect(run.briefs[0]).toContain("Workspace facts (surveyed at the start):");
     expect(run.briefs[0]).toContain("Toolchain:");
-    expect(run.briefs[0]).toContain("Plan (tracked by the app): step 1 of 1 is current.");
+    expect(run.briefs[0]).toContain("Plan (tracked by the app): step 1 of 1.");
     expect(run.briefs[0]).toContain("S1 · create the parser module");
-    expect(run.briefs[0]).toContain("src/parser.ts exists and exports parseFlag");
-    expect(run.briefs[0]).toContain("the flag output reads clearly");
+    expect(run.briefs[0]).toContain("· example ·");
+    expect(run.briefs[0]).toContain("parser flag");
     const ledger = run.result.ledger!;
+    expect(ledger.tier).toBe("M");
     expect(ledger.facts).toBeDefined();
     expect(ledger.facts!.toolchain).toHaveLength(4);
+    expect(ledger.examples).toHaveLength(1);
     expect(ledger.steps).toHaveLength(1);
-    expect(ledger.steps![0]).toMatchObject({ id: "S1", observation: "file:src/parser.ts", prediction: "src/parser.ts exists and exports parseFlag", closes: [], redAtStart: [] });
-    expect(ledger.extras).toEqual(["document the flag"]);
+    expect(ledger.steps![0]).toMatchObject({
+      id: "S1", intent: "create the parser module", files: ["src/parser.ts"],
+      closes: ["F1"], redAtStart: ["F1"],
+    });
+    expect(ledger.extras ?? []).toEqual([]);
     expect(ledger.criteria?.map((criterion) => criterion.id)).toContain("F1");
-    expect(ledger.criteria?.find((criterion) => criterion.id === "F1")?.text).toBe("the flag output reads clearly");
+    expect(ledger.criteria?.find((criterion) => criterion.id === "F1")?.method).toEqual({
+      kind: "example", exampleId: "F1",
+    });
   } finally {
     await cleanupStageRun(run);
+  }
+});
+
+test("frontStages on, empty workspace: the first worker brief lists example criteria and run_check offers accept", async () => {
+  const run = await frontStageRun({
+    workId: "front-empty-workspace",
+    message: "Add a parser flag",
+    frontStages: true,
+    frameContent: () => exampleFrameReply,
+    planContent: () => planReplyOf(),
+  });
+  try {
+    const ledger = run.result.ledger!;
+    expect(ledger.tier).toBe("S");
+    expect(ledger.criteria?.some((criterion) =>
+      criterion.method.kind === "example" && criterion.text.includes("parser flag"))).toBe(true);
+    expect(run.briefs.length).toBeGreaterThan(0);
+    expect(run.briefs[0]).toContain("· example ·");
+    expect(run.briefs[0]).toContain("parser flag");
+    const runCheck = run.toolDefs.find((tool) => tool.name === "run_check");
+    expect(runCheck).toBeDefined();
+    expect(runCheck!.description).toContain("accept (1 acceptance examples)");
+    const contest = run.toolDefs.find((tool) => tool.name === "contest_example");
+    expect(contest).toBeDefined();
+    expect(run.schemaNames.filter((name) => name === "stage_plan")).toHaveLength(0);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("approved addendum starts accept and the app-built named test, each linked exactly once", async () => {
+  const run = await frontStageRun({
+    workId: "front-start-approved",
+    message: START_CHECK_MESSAGE,
+    files: START_CHECK_FILES,
+    frontStages: true,
+    approved: true,
+    frameContent: () => startCheckFrameReply,
+    planContent: () => planReplyOf(),
+    ledger: (root) => ({
+      ...createLedger({ workId: "front-start-approved", sessionId: "test", objective: START_CHECK_MESSAGE, workspace: root }),
+      grant: { workspace: root, edits: true as const, commandIds: ["test"], grantedAt: new Date().toISOString() },
+    }),
+  });
+  try {
+    const records = run.result.ledger?.records ?? [];
+    const checks = records.map((record) => record.checkId);
+    expect(checks.filter((id) => id === "test")).toHaveLength(1);
+    expect(checks.filter((id) => id === "t_0")).toHaveLength(1);
+    expect(records.filter((record) => record.kind === "example")).toHaveLength(1);
+    expect(checks.filter((id) => id === "F1")).toHaveLength(1);
+    // Each started criterion is linked to exactly one start-check record.
+    for (const id of ["C-test", "F1", "F2"]) {
+      expect(records.filter((record) => record.criterionIds.includes(id))).toHaveLength(1);
+    }
+    expect(run.result.ledger?.grant?.commandIds).toEqual(["test", "t_0", "accept"]);
+    expect(run.result.ledger?.greenAtStart).toEqual(expect.arrayContaining(["C-test", "F1", "F2"]));
+    expect(run.approvals.filter((approval) => approval.name === "session_grant_addendum")).toHaveLength(1);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("a denied addendum starts only the granted check; with no grant nothing starts", async () => {
+  const denied = await frontStageRun({
+    workId: "front-start-denied",
+    message: START_CHECK_MESSAGE,
+    files: START_CHECK_FILES,
+    frontStages: true,
+    approved: false,
+    frameContent: () => startCheckFrameReply,
+    planContent: () => planReplyOf(),
+    ledger: (root) => ({
+      ...createLedger({ workId: "front-start-denied", sessionId: "test", objective: START_CHECK_MESSAGE, workspace: root }),
+      grant: { workspace: root, edits: true as const, commandIds: ["test"], grantedAt: new Date().toISOString() },
+    }),
+  });
+  const ungranted = await frontStageRun({
+    workId: "front-start-nogrant",
+    message: START_CHECK_MESSAGE,
+    files: START_CHECK_FILES,
+    frontStages: true,
+    frameContent: () => startCheckFrameReply,
+    planContent: () => planReplyOf(),
+  });
+  try {
+    const deniedChecks = (denied.result.ledger?.records ?? []).map((record) => record.checkId);
+    expect(deniedChecks).toEqual(["test"]);
+    expect(deniedChecks).not.toContain("t_0");
+    expect(deniedChecks).not.toContain("F1");
+    expect((denied.result.ledger?.criteria ?? []).find((criterion) => criterion.id === "F1")?.method)
+      .toEqual({ kind: "judged_at_review" });
+    expect(ungranted.result.ledger?.records ?? []).toHaveLength(0);
+    expect(ungranted.approvals.filter((approval) => approval.name === "session_grant_addendum")).toHaveLength(0);
+  } finally {
+    await cleanupStageRun(denied);
+    await cleanupStageRun(ungranted);
+  }
+});
+
+test("frontExamples off on a persisted tier ledger hides stored examples from the live run_check", async () => {
+  const first = await frontStageRun({
+    workId: "front-ex-on",
+    message: START_CHECK_MESSAGE,
+    files: START_CHECK_FILES,
+    frontStages: true,
+    approved: true,
+    frameContent: () => startCheckFrameReply,
+    planContent: () => planReplyOf(),
+    ledger: (root) => ({
+      ...createLedger({ workId: "front-ex-on", sessionId: "test", objective: START_CHECK_MESSAGE, workspace: root }),
+      grant: { workspace: root, edits: true as const, commandIds: ["test"], grantedAt: new Date().toISOString() },
+    }),
+  });
+  let second: Awaited<ReturnType<typeof frontStageRun>> | undefined;
+  try {
+    expect(first.result.ledger?.examples ?? []).toHaveLength(1);
+    second = await frontStageRun({
+      workId: "front-ex-off-resume",
+      message: START_CHECK_MESSAGE,
+      reuseRoot: first.root,
+      frontStages: true,
+      frontExamples: false,
+      frameContent: () => startCheckFrameReply,
+      planContent: () => planReplyOf(),
+      ledger: () => first.result.ledger!,
+      makerCalls: [{ tool: "run_check", arguments: { check: "accept" } }],
+    });
+    const runCheck = second.toolDefs.find((tool) => tool.name === "run_check")!;
+    expect(runCheck.description).not.toContain("accept (");
+    const acceptResult = second.toolResults.find((entry) => entry.tool === "run_check"
+      && entry.ok === false && entry.summary.includes("accept_unavailable"));
+    expect(acceptResult).toBeDefined();
+    expect((second.result.ledger?.records ?? []).filter((record) => record.kind === "example")).toHaveLength(1);
+  } finally {
+    await cleanupStageRun(first);
+    if (second) await cleanupStageRun(second);
   }
 });
 
@@ -682,7 +881,7 @@ test("frontStages off: no frame or plan request is made, the ledger has no facts
     message: "Add a parser flag to src/a.ts",
     files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
     frontStages: false,
-    frameContent: () => judgedFrameReply,
+    frameContent: () => exampleFrameReply,
     planContent: () => planReplyOf(),
   });
   let second: Awaited<ReturnType<typeof frontStageRun>> | undefined;
@@ -692,14 +891,15 @@ test("frontStages off: no frame or plan request is made, the ledger has no facts
       message: "Add a parser flag to src/a.ts",
       reuseRoot: first.root,
       omitFrontStagesFlag: true,
-      frameContent: () => judgedFrameReply,
+      frameContent: () => exampleFrameReply,
       planContent: () => planReplyOf(),
     });
     for (const run of [first, second]) {
       expect(run.schemaNames.filter((name) => name === "stage_frame" || name === "stage_plan")).toHaveLength(0);
       expect(run.result.ledger?.facts).toBeUndefined();
       expect(run.result.ledger?.steps).toBeUndefined();
-      expect(run.result.ledger?.extras).toBeUndefined();
+      expect(run.result.ledger?.examples).toBeUndefined();
+      expect(run.result.ledger?.tier).toBeUndefined();
       expect(run.briefs.length).toBeGreaterThan(0);
       expect(run.briefs[0]).not.toContain("Workspace facts");
       expect(run.briefs[0]).not.toContain("Plan (tracked by the app)");
@@ -711,13 +911,13 @@ test("frontStages off: no frame or plan request is made, the ledger has no facts
   }
 });
 
-test("resuming a ledger that has criteria and facts makes no frame, plan or addendum request", async () => {
+test("resuming a ledger that has criteria and facts makes no frame, plan, start check or addendum request", async () => {
   const run = await frontStageRun({
     workId: "front-resumed",
     message: "Add a parser flag to src/a.ts",
     files: { "src/a.ts": "export const a = 1;\n" },
     frontStages: true,
-    frameContent: () => judgedFrameReply,
+    frameContent: () => exampleFrameReply,
     planContent: () => planReplyOf(),
     ledger: (root) => ({
       ...createLedger({ workId: "front-resumed", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
@@ -739,13 +939,37 @@ test("resuming a ledger that has criteria and facts makes no frame, plan or adde
     expect(run.result.ledger?.steps).toEqual([
       { id: "S1", intent: "existing step", files: ["src/a.ts"], prediction: "it exists", observation: "file:src/a.ts" },
     ]);
+    expect(run.result.ledger?.records ?? []).toHaveLength(0);
     expect(run.briefs.length).toBeGreaterThan(0);
   } finally {
     await cleanupStageRun(run);
   }
 });
 
-test("the owner declining the addendum drops the drafted command and the session still runs", async () => {
+test("a resumed ledger with an explicitly empty contract keeps it and re-runs neither baseline nor front stages", async () => {
+  const run = await frontStageRun({
+    workId: "front-empty-resume",
+    message: "Add a parser flag to src/a.ts",
+    files: { "src/a.ts": "export const a = 1;\n" },
+    frontStages: true,
+    frameContent: () => exampleFrameReply,
+    planContent: () => planReplyOf(),
+    ledger: (root) => ({
+      ...createLedger({ workId: "front-empty-resume", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
+      criteria: [],
+    }),
+  });
+  try {
+    expect(run.schemaNames.filter((name) => name === "stage_frame" || name === "stage_plan")).toHaveLength(0);
+    expect(run.approvals).toHaveLength(0);
+    expect(run.result.ledger?.criteria).toEqual([]);
+    expect(run.result.ledger?.records ?? []).toHaveLength(0);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("the owner declining the addendum turns examples into judged criteria and leaves the grant unchanged", async () => {
   if (!Bun.which("python")) return;
   const run = await frontStageRun({
     workId: "front-declined",
@@ -756,7 +980,7 @@ test("the owner declining the addendum drops the drafted command and the session
     },
     frontStages: true,
     approved: false,
-    frameContent: () => pytestFrameReply,
+    frameContent: () => exampleFrameReply,
     planContent: () => planReplyOf(),
     ledger: (root) => ({
       ...createLedger({ workId: "front-declined", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
@@ -767,19 +991,23 @@ test("the owner declining the addendum drops the drafted command and the session
     const addenda = run.approvals.filter((approval) => approval.name === "session_grant_addendum");
     expect(addenda).toHaveLength(1);
     expect(addenda[0]!.call_id).toBe("session-grant-addendum:front-declined");
-    expect(addenda[0]!.arguments).toMatchObject({ commands: ["python -m pytest -q"], edits_inside_workspace: false });
+    expect(addenda[0]!.arguments).toMatchObject({
+      commands: ["acceptance examples: 1 checks, offline, in a temporary copy"],
+      edits_inside_workspace: false,
+    });
     expect(run.briefs.length).toBeGreaterThan(0);
-    expect(run.result.ledger?.commands?.map((command) => command.id)).not.toContain("pytest");
+    expect(run.result.ledger?.examples).toEqual([]);
     const drafted = run.result.ledger?.criteria?.find((criterion) => criterion.id === "F1")!;
     expect(drafted.method).toEqual({ kind: "judged_at_review" });
-    expect(drafted.text.endsWith("[cannot be run here: the owner did not approve it]")).toBe(true);
+    expect(drafted.text).toContain("Does it do this:");
     expect(run.result.ledger?.grant?.commandIds).toEqual(["unittest"]);
+    expect(run.result.ledger?.tier).toBe("S");
   } finally {
     await cleanupStageRun(run);
   }
 });
 
-test("no grant: the addendum is never requested", async () => {
+test("no grant: the addendum is never requested and examples stay executable", async () => {
   if (!Bun.which("python")) return;
   const run = await frontStageRun({
     workId: "front-nogrant",
@@ -789,15 +1017,16 @@ test("no grant: the addendum is never requested", async () => {
       "tests/test_a.py": "import unittest\nclass TestA(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n",
     },
     frontStages: true,
-    frameContent: () => pytestFrameReply,
+    frameContent: () => exampleFrameReply,
     planContent: () => planReplyOf(),
   });
   try {
     expect(run.approvals.filter((approval) => approval.name === "session_grant_addendum")).toHaveLength(0);
     expect(run.approvals).toHaveLength(0);
-    expect(run.result.ledger?.commands?.map((command) => command.id)).toContain("pytest");
+    expect(run.result.ledger?.commands?.map((command) => command.id)).toEqual(["unittest"]);
+    expect(run.result.ledger?.examples).toHaveLength(1);
     expect(run.result.ledger?.criteria?.find((criterion) => criterion.id === "F1")?.method).toEqual({
-      kind: "command", commandId: "pytest",
+      kind: "example", exampleId: "F1",
     });
     expect(run.briefs.length).toBeGreaterThan(0);
   } finally {
@@ -805,17 +1034,17 @@ test("no grant: the addendum is never requested", async () => {
   }
 });
 
-test("a model that returns empty content for frame and plan leaves the session on the floor contract and no steps, and the loop still reaches its first worker brief", async () => {
+test("an empty frame reply is repaired once and an empty plan reply is repaired once, leaving no steps", async () => {
   const run = await frontStageRun({
     workId: "front-empty",
-    message: "Add a parser flag to src/a.ts",
+    message: M_MESSAGE,
     files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
     frontStages: true,
     frameContent: () => "",
     planContent: () => "",
   });
   try {
-    expect(run.schemaNames.filter((name) => name === "stage_frame")).toHaveLength(1);
+    expect(run.schemaNames.filter((name) => name === "stage_frame")).toHaveLength(2);
     expect(run.schemaNames.filter((name) => name === "stage_plan")).toHaveLength(2);
     expect(run.result.ledger?.criteria?.map((criterion) => criterion.id)).not.toContain("F1");
     expect(run.result.ledger?.steps).toEqual([]);
@@ -838,7 +1067,7 @@ test("a stalled front model leaves the session on the floor contract and still r
   });
   try {
     expect(run.schemaNames.filter((name) => name === "stage_frame")).toHaveLength(1);
-    expect(run.schemaNames.filter((name) => name === "stage_plan")).toHaveLength(1);
+    expect(run.schemaNames.filter((name) => name === "stage_plan")).toHaveLength(0);
     expect(run.result.ledger?.criteria?.map((criterion) => criterion.id)).not.toContain("F1");
     expect(run.result.ledger?.steps).toEqual([]);
     expect(run.briefs.length).toBeGreaterThan(0);
@@ -857,7 +1086,7 @@ test("baseline: with frontStages on the survey trace still carries the baseline"
     message: "Update the report layout",
     files: FAILING_PYTHON_FILES,
     frontStages: true,
-    frameContent: () => judgedFrameReply,
+    frameContent: () => exampleFrameReply,
     planContent: () => planReplyOf(),
     ledger: grantedUnittestLedger("front-baseline", "Update the report layout"),
   });
@@ -873,14 +1102,13 @@ test("baseline: with frontStages on the survey trace still carries the baseline"
   }
 });
 
-test("unrunnable cargo: the report line for the cargo criterion says judged at review with the reason, and G-no-executable-check is accepted as a deliver_partial cause", async () => {
+test("unrunnable cargo: the downgraded criterion stays open and not judged with its reason, and G-no-executable-check is accepted as a deliver_partial cause", async () => {
   const cargoExe = Bun.which("cargo");
   const sep = process.platform === "win32" ? ";" : ":";
   const savedPath = process.env.PATH;
   if (cargoExe) {
     const cargoDir = path.resolve(path.dirname(cargoExe)).toLowerCase();
     const kept = (savedPath ?? "").split(sep).filter((entry) => entry && path.resolve(entry).toLowerCase() !== cargoDir);
-    // Simulate a machine without cargo: the real toolchain probe must not find it.
     process.env.PATH = kept.join(sep);
   }
   let run: Awaited<ReturnType<typeof frontStageRun>> | undefined;
@@ -890,10 +1118,10 @@ test("unrunnable cargo: the report line for the cargo criterion says judged at r
       message: "Fix the Rust crate so cargo test passes",
       files: { "Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n", "src/lib.rs": "pub fn total() -> i32 { 3 }\n" },
       frontStages: true,
-      frameContent: () => frameReplyOf([
-        { text: "the crate handles empty input", method: "judged_at_review", commandId: "", path: "" },
-      ]),
-      planContent: () => planReplyOf("file:src/lib.rs"),
+      frameContent: () => frameReplyOf({
+        judged: [{ from: "cargo test", question: "the crate handles empty input" }],
+      }),
+      planContent: () => planReplyOf(),
       makerMove: "deliver_partial",
       makerCauseRef: "G-no-executable-check",
     });
@@ -901,14 +1129,23 @@ test("unrunnable cargo: the report line for the cargo criterion says judged at r
     if (savedPath !== undefined) process.env.PATH = savedPath;
   }
   try {
-    expect(run.schemaNames.filter((name) => name === "stage_frame")).toHaveLength(2);
-    expect(run.result.ledger?.gaps).toContain("G-no-executable-check");
-    const line = run.result.text.split("\n").find(
-      (entry) => entry.includes("judged at review") && entry.includes("[cannot be run here: cargo was not found on this machine]"),
-    );
-    expect(line).toBeDefined();
-    expect(run.result.text).toContain("Outcome: partial — G-no-executable-check");
-    expect(run.briefs.length).toBeGreaterThan(0);
+    expect(run!.schemaNames.filter((name) => name === "stage_frame")).toHaveLength(1);
+    expect(run!.result.ledger?.gaps).toContain("G-no-executable-check");
+    const ledger = run!.result.ledger!;
+    const downgraded = ledger.criteria?.find((criterion) =>
+      criterion.text.includes("[cannot be run here: cargo was not found on this machine]"));
+    expect(downgraded).toBeDefined();
+    expect(downgraded!.method).toEqual({ kind: "judged_at_review" });
+    const hash = await workspaceContentHash(run!.root);
+    expect(criterionStatus(ledger, downgraded!, hash).status).toBe("not_judged");
+    // Report wording belongs to later renderer tasks; only require that this
+    // criterion is shown as not passed, never as a passing/verified claim.
+    const receipt = run!.result.text.split("\n").find((entry) => entry.includes(downgraded!.id));
+    expect(receipt).toBeDefined();
+    expect(receipt!).toMatch(/not judged|open/);
+    expect(receipt!).not.toMatch(/passed|verified/);
+    expect(run!.result.text).toContain("Outcome: partial — G-no-executable-check");
+    expect(run!.briefs.length).toBeGreaterThan(0);
   } finally {
     if (run) await cleanupStageRun(run);
   }
@@ -930,34 +1167,34 @@ test("a floor criterion downgraded by Survey is reported open, never verified, e
       message: "Fix the Rust crate so cargo test passes",
       files: { "Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n", "src/lib.rs": "pub fn total() -> i32 { 3 }\n" },
       frontStages: true,
-      frameContent: () => frameReplyOf([
-        { text: "the crate handles empty input", method: "judged_at_review", commandId: "", path: "" },
-      ]),
-      planContent: () => planReplyOf("file:src/lib.rs"),
+      frameContent: () => frameReplyOf({
+        judged: [{ from: "cargo test", question: "the crate handles empty input" }],
+      }),
+      planContent: () => planReplyOf(),
     });
   } finally {
     if (savedPath !== undefined) process.env.PATH = savedPath;
   }
   try {
-    expect(run.result.subtype).toBe("success");
-    const downgraded = run.result.ledger?.criteria?.find((criterion) =>
+    expect(run!.result.subtype).toBe("success");
+    const downgraded = run!.result.ledger?.criteria?.find((criterion) =>
       criterion.text.includes("[cannot be run here:"));
     expect(downgraded).toBeDefined();
-    const requirement = run.result.ledger?.requirements?.find((item) => item.id === downgraded!.id);
+    const requirement = run!.result.ledger?.requirements?.find((item) => item.id === downgraded!.id);
     expect(requirement?.state).toBe("open");
   } finally {
     if (run) await cleanupStageRun(run);
   }
 });
 
-test("a failed replan (two invalid attempts) keeps the previous steps and extras", async () => {
+test("a failed replan (two invalid attempts) keeps the previous steps", async () => {
   const run = await frontStageRun({
     workId: "front-replan-invalid",
-    message: "Add a parser flag to src/a.ts",
-    files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
+    message: M_MESSAGE,
+    files: { "src/a.ts": "export const a = 1;\n" },
     frontStages: true,
-    frameContent: () => judgedFrameReply,
-    planContent: (index) => index === 0 ? planReplyOf() : planReplyOf("command:nope"),
+    frameContent: () => exampleFrameReply,
+    planContent: (index) => index === 0 ? planReplyOf() : planReplyOf([]),
     makerMoves: ["replan", "deliver_partial"],
     makerCauseRef: "F1",
   });
@@ -967,24 +1204,22 @@ test("a failed replan (two invalid attempts) keeps the previous steps and extras
       id: "S1",
       intent: "create the parser module",
       files: ["src/parser.ts"],
-      prediction: "src/parser.ts exists and exports parseFlag",
-      observation: "file:src/parser.ts",
-      closes: [],
-      redAtStart: [],
+      closes: ["F1"],
+      redAtStart: ["F1"],
     }]);
-    expect(run.result.ledger?.extras).toEqual(["document the flag"]);
+    expect(run.result.ledger?.extras ?? []).toEqual([]);
   } finally {
     await cleanupStageRun(run);
   }
 });
 
-test("a stalled replan keeps the previous steps and extras", async () => {
+test("a stalled replan keeps the previous steps", async () => {
   const run = await frontStageRun({
     workId: "front-replan-stall",
-    message: "Add a parser flag to src/a.ts",
-    files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
+    message: M_MESSAGE,
+    files: { "src/a.ts": "export const a = 1;\n" },
     frontStages: true,
-    frameContent: () => judgedFrameReply,
+    frameContent: () => exampleFrameReply,
     planContent: (index) => {
       if (index === 0) return planReplyOf();
       throw new StopCauseError("stalled_model");
@@ -997,12 +1232,10 @@ test("a stalled replan keeps the previous steps and extras", async () => {
       id: "S1",
       intent: "create the parser module",
       files: ["src/parser.ts"],
-      prediction: "src/parser.ts exists and exports parseFlag",
-      observation: "file:src/parser.ts",
-      closes: [],
-      redAtStart: [],
+      closes: ["F1"],
+      redAtStart: ["F1"],
     }]);
-    expect(run.result.ledger?.extras).toEqual(["document the flag"]);
+    expect(run.result.ledger?.extras ?? []).toEqual([]);
   } finally {
     await cleanupStageRun(run);
   }
@@ -1013,17 +1246,14 @@ test("a long addendum wait does not starve the Plan turn: the live deadline, not
   const startedAt = Date.now();
   const run = await frontStageRun({
     workId: "front-live-deadline",
-    message: "Add a parser flag to src/a.ts",
-    files: {
-      "src/a.ts": "export const a = 1;\n",
-      "tests/test_a.py": "import unittest\nclass TestA(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n",
-    },
+    message: M_MESSAGE,
+    files: { "src/a.ts": "export const a = 1;\n" },
     frontStages: true,
     approved: true,
-    frameContent: () => pytestFrameReply,
+    frameContent: () => failingExampleFrameReply,
     planContent: () => planReplyOf(),
     ledger: (root) => ({
-      ...createLedger({ workId: "front-live-deadline", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
+      ...createLedger({ workId: "front-live-deadline", sessionId: "test", objective: M_MESSAGE, workspace: root }),
       grant: { workspace: root, edits: true as const, commandIds: ["unittest"], grantedAt: new Date().toISOString() },
     }),
     deadlineInMs: 1_500,
@@ -1045,31 +1275,31 @@ test("a long addendum wait does not starve the Plan turn: the live deadline, not
   }
 });
 
-test("the addendum prompt quotes an argv element that contains a space", async () => {
+test("the addendum prompt names acceptance examples as offline checks in a temporary copy", async () => {
   if (!Bun.which("python")) return;
   const run = await frontStageRun({
-    workId: "front-addendum-quote",
+    workId: "front-addendum-examples",
     message: "Add a parser flag to src/a.ts",
     files: {
       "src/a.ts": "export const a = 1;\n",
       "tests/test_a.py": "import unittest\nclass TestA(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n",
     },
     frontStages: true,
-    approved: false,
-    frameContent: () => frameReplyOf(
-      [{ text: "python tests pass", method: "command", commandId: "pytest", path: "" }],
-      [{ id: "pytest", argv: ["python", "-m", "pytest", "my dir"] }],
-    ),
+    approved: true,
+    frameContent: () => exampleFrameReply,
     planContent: () => planReplyOf(),
     ledger: (root) => ({
-      ...createLedger({ workId: "front-addendum-quote", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
+      ...createLedger({ workId: "front-addendum-examples", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
       grant: { workspace: root, edits: true as const, commandIds: ["unittest"], grantedAt: new Date().toISOString() },
     }),
   });
   try {
     const addenda = run.approvals.filter((approval) => approval.name === "session_grant_addendum");
     expect(addenda).toHaveLength(1);
-    expect(addenda[0]!.arguments).toMatchObject({ commands: ['python -m pytest "my dir"'] });
+    expect(addenda[0]!.arguments).toMatchObject({
+      commands: ["acceptance examples: 1 checks, offline, in a temporary copy"],
+    });
+    expect(run.result.ledger?.grant?.commandIds).toContain("accept");
   } finally {
     await cleanupStageRun(run);
   }
