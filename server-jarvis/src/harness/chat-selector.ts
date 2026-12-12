@@ -29,6 +29,10 @@ import { workspaceContentHash } from "./stages/workspace-hash";
 import { seenRangesCover } from "./stages/seen-ranges";
 import { STAGE_BROWSER_MAX_MS } from "./selector-browser-runtime";
 import { createGrantedApproval } from "./stages/grant";
+import { replanFront, runFront, type FrontAsk } from "./stages/front";
+import { stepDone } from "./stages/plan";
+import { requestStructured } from "./stages/structured";
+import { defaultToolProbe, renderFacts } from "./stages/survey";
 import { parseSegmentReview, requestSegmentReview } from "./segment-review";
 import type { RecordDraft, StageName } from "./stages/types";
 import type { HarnessMakerActivityEvent, HarnessMakerConversation, HarnessMakerReadRange } from "./inkling-maker";
@@ -232,6 +236,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           promptTokens: usage?.promptTokens ?? null, completionTokens: usage?.completionTokens ?? null },
         input.handoff?.dbPath ?? serverStateDbPath());
       };
+      const resumed = Boolean(ledger.criteria?.length || ledger.facts);
       const commands = await detectContractCommands(input.workspace);
       const criteria = criteriaFromContract(contract, commands);
       if (!(ledger.criteria?.length)) {
@@ -298,12 +303,68 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           seededFailingCheck: (ledger.records ?? []).some((r) => r.outcome === "fail"),
         }) };
       }
-      trace("frame", [], { request: input.message, taskKind: ledger.taskKind });
-      trace("survey", [], { commands, criteria, ...(baselineForSurvey ? { baseline: baselineForSurvey } : {}) });
       const stageAsk = async (request: import("./stages/grant").ApprovalRequest) =>
         input.requestApproval ? input.requestApproval(request) : false;
       const grantedApproval = createGrantedApproval({ workspace: input.workspace, grant: stageGrant,
         ask: async (request) => ({ approved: await stageAsk(request), reason: "user" }) });
+      const browserAllowed = browserFiles !== undefined;
+      const frontAsk: FrontAsk = async (turn) => {
+        const raw = await requestStructured({
+          url: choiceUrl(input.baseUrl), model: input.model,
+          system: turn.system, user: turn.user,
+          schemaName: turn.schemaName, schema: turn.schema, maxTokens: turn.maxTokens,
+          stage: turn.stage, signal: input.signal,
+          ...(input.fetch ? { fetch: input.fetch } : {}),
+          ...(input.sessionId ? { session_id: input.sessionId } : {}),
+          ...(input.turnId ? { run_id: `${input.turnId}:stage-${turn.stage}` } : {}),
+          ...(input.onSelectorUsage ? { onUsage: input.onSelectorUsage } : {}),
+          deadlineAt: input.deadlineAt,
+        });
+        return { raw };
+      };
+      if (flags.frontStages && !resumed) {
+        const front = await runFront({
+          request: input.message,
+          kind: ledger.taskKind ?? "change",
+          root: input.workspace,
+          files: files.files(),
+          floor: criteria,
+          detected: commands,
+          packageJson: packageJson(),
+          browserAllowed,
+          qualityCore: flags.qualityCore,
+          contentHash: await contentHash(),
+          probe: defaultToolProbe(input.signal),
+          ask: frontAsk,
+          grant: stageGrant(),
+          askGrantAddendum: (drafted) => stageAsk({
+            call_id: `session-grant-addendum:${ledger.workId}`,
+            name: "session_grant_addendum",
+            arguments: {
+              workspace: input.workspace,
+              commands: drafted.map((command) => command.label),
+              edits_inside_workspace: false,
+            },
+            policy_source: "session_grant",
+          }),
+          ...(input.now ? { now: input.now } : {}),
+        });
+        ledger = {
+          ...ledger,
+          criteria: front.criteria,
+          commands: front.commands,
+          facts: front.facts,
+          steps: front.steps,
+          extras: front.extras,
+          grant: front.grant,
+          gaps: [...(ledger.gaps ?? []), ...front.gaps],
+        };
+        for (const row of front.traces) trace(row.stage, row.refs, row.output, row.usage);
+      }
+      if (!flags.frontStages) {
+        trace("frame", [], { request: input.message, taskKind: ledger.taskKind });
+        trace("survey", [], { commands, criteria, ...(baselineForSurvey ? { baseline: baselineForSurvey } : {}) });
+      }
       let libraryCache: { hash: string; ids: Awaited<ReturnType<typeof libraryCheckIds>> } | undefined;
       const idsForCurrentContent = async () => {
         const hash = await contentHash();
@@ -355,11 +416,43 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         }, signal: input.signal,
       });
       let stageAttachment = 0;
+      const applyState = (update: (current: WorkLedger) => WorkLedger): void => { ledger = update(ledger); };
       const selected = await runStageLoop({
         request: input.message, signal: input.signal, deadlineAt: input.deadlineAt,
         ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}), ...(input.now ? { now: input.now } : {}),
-        ledger: () => ledger, onState: (update) => { ledger = update(ledger); }, contentHash,
-        gaps: plan.gaps, planAtStart: false, qualityCore: flags.qualityCore, trace,
+        ledger: () => ledger, onState: applyState, contentHash,
+        gaps: flags.frontStages ? [...plan.gaps, ...(ledger.gaps ?? [])] : plan.gaps,
+        planAtStart: false, qualityCore: flags.qualityCore, trace,
+        ...(flags.frontStages ? {
+          replan: async (reason: string): Promise<void> => {
+            const hash = await contentHash();
+            const current = ledger;
+            const stepsNow = current.steps ?? [];
+            const statuses = stepsNow.length > 0
+              ? stepsNow.map((step) => `${step.id} ${step.observation.trim() === "review" ? "review" : stepDone(current, step, hash) ? "done" : "open"}`).join(", ")
+              : "none";
+            const labels: Record<string, string> = {};
+            for (const command of current.commands ?? []) labels[command.id] = command.label;
+            const facts = current.facts ?? { contentHash: hash, files: [], filesOmitted: 0, toolchain: [], commandChecks: [] };
+            const factsText = current.facts ? renderFacts(current.facts, hash, 1200, labels) : "";
+            const replanned = await replanFront({
+              request: input.message,
+              kind: current.taskKind ?? "change",
+              criteria: current.criteria ?? criteria,
+              commands: current.commands ?? commands,
+              facts,
+              factsText,
+              statuses,
+              reason,
+              qualityCore: flags.qualityCore,
+              browserAllowed,
+              ask: frontAsk,
+              ...(input.now ? { now: input.now } : {}),
+            });
+            applyState((state) => ({ ...state, steps: replanned.steps, extras: replanned.extras }));
+            for (const row of replanned.traces) trace(row.stage, row.refs, row.output, row.usage);
+          },
+        } : {}),
         ...(baselineNote ? { startNote: baselineNote } : {}),
         runAttachment: async (harnessId, brief) => {
           const attachment = ++stageAttachment;

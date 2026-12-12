@@ -5,6 +5,8 @@ import { evaluateMove, normalizeCauseRef } from "./decide";
 import { renderStageReport } from "./deliver";
 import type { StageDecision, StageName, TaskKind } from "./types";
 import { qualityFor } from "./quality";
+import { renderPlanCard, stepDone } from "./plan";
+import { renderFacts } from "./survey";
 
 export interface StageLoopInput {
   request: string; signal: AbortSignal; deadlineAt: number; liveDeadlineAt?: () => number; now?: () => number;
@@ -17,6 +19,8 @@ export interface StageLoopInput {
   qualityCore: boolean;
   /** Put at the head of the first worker brief only (the baseline check the app ran before the worker). */
   startNote?: string;
+  /** Front-stage replan: draft replacement steps for `reason` and store them on the ledger. */
+  replan?: (reason: string) => Promise<void>;
 }
 
 export const STAGE_WORKER_GUIDE = [
@@ -50,6 +54,23 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
   };
   const trace = (stage: StageName, refs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number; durationMs?: number }) =>
     input.trace(stage, refs, output, usage);
+  let announcedStepIds = new Set<string>();
+  let announcedStepsSignature = "";
+  const announceDoneSteps = (snapshot: WorkLedger, hash: string): void => {
+    const steps = snapshot.steps ?? [];
+    if (steps.length === 0) return;
+    const signature = steps.map((step) => `${step.id}\u0000${step.observation}\u0000${step.prediction}`).join("\u0001");
+    if (signature !== announcedStepsSignature) {
+      announcedStepIds = new Set<string>();
+      announcedStepsSignature = signature;
+    }
+    for (const step of steps) {
+      if (announcedStepIds.has(step.id)) continue;
+      if (!stepDone(snapshot, step, hash)) continue;
+      announcedStepIds.add(step.id);
+      trace("plan", [step.id], { stepId: step.id, prediction: step.prediction, observation: step.observation, observed: "pass" });
+    }
+  };
   const finish = async (outcome: "done" | "partial", cause: string | null, final: boolean, code?: string): Promise<SelectorLoopResult> => {
     if (!currentHash) currentHash = await input.contentHash();
     const ledger = input.ledger();
@@ -84,13 +105,33 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
       criteria.length > 0 ? `Criteria (id · method · text):\n${criteria.join("\n")}` : "Criteria: none",
       commands.length > 0 ? `Contract commands:\n${commands.join("\n")}` : "Contract commands: none",
     ].join("\n");
+    let factsText = "";
+    let planCard = "";
+    if (harnessId === "worker" && (ledger.facts || ledger.steps?.length)) {
+      const attachHash = await input.contentHash();
+      currentHash = attachHash;
+      const fresh = input.ledger();
+      if (fresh.steps?.length) announceDoneSteps(fresh, attachHash);
+      if (fresh.facts) {
+        const rendered = renderFacts(fresh.facts, attachHash, 400);
+        factsText = fresh.facts.contentHash !== attachHash
+          ? rendered.split("\n").filter((line) => !line.startsWith("Files:")).join("\n")
+          : rendered;
+      }
+      if (fresh.steps?.length) planCard = renderPlanCard(fresh, attachHash);
+    }
     const brief = [firstLine, quality.text, STAGE_WORKER_GUIDE,
-      contract, stateCard("maker"), `Request: ${input.request}`].filter(Boolean).join("\n\n");
+      contract, factsText, planCard, stateCard("maker"), `Request: ${input.request}`].filter(Boolean).join("\n\n");
     const evidence = await input.runAttachment(harnessId, brief);
     attachments += 1;
     if (evidence.written_paths) changedFiles = [...new Set([...changedFiles, ...evidence.written_paths])];
     if (harnessId === "planner" && evidence.narrative?.trim()) input.onState((current) => setPlan(current, evidence.narrative!.trim()));
     trace("build", evidence.written_paths ?? [], { ...evidence, quality: quality.pages });
+    if (harnessId === "worker" && input.ledger().steps?.length) {
+      const postHash = await input.contentHash();
+      currentHash = postHash;
+      announceDoneSteps(input.ledger(), postHash);
+    }
     return { evidence, quality: quality.pages };
   };
 
@@ -137,6 +178,10 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
         case "replan": {
           replans += 1;
           input.onState((ledger) => ({ ...ledger, replans }));
+          if (input.replan) {
+            await input.replan(decision.reason);
+            continue;
+          }
           const plan = await attach("planner");
           if (!plan) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
           trace("plan", [], { narrative: plan.evidence.narrative ?? "", quality: plan.quality });

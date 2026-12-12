@@ -509,6 +509,345 @@ test("baseline: a feature request gets no baseline even when the check would fai
   }
 });
 
+const frameReplyOf = (
+  criteria: Array<{ text: string; method: string; commandId: string; path: string }>,
+  commands: Array<{ id: string; argv: string[] }> = [],
+): string => JSON.stringify({ criteria, commands });
+
+const planReplyOf = (observation = "file:src/parser.ts"): string => JSON.stringify({
+  steps: [{
+    intent: "create the parser module",
+    files: ["src/parser.ts"],
+    prediction: "src/parser.ts exists and exports parseFlag",
+    observation,
+  }],
+  extras: ["document the flag"],
+});
+
+const judgedFrameReply = frameReplyOf([
+  { text: "the flag output reads clearly", method: "judged_at_review", commandId: "", path: "" },
+]);
+const pytestFrameReply = frameReplyOf(
+  [{ text: "python tests pass", method: "command", commandId: "pytest", path: "" }],
+  [{ id: "pytest", argv: ["python", "-m", "pytest", "-q"] }],
+);
+
+async function frontStageRun(input: {
+  workId: string;
+  message: string;
+  files?: Record<string, string>;
+  frontStages?: boolean;
+  omitFrontStagesFlag?: boolean;
+  reuseRoot?: string;
+  ledger?: (root: string) => WorkLedger;
+  approved?: boolean;
+  frameContent: (requestIndex: number) => string;
+  planContent: (requestIndex: number) => string;
+  makerMove?: string;
+  makerCauseRef?: string;
+  delayFrontMs?: number;
+}) {
+  const root = input.reuseRoot ?? await workspace();
+  const dbPath = path.join(tmpdir(), `jarvis-stage-front-${input.workId}-${crypto.randomUUID()}.db`);
+  const config = defaultConfig(root);
+  config.tools.enabled = true;
+  const briefs: string[] = [];
+  const schemaNames: string[] = [];
+  const approvals: Array<{ name?: string; call_id?: string; arguments?: Record<string, unknown> }> = [];
+  let frameRequests = 0;
+  let planRequests = 0;
+  try {
+    for (const [relative, content] of Object.entries(input.files ?? {})) {
+      const target = path.join(root, relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content);
+    }
+    const ledger = input.ledger?.(root) ?? createLedger({
+      workId: input.workId, sessionId: "test", objective: input.message, workspace: root,
+    });
+    const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        response_format?: { json_schema?: { name?: string } };
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const name = body.response_format?.json_schema?.name;
+      if (name) schemaNames.push(name);
+      if (name === "stage_frame" || name === "stage_plan") {
+        if (input.delayFrontMs) await new Promise((resolve) => setTimeout(resolve, input.delayFrontMs));
+        const content = name === "stage_frame"
+          ? input.frameContent(frameRequests++)
+          : input.planContent(planRequests++);
+        return Response.json({
+          choices: [{ finish_reason: "stop", message: { content } }],
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        });
+      }
+      if (name === "segment_review" || body.messages?.some((m) => m.role === "system" && m.content.includes("reviewing your own unfinished work"))) {
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ decision: "done", evidence: ["The checks pass."] }) } }] });
+      }
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ choice: "worker" }) } }] });
+    }) as typeof fetch;
+    const flags = input.omitFrontStagesFlag
+      ? { stageEngine: true, qualityCore: false }
+      : { stageEngine: true, qualityCore: false, frontStages: input.frontStages ?? false };
+    const result = await runChatHarnessSelector({
+      workspace: root, message: input.message, baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
+      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      flags, ledger, sessionId: "test", turnId: `turn-${input.workId}`,
+      handoff: { workId: input.workId, objective: input.message, model: "fixture", startedAt: new Date().toISOString(), dbPath },
+      fetch: fetchImpl,
+      requestApproval: async (req) => { approvals.push(req); return input.approved ?? true; },
+      runMaker: async (maker) => {
+        briefs.push(maker.briefValues?.task ?? "");
+        const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true,
+          onFileEvidence: maker.onFileEvidence, requestApproval: maker.requestApproval, extraTools: maker.extraTools, stageTools: maker.stageTools,
+          runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
+        const move = input.makerMove ?? "review";
+        const causeRef = input.makerCauseRef ?? "";
+        return runInklingMaker({ prompt: maker.briefValues?.task ?? "work", backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" },
+          round: maker.round, signal: maker.signal, tools, recordEvent: () => {}, onActivity: maker.onActivity,
+          stageFinish: maker.stageFinish, onAction: maker.onAction, alreadySeen: maker.alreadySeen,
+          request: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(STAGE_REPLY(move, causeRef ? { cause_ref: causeRef } : {})) } }] }) });
+      },
+      sensors: async () => ({ counter_vector: {}, sensors: [] }),
+    });
+    return { root, dbPath, briefs, result, schemaNames, approvals };
+  } catch (error) {
+    await cleanupStageRun({ root, dbPath });
+    throw error;
+  }
+}
+
+test("frontStages on: frame, survey and plan run once before the first worker brief, which contains the facts, the current step and the drafted criterion", async () => {
+  const run = await frontStageRun({
+    workId: "front-on",
+    message: "Add a parser flag to src/a.ts",
+    files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
+    frontStages: true,
+    frameContent: () => judgedFrameReply,
+    planContent: () => planReplyOf(),
+    delayFrontMs: 15,
+  });
+  try {
+    expect(run.schemaNames.filter((name) => name === "stage_frame")).toHaveLength(1);
+    expect(run.schemaNames.filter((name) => name === "stage_plan")).toHaveLength(1);
+    const traces = listStageTraces("front-on", run.dbPath);
+    const stages = traces.map((row) => row.stage);
+    expect(stages.slice(0, 3)).toEqual(["frame", "survey", "plan"]);
+    expect(stages.indexOf("build")).toBeGreaterThan(2);
+    const frameTrace = traces.find((row) => row.stage === "frame")!;
+    expect(frameTrace.endedAt - frameTrace.startedAt).toBeGreaterThan(0);
+    expect(run.briefs.length).toBeGreaterThan(0);
+    expect(run.briefs[0]).toContain("Workspace facts (surveyed at the start):");
+    expect(run.briefs[0]).toContain("Toolchain:");
+    expect(run.briefs[0]).toContain("Plan (tracked by the app): step 1 of 1 is current.");
+    expect(run.briefs[0]).toContain("S1 · create the parser module");
+    expect(run.briefs[0]).toContain("src/parser.ts exists and exports parseFlag");
+    expect(run.briefs[0]).toContain("the flag output reads clearly");
+    const ledger = run.result.ledger!;
+    expect(ledger.facts).toBeDefined();
+    expect(ledger.facts!.toolchain).toHaveLength(4);
+    expect(ledger.steps).toHaveLength(1);
+    expect(ledger.steps![0]).toMatchObject({ id: "S1", observation: "file:src/parser.ts" });
+    expect(ledger.extras).toEqual(["document the flag"]);
+    expect(ledger.criteria?.map((criterion) => criterion.id)).toContain("F1");
+    expect(ledger.criteria?.find((criterion) => criterion.id === "F1")?.text).toBe("the flag output reads clearly");
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("frontStages off: no frame or plan request is made, the ledger has no facts, steps or extras, and the first brief equals the brief with the flag absent", async () => {
+  const first = await frontStageRun({
+    workId: "front-off",
+    message: "Add a parser flag to src/a.ts",
+    files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
+    frontStages: false,
+    frameContent: () => judgedFrameReply,
+    planContent: () => planReplyOf(),
+  });
+  let second: Awaited<ReturnType<typeof frontStageRun>> | undefined;
+  try {
+    second = await frontStageRun({
+      workId: "front-off",
+      message: "Add a parser flag to src/a.ts",
+      reuseRoot: first.root,
+      omitFrontStagesFlag: true,
+      frameContent: () => judgedFrameReply,
+      planContent: () => planReplyOf(),
+    });
+    for (const run of [first, second]) {
+      expect(run.schemaNames.filter((name) => name === "stage_frame" || name === "stage_plan")).toHaveLength(0);
+      expect(run.result.ledger?.facts).toBeUndefined();
+      expect(run.result.ledger?.steps).toBeUndefined();
+      expect(run.result.ledger?.extras).toBeUndefined();
+      expect(run.briefs.length).toBeGreaterThan(0);
+      expect(run.briefs[0]).not.toContain("Workspace facts");
+      expect(run.briefs[0]).not.toContain("Plan (tracked by the app)");
+    }
+    expect(second.briefs[0]).toBe(first.briefs[0]);
+  } finally {
+    await cleanupStageRun(first);
+    if (second) await cleanupStageRun(second);
+  }
+});
+
+test("resuming a ledger that has criteria and facts makes no frame, plan or addendum request", async () => {
+  const run = await frontStageRun({
+    workId: "front-resumed",
+    message: "Add a parser flag to src/a.ts",
+    files: { "src/a.ts": "export const a = 1;\n" },
+    frontStages: true,
+    frameContent: () => judgedFrameReply,
+    planContent: () => planReplyOf(),
+    ledger: (root) => ({
+      ...createLedger({ workId: "front-resumed", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
+      version: 3, engine: "stage" as const,
+      criteria: [{ id: "C-test", text: "`bun test` passes", method: { kind: "command" as const, commandId: "test" }, source: "command" as const }],
+      commands: [{ id: "test", argv: ["bun", "test"], label: "bun test", timeoutMs: 180_000, family: "node" as const }],
+      facts: {
+        contentHash: "stale-hash", files: [], filesOmitted: 0,
+        toolchain: [{ tool: "bun" as const, available: true, version: "1.3.2" }], commandChecks: [],
+      },
+      steps: [{ id: "S1", intent: "existing step", files: ["src/a.ts"], prediction: "it exists", observation: "file:src/a.ts" }],
+      grant: { workspace: root, edits: true as const, commandIds: ["test"], grantedAt: new Date().toISOString() },
+    }),
+  });
+  try {
+    expect(run.schemaNames.filter((name) => name === "stage_frame" || name === "stage_plan")).toHaveLength(0);
+    expect(run.approvals.filter((approval) => approval.name === "session_grant_addendum")).toHaveLength(0);
+    expect(run.result.ledger?.facts?.contentHash).toBe("stale-hash");
+    expect(run.result.ledger?.steps).toEqual([
+      { id: "S1", intent: "existing step", files: ["src/a.ts"], prediction: "it exists", observation: "file:src/a.ts" },
+    ]);
+    expect(run.briefs.length).toBeGreaterThan(0);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("the owner declining the addendum drops the drafted command and the session still runs", async () => {
+  if (!Bun.which("python")) return;
+  const run = await frontStageRun({
+    workId: "front-declined",
+    message: "Add a parser flag to src/a.ts",
+    files: {
+      "src/a.ts": "export const a = 1;\n",
+      "tests/test_a.py": "import unittest\nclass TestA(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n",
+    },
+    frontStages: true,
+    approved: false,
+    frameContent: () => pytestFrameReply,
+    planContent: () => planReplyOf(),
+    ledger: (root) => ({
+      ...createLedger({ workId: "front-declined", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
+      grant: { workspace: root, edits: true as const, commandIds: ["unittest"], grantedAt: new Date().toISOString() },
+    }),
+  });
+  try {
+    const addenda = run.approvals.filter((approval) => approval.name === "session_grant_addendum");
+    expect(addenda).toHaveLength(1);
+    expect(addenda[0]!.call_id).toBe("session-grant-addendum:front-declined");
+    expect(addenda[0]!.arguments).toMatchObject({ commands: ["python -m pytest -q"], edits_inside_workspace: false });
+    expect(run.briefs.length).toBeGreaterThan(0);
+    expect(run.result.ledger?.commands?.map((command) => command.id)).not.toContain("pytest");
+    const drafted = run.result.ledger?.criteria?.find((criterion) => criterion.id === "F1")!;
+    expect(drafted.method).toEqual({ kind: "judged_at_review" });
+    expect(drafted.text.endsWith("[cannot be run here: the owner did not approve it]")).toBe(true);
+    expect(run.result.ledger?.grant?.commandIds).toEqual(["unittest"]);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("no grant: the addendum is never requested", async () => {
+  if (!Bun.which("python")) return;
+  const run = await frontStageRun({
+    workId: "front-nogrant",
+    message: "Add a parser flag to src/a.ts",
+    files: {
+      "src/a.ts": "export const a = 1;\n",
+      "tests/test_a.py": "import unittest\nclass TestA(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n",
+    },
+    frontStages: true,
+    frameContent: () => pytestFrameReply,
+    planContent: () => planReplyOf(),
+  });
+  try {
+    expect(run.approvals.filter((approval) => approval.name === "session_grant_addendum")).toHaveLength(0);
+    expect(run.approvals).toHaveLength(0);
+    expect(run.result.ledger?.commands?.map((command) => command.id)).toContain("pytest");
+    expect(run.result.ledger?.criteria?.find((criterion) => criterion.id === "F1")?.method).toEqual({
+      kind: "command", commandId: "pytest",
+    });
+    expect(run.briefs.length).toBeGreaterThan(0);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("a model that returns empty content for frame and plan leaves the session on the floor contract and no steps, and the loop still reaches its first worker brief", async () => {
+  const run = await frontStageRun({
+    workId: "front-empty",
+    message: "Add a parser flag to src/a.ts",
+    files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
+    frontStages: true,
+    frameContent: () => "",
+    planContent: () => "",
+  });
+  try {
+    expect(run.schemaNames.filter((name) => name === "stage_frame")).toHaveLength(1);
+    expect(run.schemaNames.filter((name) => name === "stage_plan")).toHaveLength(2);
+    expect(run.result.ledger?.criteria?.map((criterion) => criterion.id)).not.toContain("F1");
+    expect(run.result.ledger?.steps).toEqual([]);
+    expect(run.briefs.length).toBeGreaterThan(0);
+    expect(run.briefs[0]).not.toContain("Plan (tracked by the app)");
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("unrunnable cargo: the report line for the cargo criterion says judged at review with the reason, and G-no-executable-check is accepted as a deliver_partial cause", async () => {
+  const cargoExe = Bun.which("cargo");
+  const sep = process.platform === "win32" ? ";" : ":";
+  const savedPath = process.env.PATH;
+  if (cargoExe) {
+    const cargoDir = path.resolve(path.dirname(cargoExe)).toLowerCase();
+    const kept = (savedPath ?? "").split(sep).filter((entry) => entry && path.resolve(entry).toLowerCase() !== cargoDir);
+    // Simulate a machine without cargo: the real toolchain probe must not find it.
+    process.env.PATH = kept.join(sep);
+  }
+  let run: Awaited<ReturnType<typeof frontStageRun>> | undefined;
+  try {
+    run = await frontStageRun({
+      workId: "front-cargo",
+      message: "Fix the Rust crate so cargo test passes",
+      files: { "Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n", "src/lib.rs": "pub fn total() -> i32 { 3 }\n" },
+      frontStages: true,
+      frameContent: () => frameReplyOf([
+        { text: "the crate handles empty input", method: "judged_at_review", commandId: "", path: "" },
+      ]),
+      planContent: () => planReplyOf("file:src/lib.rs"),
+      makerMove: "deliver_partial",
+      makerCauseRef: "G-no-executable-check",
+    });
+  } finally {
+    if (savedPath !== undefined) process.env.PATH = savedPath;
+  }
+  try {
+    expect(run.schemaNames.filter((name) => name === "stage_frame")).toHaveLength(2);
+    expect(run.result.ledger?.gaps).toContain("G-no-executable-check");
+    const line = run.result.text.split("\n").find(
+      (entry) => entry.includes("judged at review") && entry.includes("[cannot be run here: cargo was not found on this machine]"),
+    );
+    expect(line).toBeDefined();
+    expect(run.result.text).toContain("Outcome: partial — G-no-executable-check");
+    expect(run.briefs.length).toBeGreaterThan(0);
+  } finally {
+    if (run) await cleanupStageRun(run);
+  }
+});
+
 test("baseline: without a grant on the ledger no baseline runs and the session stays a change", async () => {
   if (!Bun.which("python")) return;
   const run = await capturedStageRun({

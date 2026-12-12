@@ -4,7 +4,9 @@ import { addRecord } from "./ledger";
 import type { AttachmentEvidence } from "../selector-loop";
 import { STAGE_PAGES, TASK_PAGES, qualityFor } from "./quality";
 import { runStageLoop, type StageLoopInput } from "./loop";
-import type { Criterion, StageDecision, StageName, TaskKind } from "./types";
+import { renderPlanCard } from "./plan";
+import { renderFacts } from "./survey";
+import type { Criterion, FactSheet, PlanStep, StageDecision, StageName, TaskKind } from "./types";
 
 const criterion: Criterion = { id: "c1", text: "feature works", method: { kind: "command", commandId: "check" }, source: "derived" };
 
@@ -37,17 +39,24 @@ function setup(options: {
   deadlineAt?: number;
   hash?: string;
   taskKind?: TaskKind;
+  facts?: FactSheet;
+  steps?: PlanStep[];
+  extras?: string[];
+  replan?: StageLoopInput["replan"];
   onAttachment?: (index: number, onState: StageLoopInput["onState"]) => void;
 } = {}) {
   let ledger: WorkLedger = { ...createLedger({ workId: "work", sessionId: "session", objective: "Update the cart total", workspace: "" }),
     version: 3, engine: "stage", criteria: options.noCriteria ? [] : [criterion], commands: [], records: [], decisions: [],
     taskKind: options.taskKind,
+    ...(options.facts ? { facts: options.facts } : {}),
+    ...(options.steps ? { steps: options.steps } : {}),
+    ...(options.extras ? { extras: options.extras } : {}),
     replans: options.replans ?? 0, reviewSendBacks: options.reviewSendBacks ?? 0 };
   let now = 0;
   const briefs: string[] = [];
   const harnesses: string[] = [];
   const traces: StageName[] = [];
-  const traceRows: Array<{ stage: StageName; output: unknown }> = [];
+  const traceRows: Array<{ stage: StageName; refs: string[]; output: unknown }> = [];
   let decisionIndex = 0;
   const onState: StageLoopInput["onState"] = (update) => { ledger = update(ledger); };
   const input: StageLoopInput = {
@@ -63,8 +72,9 @@ function setup(options: {
       const decision = options.decisions?.[decisionIndex++];
       return { run_id: `run-${decisionIndex}`, stop_reason: "passed", rounds: 1, narrative: "Plan narrative", decision } as AttachmentEvidence;
     },
+    ...(options.replan ? { replan: options.replan } : {}),
     review: options.review ?? (async () => ({ action: "deliver" })),
-    trace: (stage, _refs, output) => { traces.push(stage); traceRows.push({ stage, output }); },
+    trace: (stage, refs, output) => { traces.push(stage); traceRows.push({ stage, refs, output }); },
   };
   return { input, briefs, harnesses, traces, traceRows, getLedger: () => ledger };
 }
@@ -251,4 +261,86 @@ test("with a planner first, the start note still reaches the first worker brief"
   const worker = run.harnesses.indexOf("worker");
   expect(run.briefs[worker]!).toContain("Baseline check (the app ran it before you started)");
   expect(run.briefs[0]!).not.toContain("Baseline check (the app ran it before you started)");
+});
+
+const frontFacts: FactSheet = {
+  contentHash: "hash",
+  files: [{ path: "src/a.ts", bytes: 42, sha8: "abcd1234", outline: ["export const a = 1"] }],
+  filesOmitted: 0,
+  toolchain: [{ tool: "bun", available: true, version: "1.3.2" }, { tool: "cargo", available: false, version: null }],
+  commandChecks: [{ commandId: "cargo_test", runnable: false, reason: "cargo was not found on this machine" }],
+};
+const frontSteps: PlanStep[] = [
+  { id: "S1", intent: "create the parser", files: ["src/a.ts"], prediction: "the parser module exists", observation: "file:src/parser.ts" },
+  { id: "S2", intent: "wire the flag", files: ["src/a.ts"], prediction: "the flag parses", observation: "command:check" },
+];
+
+test("the worker brief carries the plan card and fact line when the ledger has steps and facts, and is unchanged when it has neither", async () => {
+  const withFront = setup({ decisions: [decision("deliver_partial")], facts: frontFacts, steps: frontSteps, extras: ["add usage docs"] });
+  await runStageLoop(withFront.input);
+  const brief = withFront.briefs[0]!;
+  const factsText = renderFacts(frontFacts, "hash", 400);
+  const planCard = renderPlanCard(withFront.getLedger(), "hash");
+  expect(factsText).toContain("Toolchain:");
+  expect(planCard).toContain("Plan (tracked by the app): step 1 of 2 is current.");
+  expect(brief).toContain(factsText);
+  expect(brief).toContain(planCard);
+  expect(brief).toContain("S1 · create the parser");
+  expect(brief).toContain("Expect: the parser module exists");
+  // Facts then plan card sit after the contract block and before the state card.
+  const contract = brief.indexOf("Criteria (id · method · text):");
+  const factsAt = brief.indexOf(factsText);
+  const planAt = brief.indexOf(planCard);
+  const requestAt = brief.indexOf("Request: Build it");
+  expect(contract).toBeGreaterThanOrEqual(0);
+  expect(factsAt).toBeGreaterThan(contract);
+  expect(planAt).toBeGreaterThan(factsAt);
+  expect(requestAt).toBeGreaterThan(planAt);
+
+  const plain = setup({ decisions: [decision("deliver_partial")] });
+  await runStageLoop(plain.input);
+  expect(plain.briefs[0]).not.toContain("Workspace facts");
+  expect(plain.briefs[0]).not.toContain("Plan (tracked by the app)");
+  // Removing the injected facts + plan sections restores today's brief byte for byte.
+  expect(brief.replace(`${factsText}\n\n${planCard}\n\n`, "")).toBe(plain.briefs[0]);
+});
+
+test("a step that becomes done is traced once with its prediction", async () => {
+  const steps: PlanStep[] = [
+    { id: "S1", intent: "run the check", files: ["src/a.ts"], prediction: "the check passes", observation: "command:check" },
+  ];
+  const ctx = setup({
+    steps,
+    decisions: [decision("next_step"), decision("review")],
+    onAttachment: (index, onState) => {
+      if (index !== 0) return;
+      onState((ledger) => addRecord(ledger, {
+        kind: "command", checkId: "check", label: "check", contentHash: "hash", outcome: "pass", exitCode: 0,
+        durationMs: 1, errors: [], errorsOmitted: 0, tail: "passing",
+      }).ledger);
+    },
+  });
+  await runStageLoop(ctx.input);
+  const planRows = ctx.traceRows.filter((row) => row.stage === "plan");
+  expect(planRows).toHaveLength(1);
+  expect(planRows[0]!.refs).toEqual(["S1"]);
+  expect(planRows[0]!.output).toEqual({
+    stepId: "S1", prediction: "the check passes", observation: "command:check", observed: "pass",
+  });
+});
+
+test("the replan move calls input.replan and sends no planner attachment when it is provided; without it the planner attachment still runs", async () => {
+  const reasons: string[] = [];
+  const withReplan = setup({
+    decisions: [decision("replan", { reason: "typecheck still fails" }), decision("deliver_partial")],
+    replan: async (reason) => { reasons.push(reason); },
+  });
+  await runStageLoop(withReplan.input);
+  expect(reasons).toEqual(["typecheck still fails"]);
+  expect(withReplan.harnesses.filter((id) => id === "planner")).toHaveLength(0);
+  expect(withReplan.getLedger().replans).toBe(1);
+
+  const without = setup({ decisions: [decision("replan", { reason: "typecheck still fails" }), decision("deliver_partial")] });
+  await runStageLoop(without.input);
+  expect(without.harnesses.filter((id) => id === "planner")).toHaveLength(1);
 });
