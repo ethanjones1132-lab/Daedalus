@@ -476,14 +476,17 @@ function errorFrontRun(
 }
 
 /**
- * FrontRun results already in `--out` from earlier invocations, in filename
- * order. This runner writes `<probe>-<arm>-<n>.json` (`arm` is `baseline` or
- * `front`); only files named exactly that way for a probe in this `--dir`
- * count, so a shared output dir contributes no stray results.
+ * FrontRun results for the OTHER arm already in `--out` from earlier
+ * invocations, in filename order. This runner writes
+ * `<probe>-<arm>-<n>.json` (`arm` is `baseline` or `front`); only files
+ * named exactly that way for `otherArm`, for a probe in this `--dir`,
+ * count, so a shared output dir contributes no stray results and the arm
+ * run in this invocation is never read back from disk.
  */
 async function readExistingFrontRuns(
   outDir: string,
   specsById: Map<string, FrontProbeSpec>,
+  otherArm: FrontArm,
 ): Promise<Array<{ spec: FrontProbeSpec; run: FrontRun }>> {
   let names: string[];
   try {
@@ -491,9 +494,10 @@ async function readExistingFrontRuns(
   } catch {
     return [];
   }
+  const otherArmFile = new RegExp(`-${otherArm}-\\d+\\.json$`);
   const entries: Array<{ spec: FrontProbeSpec; run: FrontRun }> = [];
   for (const name of names.sort()) {
-    if (!/-(?:baseline|front)-\d+\.json$/.test(name)) continue;
+    if (!otherArmFile.test(name)) continue;
     let parsed: unknown;
     try {
       parsed = JSON.parse(await readFile(path.join(outDir, name), "utf8"));
@@ -503,7 +507,7 @@ async function readExistingFrontRuns(
     if (!parsed || typeof parsed !== "object") continue;
     const run = parsed as FrontRun;
     if (typeof run.probeId !== "string"
-      || (run.arm !== "baseline" && run.arm !== "front")
+      || run.arm !== otherArm
       || typeof run.repeat !== "number"
       || !Number.isInteger(run.repeat)
       || run.repeat < 1
@@ -553,17 +557,19 @@ async function main(): Promise<void> {
       }
     }
   }
-  // contract-review.md is rebuilt from the union of this invocation's runs
-  // and any per-arm FrontRun files already in --out, so running `baseline`
-  // and then `front` into the same --out leaves one side-by-side review.
-  // Keyed by probe/arm/repeat: this invocation's runs win over the files
-  // they just overwrote, and no run appears twice.
+  // contract-review.md is rebuilt from this invocation's runs alone for
+  // its own arm, plus the other arm's FrontRun files already in --out
+  // (for probes in this --dir), so running `baseline` and then `front`
+  // into the same --out leaves one side-by-side review without mixing in
+  // stale repeats from an earlier invocation of the same arm. Keyed by
+  // probe/arm/repeat, no run appears twice.
   const specsById = new Map(entries.map((entry) => [entry.spec.id, entry.spec]));
   const union = new Map<string, { spec: FrontProbeSpec; run: FrontRun }>();
   const addToUnion = ({ spec, run }: { spec: FrontProbeSpec; run: FrontRun }): void => {
     union.set(`${run.probeId}\0${run.arm}\0${run.repeat}`, { spec, run });
   };
-  for (const entry of await readExistingFrontRuns(options.out, specsById)) addToUnion(entry);
+  const otherArm: FrontArm = options.arm === "baseline" ? "front" : "baseline";
+  for (const entry of await readExistingFrontRuns(options.out, specsById, otherArm)) addToUnion(entry);
   for (const entry of collected) addToUnion(entry);
   const armOrder = (arm: FrontRun["arm"]): number => (arm === "baseline" ? 0 : 1);
   const reviewEntries = [...union.values()].sort((a, b) =>

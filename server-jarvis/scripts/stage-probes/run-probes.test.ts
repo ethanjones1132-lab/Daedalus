@@ -607,6 +607,116 @@ test("contract review merges arms written by two run-front-probes invocations in
   }
 }, 120_000);
 
+test("front review drops a stale repeat from an earlier front invocation into the same out", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-front-stale-repeat-"));
+  try {
+    const probesDir = path.join(root, "probes");
+    const probeDir = path.join(probesDir, "front-stale-repeat");
+    await mkdir(path.join(probeDir, "workspace"), { recursive: true });
+    await writeFile(path.join(probeDir, "workspace", "main.ts"), "export const answer = 42;\n");
+    await writeFile(path.join(probeDir, "probe.json"), JSON.stringify({
+      id: "front-stale-repeat",
+      step: 2,
+      source: "replay",
+      catalogue: ["A1"],
+      request: "Fix the failing check in main.ts.",
+      expect: { minCriteria: 1 },
+    }));
+    const out = path.join(root, "out");
+    const spawnFront = async (repeats: string): Promise<{ stdout: string; stderr: string; exitCode: number }> => {
+      const child = Bun.spawn({
+        cmd: [
+          process.execPath,
+          path.join(serverRoot, "scripts/stage-probes/run-front-probes.ts"),
+          "--dir", probesDir,
+          "--arm", "front",
+          "--repeats", repeats,
+          "--out", out,
+          "--min-free-ram-gb", "0",
+          "--fake-model",
+        ],
+        cwd: serverRoot,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        child.stdout.text(),
+        child.stderr.text(),
+        child.exited,
+      ]);
+      return { stdout, stderr, exitCode };
+    };
+
+    const twoRepeats = await spawnFront("2");
+    expect(twoRepeats.exitCode).toBe(0);
+    const firstReview = await Bun.file(path.join(out, "contract-review.md")).text();
+    expect(firstReview).toContain("### front repeat 1");
+    expect(firstReview).toContain("### front repeat 2");
+
+    const oneRepeat = await spawnFront("1");
+    expect(oneRepeat.exitCode).toBe(0);
+    const review = await Bun.file(path.join(out, "contract-review.md")).text();
+    expect(review).toContain("### front repeat 1");
+    expect(review).not.toContain("### front repeat 2");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 120_000);
+
+test("a stale result file for a probe id not in the current dir is ignored in the review", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-front-stale-probe-"));
+  try {
+    const probesDir = path.join(root, "probes");
+    const probeDir = path.join(probesDir, "front-current");
+    await mkdir(path.join(probeDir, "workspace"), { recursive: true });
+    await writeFile(path.join(probeDir, "workspace", "main.ts"), "export const answer = 42;\n");
+    await writeFile(path.join(probeDir, "probe.json"), JSON.stringify({
+      id: "front-current",
+      step: 2,
+      source: "replay",
+      catalogue: ["A1"],
+      request: "Fix the failing check in main.ts.",
+      expect: { minCriteria: 1 },
+    }));
+    const out = path.join(root, "out");
+    await mkdir(out, { recursive: true });
+    const stale = reviewRun({ probeId: "stale-probe", arm: "baseline", repeat: 1, steps: [], stepCount: 0 });
+    await writeFile(
+      path.join(out, "stale-probe-baseline-1.json"),
+      `${JSON.stringify(stale, null, 2)}\n`,
+    );
+    const child = Bun.spawn({
+      cmd: [
+        process.execPath,
+        path.join(serverRoot, "scripts/stage-probes/run-front-probes.ts"),
+        "--dir", probesDir,
+        "--arm", "front",
+        "--repeats", "1",
+        "--out", out,
+        "--min-free-ram-gb", "0",
+        "--fake-model",
+      ],
+      cwd: serverRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      child.stdout.text(),
+      child.stderr.text(),
+      child.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("front-current");
+    const review = await Bun.file(path.join(out, "contract-review.md")).text();
+    expect(review).toContain("## front-current");
+    expect(review).toContain("### front repeat 1");
+    expect(review).not.toContain("stale-probe");
+    expect(review).not.toContain("### baseline repeat 1");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 120_000);
+
 test("a hand-written seed ledger that names only ids and outcomes is completed", () => {
   const seed = {
     version: 2, workId: "w", sessionId: "s", objective: "o", workspace: "/w",

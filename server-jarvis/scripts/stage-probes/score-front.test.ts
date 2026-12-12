@@ -162,6 +162,33 @@ test("stepOneObservation 'file' accepts file:<path>", () => {
   expect(scoreFrontRun(frontSpec({ stepOneObservation: "command" }), commandRun).checks.stepOneObservation).toBe(true);
 });
 
+test("an errored repeat lowers passRate", () => {
+  const passed = scoreFrontRun(frontSpec({ minCriteria: 1 }), frontRun({ repeat: 1 }));
+  expect(passed.passed).toBe(true);
+  const errored: FrontRun = {
+    ...frontRun({
+      repeat: 2,
+      criteria: 0,
+      executable: 0,
+      methods: {},
+      commands: [],
+      commandsRunnable: false,
+      stepCount: 0,
+      everyStepPredicted: false,
+      stepOneRunnable: false,
+      steps: [],
+      error: "model exploded",
+    }),
+    checks: {},
+    passed: false,
+  };
+  expect(errored.error).toBe("model exploded");
+
+  const summary = summarizeFront([passed, errored]);
+  expect(summary.byArm.front?.runs).toBe(2);
+  expect(summary.byArm.front?.passRate).toBeCloseTo(0.5);
+});
+
 test("summarizeFront reports pass rate, medians and spread per arm", () => {
   const completed = (overrides: Partial<Omit<FrontRun, "checks" | "passed">> & { passed: boolean }): FrontRun => ({
     ...frontRun(overrides),

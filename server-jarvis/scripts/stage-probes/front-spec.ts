@@ -70,8 +70,7 @@ export async function loadFrontProbes(dir: string): Promise<Array<{ spec: FrontP
         || spec.workspace.includes("/")
         || spec.workspace.includes("\\")
         || spec.workspace.includes("..")
-        || /^[a-zA-Z]:/.test(spec.workspace)
-        || path.isAbsolute(spec.workspace))) {
+        || /^[a-zA-Z]:/.test(spec.workspace))) {
       throw new Error(`${file}: workspace must be a plain folder name when given`);
     }
     if (spec.hideTools !== undefined

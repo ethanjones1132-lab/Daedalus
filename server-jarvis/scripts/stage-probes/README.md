@@ -104,10 +104,14 @@ per probe, the source, catalogue, `expect` block, `hideTools` and
 workspace file paths, then the baseline and front runs side by side (the
 request, criteria with methods, final contract commands, facts line and
 steps) for a frontier reviewer; pass/check labels stay in the JSON. After
-each invocation the review is rebuilt from the union of that invocation's
-runs and any `<probe>-<arm>-<n>.json` result files already in `--out`, so
-running `baseline` and then `front` into the same `--out` leaves a review
-showing both arms side by side per probe. A
+each invocation the review is rebuilt from that invocation's runs for its
+own arm alone (never read back from disk) plus the other arm's latest
+`<probe>-<arm>-<n>.json` files already in `--out` for probes in the
+current `--dir`, so running `baseline` and then `front` into the same
+`--out` leaves a review showing both arms side by side per probe. Use a
+fresh `--out` per run set: the other arm's latest files in `--out` are
+what the review shows for that arm, so stale files from an earlier run
+set would be mixed in. A
 repeat that errors still writes its run JSON (`passed: false`, an `error`
 string) and a review entry, and the runner exits 1. `--fake-model`
 answers Frame and Plan with fixed valid JSON so the runner can be

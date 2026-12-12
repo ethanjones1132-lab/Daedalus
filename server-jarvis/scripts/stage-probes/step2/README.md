@@ -110,10 +110,14 @@ side by side under the probe heading, each with the criteria and their
 observation methods, the final contract commands, the survey facts line
 and the steps. Mechanical pass/check labels stay in the JSON only, not in
 the reviewer-facing text. After each invocation the review is rebuilt
-from the union of that invocation's runs and any `<probe>-<arm>-<n>.json`
-result files already in `--out`, so running `baseline` and then `front`
-into the same `--out` leaves a review showing both arms side by side per
-probe. The local model never judges; quality verdicts
+from that invocation's runs for its own arm alone (never read back from
+disk) plus the other arm's latest `<probe>-<arm>-<n>.json` files already
+in `--out` for probes in the current `--dir`, so running `baseline` and
+then `front` into the same `--out` leaves a review showing both arms side
+by side per probe. Use a fresh `--out` per run set: the other arm's
+latest files in `--out` are what the review shows for that arm, so stale
+files from an earlier run set would be mixed in. The local model never
+judges; quality verdicts
 come from a frontier reviewer reading `contract-review.md`.
 
 ## Smoke test
