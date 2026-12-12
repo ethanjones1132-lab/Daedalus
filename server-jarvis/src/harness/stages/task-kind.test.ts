@@ -1,7 +1,5 @@
 import { expect, test } from "bun:test";
-import { createLedger, type LedgerFile, type WorkLedger } from "../work-ledger";
-import { classifyTaskKind, isFeatureRequest, meaningfulFileCount, upgradedTaskKind } from "./task-kind";
-import type { ExperimentRecord } from "./types";
+import { classifyTaskKind, isFeatureRequest, meaningfulFileCount } from "./task-kind";
 
 function classify(input: {
   message: string;
@@ -19,43 +17,6 @@ function classify(input: {
     question: input.question ?? false,
     seededFailingCheck: input.seededFailingCheck ?? false,
   });
-}
-
-function baseLedger(objective = "Ship the parser"): WorkLedger {
-  return createLedger({ workId: "work-1", sessionId: "session-1", objective, workspace: "C:/repo" });
-}
-
-function record(overrides: Partial<ExperimentRecord> = {}): ExperimentRecord {
-  return {
-    id: "record-1",
-    kind: "command",
-    checkId: "check-1",
-    label: "check-1",
-    contentHash: "h1",
-    outcome: "fail",
-    exitCode: 1,
-    durationMs: 10,
-    errors: [],
-    errorsOmitted: 0,
-    tail: "",
-    boundary: "s1·a1·r1",
-    criterionIds: [],
-    ...overrides,
-  };
-}
-
-function file(overrides: Partial<LedgerFile> = {}): LedgerFile {
-  return {
-    path: "index.html",
-    lines: 0,
-    sha256: "h1",
-    outline: [],
-    seen: [],
-    written: false,
-    changedOutside: false,
-    writtenHashes: [],
-    ...overrides,
-  };
 }
 
 test("an empty workspace asking for a new game is a build", () => {
@@ -148,43 +109,6 @@ test("meaningfulFileCount ignores scaffold files", () => {
   expect(meaningfulFileCount([".github/ci.yml", "LICENSE", "notes.txt"])).toBe(1);
   expect(meaningfulFileCount(["docs/readme.rst"])).toBe(0);
   expect(meaningfulFileCount([])).toBe(0);
-});
-
-test("upgrade: change becomes fix when the first record fails before any write", () => {
-  const ledger: WorkLedger = { ...baseLedger(), taskKind: "change", records: [record({ outcome: "fail" })], files: [file()] };
-
-  expect(upgradedTaskKind(ledger)).toBe("fix");
-});
-
-test("upgrade: timeout, error, browser and feature objectives stay change", () => {
-  const timeout: WorkLedger = { ...baseLedger(), taskKind: "change", records: [record({ outcome: "timeout" })], files: [file()] };
-  const error: WorkLedger = { ...baseLedger(), taskKind: "change", records: [record({ outcome: "error" })], files: [file()] };
-  const browser: WorkLedger = { ...baseLedger(), taskKind: "change", records: [record({ kind: "browser", outcome: "fail" })], files: [file()] };
-  const feature: WorkLedger = {
-    ...baseLedger("Add a pause screen"), taskKind: "change", records: [record({ outcome: "fail" })], files: [file()],
-  };
-  const update: WorkLedger = {
-    ...baseLedger("Update the cart total"), taskKind: "change", records: [record({ outcome: "fail" })], files: [file()],
-  };
-
-  expect(upgradedTaskKind(timeout)).toBeUndefined();
-  expect(upgradedTaskKind(error)).toBeUndefined();
-  expect(upgradedTaskKind(browser)).toBeUndefined();
-  expect(upgradedTaskKind(feature)).toBeUndefined();
-  expect(upgradedTaskKind(update)).toBe("fix");
-});
-
-test("upgrade never fires after a write, or from build or fix", () => {
-  const failing = [record({ outcome: "fail" })];
-  const written: WorkLedger = {
-    ...baseLedger(), taskKind: "change", records: failing, files: [file({ written: true })],
-  };
-  const build: WorkLedger = { ...baseLedger(), taskKind: "build", records: failing, files: [file()] };
-  const fix: WorkLedger = { ...baseLedger(), taskKind: "fix", records: failing, files: [file()] };
-
-  expect(upgradedTaskKind(written)).toBeUndefined();
-  expect(upgradedTaskKind(build)).toBeUndefined();
-  expect(upgradedTaskKind(fix)).toBeUndefined();
 });
 
 test("defect reports that open with a verb the feature list used to catch are fixes", () => {

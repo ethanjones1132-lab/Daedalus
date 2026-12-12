@@ -15,6 +15,7 @@ import { browserDependencyReceipt, deriveBrowserContract, deriveContract, evalua
 import { fingerprintTextFiles, runBrowserInteractionVerifier, type BrowserRuntimeInput, type BrowserRuntimeReceipts } from "./selector-verify";
 import { resolveSelectorFlags, type SelectorTrialFlags } from "./selector-flags";
 import { HarnessStore, serverStateDbPath } from "./store";
+import { runBaselineCheck } from "./stages/baseline";
 import { detectContractCommands, criteriaFromContract } from "./stages/commands";
 import { runExperiment } from "./stages/experiment";
 import { libraryCheckIds, runConsumerCheck, runReadmeCheck } from "./stages/library-checks";
@@ -22,7 +23,7 @@ import { createRunCheckTool } from "./stages/run-check-tool";
 import { createEditLinesTool } from "./stages/edit-lines-tool";
 import { addRecord, criterionStatus, recordDecision, remapSeenAfterEdit, toStageLedger } from "./stages/ledger";
 import { runStageLoop } from "./stages/loop";
-import { classifyTaskKind, meaningfulFileCount } from "./stages/task-kind";
+import { classifyTaskKind, isFeatureRequest, meaningfulFileCount } from "./stages/task-kind";
 import { recordStageTrace } from "./stages/traces";
 import { workspaceContentHash } from "./stages/workspace-hash";
 import { seenRangesCover } from "./stages/seen-ranges";
@@ -231,32 +232,76 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           promptTokens: usage?.promptTokens ?? null, completionTokens: usage?.completionTokens ?? null },
         input.handoff?.dbPath ?? serverStateDbPath());
       };
-      if (!ledger.taskKind) {
-        ledger = { ...ledger, taskKind: classifyTaskKind({
-          message: input.message,
-          fileCount: meaningfulFileCount(files.files()),
-          readOnly,
-          audit,
-          question: /\?\s*$/.test(input.message.trim()),
-          seededFailingCheck: (ledger.records ?? []).some((r) => r.outcome === "fail"),
-        }) };
-      }
-      trace("frame", [], { request: input.message, taskKind: ledger.taskKind });
       const commands = await detectContractCommands(input.workspace);
       const criteria = criteriaFromContract(contract, commands);
       if (!(ledger.criteria?.length)) {
         ledger = toStageLedger(ledger, { commands, criteria });
       }
-      trace("survey", [], { commands, criteria });
       const stageGrant = () => ledger.grant ?? null;
-      const stageAsk = async (request: import("./stages/grant").ApprovalRequest) =>
-        input.requestApproval ? input.requestApproval(request) : false;
-      const grantedApproval = createGrantedApproval({ workspace: input.workspace, grant: stageGrant,
-        ask: async (request) => ({ approved: await stageAsk(request), reason: "user" }) });
       const packageJson = () => {
         try { return JSON.parse(readFileSync(path.join(input.workspace, "package.json"), "utf8")) as { scripts?: Record<string, string> }; }
         catch { return null; }
       };
+      const fileCount = meaningfulFileCount(files.files());
+      const question = /\?\s*$/.test(input.message.trim());
+      let baselineForSurvey:
+        | { ran: false; reason: string }
+        | { ran: true; check: string; outcome: string; durationMs: number; recorded: boolean }
+        | undefined;
+      if (!ledger.taskKind
+        && (ledger.records ?? []).length === 0
+        && fileCount > 0
+        && classifyTaskKind({
+          message: input.message,
+          fileCount,
+          readOnly,
+          audit,
+          question,
+          seededFailingCheck: false,
+        }) === "change"
+        && !isFeatureRequest(input.message)) {
+        const baseline = await runBaselineCheck({
+          commands,
+          grant: stageGrant(),
+          packageJson: packageJson(),
+          root: input.workspace,
+          run: (command) => runExperiment({ root: input.workspace, command, signal: input.signal, contentHash }),
+          remainingMs: input.deadlineAt - (input.now ?? Date.now)(),
+        });
+        if (!baseline.ran) {
+          baselineForSurvey = { ran: false, reason: baseline.reason };
+        } else {
+          const recorded = baseline.draft.outcome === "fail" && baseline.draft.kind === "command";
+          baselineForSurvey = {
+            ran: true,
+            check: baseline.draft.checkId,
+            outcome: baseline.draft.outcome,
+            durationMs: baseline.draft.durationMs,
+            recorded,
+          };
+          if (recorded) {
+            const added = addRecord(ledger, baseline.draft);
+            ledger = added.ledger;
+            trace("experiment", [added.record.id], added.record);
+          }
+        }
+      }
+      if (!ledger.taskKind) {
+        ledger = { ...ledger, taskKind: classifyTaskKind({
+          message: input.message,
+          fileCount,
+          readOnly,
+          audit,
+          question,
+          seededFailingCheck: (ledger.records ?? []).some((r) => r.outcome === "fail"),
+        }) };
+      }
+      trace("frame", [], { request: input.message, taskKind: ledger.taskKind });
+      trace("survey", [], { commands, criteria, ...(baselineForSurvey ? { baseline: baselineForSurvey } : {}) });
+      const stageAsk = async (request: import("./stages/grant").ApprovalRequest) =>
+        input.requestApproval ? input.requestApproval(request) : false;
+      const grantedApproval = createGrantedApproval({ workspace: input.workspace, grant: stageGrant,
+        ask: async (request) => ({ approved: await stageAsk(request), reason: "user" }) });
       let libraryCache: { hash: string; ids: Awaited<ReturnType<typeof libraryCheckIds>> } | undefined;
       const idsForCurrentContent = async () => {
         const hash = await contentHash();

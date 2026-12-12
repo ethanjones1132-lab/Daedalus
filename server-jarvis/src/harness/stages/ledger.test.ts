@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createLedger, recordRead, type LedgerFile, type WorkLedger } from "../work-ledger";
+import { createLedger, recordRead, type WorkLedger } from "../work-ledger";
 import {
   addRecord,
   criterionStatus,
@@ -13,7 +13,7 @@ import {
   setStage,
   toStageLedger,
 } from "./ledger";
-import type { Criterion, DecisionEntry, ExperimentRecord, RecordDraft, TaskKind } from "./types";
+import type { Criterion, DecisionEntry, ExperimentRecord, RecordDraft } from "./types";
 
 function baseLedger(workspace = "C:/repo"): WorkLedger {
   return createLedger({ workId: "work-1", sessionId: "session-1", objective: "Ship the parser", workspace });
@@ -38,19 +38,6 @@ function draft(overrides: Partial<RecordDraft> = {}): RecordDraft {
     ...overrides,
   };
 }
-
-function ledgerWithKind(
-  taskKind: TaskKind,
-  files: LedgerFile[] = [],
-  objective = "Update the cart total",
-): WorkLedger {
-  const base = createLedger({ workId: "work-1", sessionId: "session-1", objective, workspace: "C:/repo" });
-  return { ...toStageLedger(base, { criteria: [], commands: [] }), taskKind, files };
-}
-
-const writtenFile: LedgerFile = {
-  path: "src/a.ts", lines: 1, sha256: "h1", outline: [], seen: [], written: true, changedOutside: false, writtenHashes: [],
-};
 
 function decisionEntry(reason: string): Omit<DecisionEntry, "boundary"> {
   return {
@@ -220,53 +207,4 @@ test("remapSeenAfterEdit shifts unedited ranges, drops overlapping ranges and ad
     { from: 5, to: 9, sha256: otherHash, boundary: "s1·a1·r1" },
   ]);
   expect(seen.filter((range) => range.sha256 === newHash).every((range) => range.boundary === "s1·a1·r1")).toBe(true);
-});
-
-test("addRecord upgrades change to fix on a failing first record before any write", () => {
-  const ledger = ledgerWithKind("change");
-  expect(addRecord(ledger, draft({ outcome: "fail", exitCode: 1 })).ledger.taskKind).toBe("fix");
-});
-
-test("addRecord keeps change on an error first record before any write", () => {
-  const ledger = ledgerWithKind("change", [], "Update the cart total");
-  expect(addRecord(ledger, draft({ outcome: "error", exitCode: null })).ledger.taskKind).toBe("change");
-});
-
-test("addRecord keeps change on a timeout first record", () => {
-  const ledger = ledgerWithKind("change", [], "Update the cart total");
-  expect(addRecord(ledger, draft({ outcome: "timeout", exitCode: null })).ledger.taskKind).toBe("change");
-});
-
-test("addRecord keeps change when the failing first record is a browser record", () => {
-  const ledger = ledgerWithKind("change", [], "Update the cart total");
-  expect(addRecord(ledger, draft({ kind: "browser", checkId: "browser", outcome: "fail", exitCode: 1 })).ledger.taskKind).toBe("change");
-});
-
-test("addRecord keeps change for a feature objective on a failing command record", () => {
-  const ledger = ledgerWithKind("change", [], "Add a pause screen");
-  expect(addRecord(ledger, draft({ outcome: "fail", exitCode: 1 })).ledger.taskKind).toBe("change");
-});
-
-test("addRecord upgrades a non-feature change objective to fix on a failing command record", () => {
-  const ledger = ledgerWithKind("change", [], "Update the cart total");
-  expect(addRecord(ledger, draft({ outcome: "fail", exitCode: 1 })).ledger.taskKind).toBe("fix");
-});
-
-test("addRecord never downgrades an upgraded fix and leaves change alone on a passing first record", () => {
-  const first = addRecord(ledgerWithKind("change"), draft({ outcome: "fail", exitCode: 1 })).ledger;
-  expect(first.taskKind).toBe("fix");
-  const second = addRecord(first, draft({ outcome: "pass", exitCode: 0 })).ledger;
-  expect(second.taskKind).toBe("fix");
-  const passing = addRecord(ledgerWithKind("change"), draft({ outcome: "pass", exitCode: 0 })).ledger;
-  expect(passing.taskKind).toBe("change");
-});
-
-test("addRecord keeps change when a file was written before the first failing record", () => {
-  const ledger = ledgerWithKind("change", [writtenFile]);
-  expect(addRecord(ledger, draft({ outcome: "fail", exitCode: 1 })).ledger.taskKind).toBe("change");
-});
-
-test("addRecord leaves build and fix task kinds unchanged on a failing first record", () => {
-  expect(addRecord(ledgerWithKind("build"), draft({ outcome: "fail", exitCode: 1 })).ledger.taskKind).toBe("build");
-  expect(addRecord(ledgerWithKind("fix"), draft({ outcome: "fail", exitCode: 1 })).ledger.taskKind).toBe("fix");
 });

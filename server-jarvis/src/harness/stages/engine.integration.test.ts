@@ -48,6 +48,7 @@ async function capturedStageRun(input: {
     const config = defaultConfig(root);
     config.tools.enabled = true;
     const briefs: string[] = [];
+    const cards: string[] = [];
     for (const [relative, content] of Object.entries(input.files ?? {})) {
       const target = path.join(root, relative);
       await mkdir(path.dirname(target), { recursive: true });
@@ -64,6 +65,7 @@ async function capturedStageRun(input: {
       fetch: stageSelectorFetch,
       runMaker: async (maker) => {
         briefs.push(maker.briefValues?.task ?? "");
+        cards.push(maker.stateCard ?? "");
         const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true,
           onFileEvidence: maker.onFileEvidence, requestApproval: maker.requestApproval, extraTools: maker.extraTools, stageTools: maker.stageTools,
           runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
@@ -74,7 +76,7 @@ async function capturedStageRun(input: {
       },
       sensors: async () => ({ counter_vector: {}, sensors: [] }),
     });
-    return { root, dbPath, briefs, result };
+    return { root, dbPath, briefs, cards, result };
   } catch (error) {
     await cleanupStageRun({ root, dbPath });
     throw error;
@@ -426,5 +428,105 @@ test("the selector engine sends no pages", async () => {
     }
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+const FAILING_PYTHON_FILES = {
+  "report.py": "def total(items):\n    return sum(items) + 1\n",
+  "tests/test_report.py": "import unittest\nfrom report import total\nclass TestReport(unittest.TestCase):\n def test_total(self): self.assertEqual(total([1, 2]), 3)\n",
+};
+const PASSING_PYTHON_FILES = {
+  "report.py": "def total(items):\n    return sum(items)\n",
+  "tests/test_report.py": "import unittest\nfrom report import total\nclass TestReport(unittest.TestCase):\n def test_total(self): self.assertEqual(total([1, 2]), 3)\n",
+};
+
+function grantedUnittestLedger(workId: string, message: string): (root: string) => WorkLedger {
+  return (root) => ({
+    ...createLedger({ workId, sessionId: "test", objective: message, workspace: root }),
+    grant: { workspace: root, edits: true as const, commandIds: ["unittest"], grantedAt: new Date().toISOString() },
+  });
+}
+
+test("baseline: a failing first check makes the session a fix and reaches the maker's first card", async () => {
+  if (!Bun.which("python")) return;
+  const run = await capturedStageRun({
+    workId: "baseline-fix",
+    message: "Update the report layout",
+    files: FAILING_PYTHON_FILES,
+    ledger: grantedUnittestLedger("baseline-fix", "Update the report layout"),
+  });
+  try {
+    expect(run.result.ledger?.taskKind).toBe("fix");
+    expect(run.result.ledger?.records).toHaveLength(1);
+    expect(run.result.ledger?.records?.[0]).toMatchObject({ id: "X1", checkId: "unittest", outcome: "fail" });
+    expect(run.briefs[0]).toContain(TASK_PAGES.fix);
+    expect(run.briefs[0]).toContain("X1");
+    expect(run.cards[0]).toContain("X1");
+    const survey = listStageTraces("baseline-fix", run.dbPath).find((row) => row.stage === "survey");
+    expect(survey?.output).toMatchObject({
+      baseline: { ran: true, check: "unittest", outcome: "fail", recorded: true },
+    });
+    const frame = listStageTraces("baseline-fix", run.dbPath).find((row) => row.stage === "frame");
+    expect(frame?.output).toMatchObject({ request: "Update the report layout", taskKind: "fix" });
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("baseline: a passing first check adds no record and the session stays a change", async () => {
+  if (!Bun.which("python")) return;
+  const run = await capturedStageRun({
+    workId: "baseline-pass",
+    message: "Update the report layout",
+    files: PASSING_PYTHON_FILES,
+    ledger: grantedUnittestLedger("baseline-pass", "Update the report layout"),
+  });
+  try {
+    expect(run.result.ledger?.taskKind).toBe("change");
+    expect(run.result.ledger?.records ?? []).toHaveLength(0);
+    const survey = listStageTraces("baseline-pass", run.dbPath).find((row) => row.stage === "survey");
+    expect(survey?.output).toMatchObject({
+      baseline: { ran: true, check: "unittest", outcome: "pass", recorded: false },
+    });
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("baseline: a feature request gets no baseline even when the check would fail", async () => {
+  if (!Bun.which("python")) return;
+  const run = await capturedStageRun({
+    workId: "baseline-feature",
+    message: "Add a pause screen",
+    files: FAILING_PYTHON_FILES,
+    ledger: grantedUnittestLedger("baseline-feature", "Add a pause screen"),
+  });
+  try {
+    expect(run.result.ledger?.taskKind).toBe("change");
+    expect(run.result.ledger?.records ?? []).toHaveLength(0);
+    const survey = listStageTraces("baseline-feature", run.dbPath).find((row) => row.stage === "survey");
+    expect(survey?.output).not.toHaveProperty("baseline");
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("baseline: without a grant on the ledger no baseline runs and the session stays a change", async () => {
+  if (!Bun.which("python")) return;
+  const run = await capturedStageRun({
+    workId: "baseline-nogrant",
+    message: "Update the report layout",
+    files: FAILING_PYTHON_FILES,
+    ledger: (root) => createLedger({
+      workId: "baseline-nogrant", sessionId: "test", objective: "Update the report layout", workspace: root,
+    }),
+  });
+  try {
+    expect(run.result.ledger?.taskKind).toBe("change");
+    expect(run.result.ledger?.records ?? []).toHaveLength(0);
+    const survey = listStageTraces("baseline-nogrant", run.dbPath).find((row) => row.stage === "survey");
+    expect(survey?.output).toMatchObject({ baseline: { ran: false, reason: "no-grant" } });
+  } finally {
+    await cleanupStageRun(run);
   }
 });

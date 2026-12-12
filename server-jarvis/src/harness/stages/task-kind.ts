@@ -1,5 +1,4 @@
 import { isArtifactRequest, isPlanningRequest } from "../selector-gate";
-import type { WorkLedger } from "../work-ledger";
 import type { TaskKind } from "./types";
 
 const DEFECT = /\b(fix|fixes|fixing|repair|bug|bugs|broken|failing|fails|crash|crashes|crashing|wrong|regression)\b/i;
@@ -62,14 +61,4 @@ export function classifyTaskKind(input: {
   if (isFeatureRequest(message) && !FIX_WORD.test(message)) return "change";
   if (input.seededFailingCheck || DEFECT.test(message) || ALWAYS_DEFECT.test(message) || BROKEN_ERROR.test(message)) return "fix";
   return "change";
-}
-
-export function upgradedTaskKind(ledger: WorkLedger): TaskKind | undefined {
-  if (ledger.taskKind !== "change") return undefined;
-  const first = ledger.records?.[0];
-  if (!first || first.outcome !== "fail") return undefined;
-  if (first.kind !== "command") return undefined;
-  if (ledger.files.some((file) => file.written)) return undefined;
-  if (isFeatureRequest(ledger.objective)) return undefined;
-  return "fix";
 }

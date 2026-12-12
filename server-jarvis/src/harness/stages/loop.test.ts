@@ -211,37 +211,7 @@ test("no page anywhere when qualityCore is off", async () => {
   expect(reviewTrace?.output).toMatchObject({ quality: [] });
 });
 
-test("change becomes fix after a failing first check before any edit, once", async () => {
-  const ctx = setup({ qualityCore: true, taskKind: "change",
-    decisions: [decision("next_step"), decision("next_step"), decision("deliver_partial")],
-    onAttachment: (index, onState) => { if (index === 0) failFirstCheck(onState); } });
-  await runStageLoop(ctx.input);
-  expect(ctx.briefs[0]).toContain(TASK_PAGES.change);
-  expect(ctx.briefs[1]).toContain(TASK_PAGES.fix);
-  expect(ctx.briefs[1]).not.toContain(TASK_PAGES.change);
-  expect(ctx.briefs[2]).toContain(TASK_PAGES.fix);
-  expect(ctx.getLedger().taskKind).toBe("fix");
-  const upgrades = ctx.traceRows.filter((row) => row.stage === "decide"
-    && typeof row.output === "object" && row.output !== null && "taskKind" in row.output);
-  expect(upgrades).toHaveLength(1);
-  expect(upgrades[0]!.output).toEqual({ taskKind: { from: "change", to: "fix" } });
-});
-
-test("a failing first check before any edit upgrades even when a file is written afterwards in the same attachment", async () => {
-  const ctx = setup({ qualityCore: true, taskKind: "change",
-    decisions: [decision("next_step"), decision("deliver_partial")],
-    onAttachment: (index, onState) => {
-      if (index !== 0) return;
-      failFirstCheck(onState);
-      markFileWritten(onState);
-    } });
-  await runStageLoop(ctx.input);
-  expect(ctx.briefs[1]).toContain(TASK_PAGES.fix);
-  expect(ctx.briefs[1]).not.toContain(TASK_PAGES.change);
-  expect(ctx.getLedger().taskKind).toBe("fix");
-});
-
-test("a file written before the first failing record keeps the change page", async () => {
+test("a failing first record does not change the session task kind, which is fixed at session start", async () => {
   const ctx = setup({ qualityCore: true, taskKind: "change",
     decisions: [decision("next_step"), decision("deliver_partial")],
     onAttachment: (index, onState) => {
@@ -252,7 +222,11 @@ test("a file written before the first failing record keeps the change page", asy
   await runStageLoop(ctx.input);
   expect(ctx.briefs[1]).toContain(TASK_PAGES.change);
   expect(ctx.briefs[1]).not.toContain(TASK_PAGES.fix);
+  expect(ctx.briefs[1]).toContain("X1");
   expect(ctx.getLedger().taskKind).toBe("change");
+  const upgrades = ctx.traceRows.filter((row) => row.stage === "decide"
+    && typeof row.output === "object" && row.output !== null && "taskKind" in row.output);
+  expect(upgrades).toHaveLength(0);
 });
 
 test("trace rows record the pages sent", async () => {
