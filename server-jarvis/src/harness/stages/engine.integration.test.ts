@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultConfig } from "../../config";
 import { fingerprintBytes } from "../../orchestration/content-fingerprint";
+import { StopCauseError } from "../../orchestration/turn-budget";
 import { runChatHarnessSelector } from "../chat-selector";
 import { runInklingMaker } from "../inkling-maker";
 import { createHarnessMakerTools } from "../maker-tools";
@@ -637,6 +638,12 @@ test("frontStages on: frame, survey and plan run once before the first worker br
     expect(stages.indexOf("build")).toBeGreaterThan(2);
     const frameTrace = traces.find((row) => row.stage === "frame")!;
     expect(frameTrace.endedAt - frameTrace.startedAt).toBeGreaterThan(0);
+    expect(frameTrace.promptTokens).toBe(10);
+    expect(frameTrace.completionTokens).toBe(5);
+    const planTrace = traces.find((row) => row.stage === "plan")!;
+    expect(typeof planTrace.promptTokens).toBe("number");
+    expect(planTrace.promptTokens).toBe(10);
+    expect(planTrace.completionTokens).toBe(5);
     expect(run.briefs.length).toBeGreaterThan(0);
     expect(run.briefs[0]).toContain("Workspace facts (surveyed at the start):");
     expect(run.briefs[0]).toContain("Toolchain:");
@@ -802,6 +809,53 @@ test("a model that returns empty content for frame and plan leaves the session o
     expect(run.result.ledger?.steps).toEqual([]);
     expect(run.briefs.length).toBeGreaterThan(0);
     expect(run.briefs[0]).not.toContain("Plan (tracked by the app)");
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("a stalled front model leaves the session on the floor contract and still reaches its first worker brief", async () => {
+  const stall = (): string => { throw new StopCauseError("stalled_model"); };
+  const run = await frontStageRun({
+    workId: "front-stalled",
+    message: "Add a parser flag to src/a.ts",
+    files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
+    frontStages: true,
+    frameContent: stall,
+    planContent: stall,
+  });
+  try {
+    expect(run.schemaNames.filter((name) => name === "stage_frame")).toHaveLength(1);
+    expect(run.schemaNames.filter((name) => name === "stage_plan")).toHaveLength(1);
+    expect(run.result.ledger?.criteria?.map((criterion) => criterion.id)).not.toContain("F1");
+    expect(run.result.ledger?.steps).toEqual([]);
+    expect(run.briefs.length).toBeGreaterThan(0);
+    expect(run.briefs[0]).not.toContain("Plan (tracked by the app)");
+    const frameTrace = listStageTraces("front-stalled", run.dbPath).find((row) => row.stage === "frame")!;
+    expect((frameTrace.output as { notes: string[] }).notes.join("\n")).toContain("frame failed: stalled model");
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("baseline: with frontStages on the survey trace still carries the baseline", async () => {
+  if (!Bun.which("python")) return;
+  const run = await frontStageRun({
+    workId: "front-baseline",
+    message: "Update the report layout",
+    files: FAILING_PYTHON_FILES,
+    frontStages: true,
+    frameContent: () => judgedFrameReply,
+    planContent: () => planReplyOf(),
+    ledger: grantedUnittestLedger("front-baseline", "Update the report layout"),
+  });
+  try {
+    expect(run.result.ledger?.taskKind).toBe("fix");
+    expect(run.briefs.length).toBeGreaterThan(0);
+    const survey = listStageTraces("front-baseline", run.dbPath).find((row) => row.stage === "survey");
+    expect(survey?.output).toMatchObject({
+      baseline: { ran: true, check: "unittest", outcome: "fail", recorded: true },
+    });
   } finally {
     await cleanupStageRun(run);
   }

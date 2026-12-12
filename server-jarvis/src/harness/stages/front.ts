@@ -5,7 +5,9 @@
  * unrunnable afterwards is downgraded instead of trusted. Drafted commands
  * join the session grant only with the owner's approval. Plan then drafts
  * small steps; a plan that fails validation twice leaves no steps rather than
- * bad ones. Abort errors always propagate.
+ * bad ones. Abort and stop-cause errors propagate only when the session
+ * itself was cancelled; a stalled model is an ordinary model failure (the
+ * floor contract for Frame, no steps for Plan).
  */
 
 import { StopCauseError, stopCauseFrom } from "../../orchestration/turn-budget";
@@ -64,6 +66,12 @@ export interface FrontInput {
   contentHash: string;
   probe: ToolProbe;
   ask: FrontAsk;
+  /** True only when the session itself was cancelled (not a model stall). */
+  isCancelled: () => boolean;
+  /** Baseline-check summary computed before this run, kept on the survey trace. */
+  baseline?:
+    | { ran: false; reason: string }
+    | { ran: true; check: string; outcome: string; durationMs: number; recorded: boolean };
   grant: SessionGrant | null;
   askGrantAddendum: (commands: ContractCommand[]) => Promise<boolean>;
   now?: () => number;
@@ -118,7 +126,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Abort and stop-cause errors are never swallowed by the front stages. */
+/** Abort and stop-cause errors propagate only on the session's own cancellation. */
 function isAbortError(error: unknown): boolean {
   if (error instanceof StopCauseError) return true;
   if (stopCauseFrom(error) !== undefined) return true;
@@ -152,6 +160,7 @@ interface PlanAttemptArgs {
   statuses?: string;
   reason?: string;
   ask: FrontAsk;
+  isCancelled: () => boolean;
   now: () => number;
   repair?: string;
 }
@@ -195,7 +204,7 @@ async function attemptPlan(args: PlanAttemptArgs): Promise<PlanAttempt> {
     return { validation, usage, thrown: false };
   } catch (error) {
     recordUsage(usage, args.now() - startedAt);
-    if (isAbortError(error)) throw error;
+    if (isAbortError(error) && args.isCancelled()) throw error;
     return {
       validation: { ok: false, problems: [`plan failed: ${errorMessage(error)}`] },
       usage,
@@ -308,7 +317,7 @@ export async function runFront(input: FrontInput): Promise<FrontResult> {
       raw = response.raw;
     } catch (error) {
       recordUsage(usage, now() - startedAt);
-      if (isAbortError(error)) throw error;
+      if (isAbortError(error) && input.isCancelled()) throw error;
       return { result: floorResult(`frame failed: ${errorMessage(error)}`), usage, failed: true };
     }
     const draft = parseFrame(raw);
@@ -426,6 +435,7 @@ export async function runFront(input: FrontInput): Promise<FrontResult> {
       files: facts.files.length,
       fileCount: facts.files.length,
       commandChecks: facts.commandChecks,
+      ...(input.baseline ? { baseline: input.baseline } : {}),
     },
     usage: { durationMs: scanDurationMs },
   });
@@ -443,6 +453,7 @@ export async function runFront(input: FrontInput): Promise<FrontResult> {
     factsText,
     quality,
     ask: input.ask,
+    isCancelled: input.isCancelled,
     now,
   });
   traces.push(planTraceRow(plan));
@@ -462,6 +473,7 @@ export async function replanFront(input: {
   qualityCore: boolean;
   browserAllowed: boolean;
   ask: FrontAsk;
+  isCancelled: () => boolean;
   now?: () => number;
 }): Promise<{ steps: PlanStep[]; extras: string[]; traces: FrontTraceRow[] }> {
   const now = input.now ?? Date.now;
@@ -476,6 +488,7 @@ export async function replanFront(input: {
     statuses: input.statuses,
     reason: input.reason,
     ask: input.ask,
+    isCancelled: input.isCancelled,
     now,
   });
   return { steps: plan.steps, extras: plan.extras, traces: [planTraceRow(plan)] };

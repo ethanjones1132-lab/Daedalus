@@ -309,6 +309,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         ask: async (request) => ({ approved: await stageAsk(request), reason: "user" }) });
       const browserAllowed = browserFiles !== undefined;
       const frontAsk: FrontAsk = async (turn) => {
+        let promptTokens: number | undefined;
+        let completionTokens: number | undefined;
         const raw = await requestStructured({
           url: choiceUrl(input.baseUrl), model: input.model,
           system: turn.system, user: turn.user,
@@ -317,10 +319,18 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           ...(input.fetch ? { fetch: input.fetch } : {}),
           ...(input.sessionId ? { session_id: input.sessionId } : {}),
           ...(input.turnId ? { run_id: `${input.turnId}:stage-${turn.stage}` } : {}),
-          ...(input.onSelectorUsage ? { onUsage: input.onSelectorUsage } : {}),
+          onUsage: async (usage) => {
+            if (typeof usage.prompt === "number") promptTokens = usage.prompt;
+            if (typeof usage.completion === "number") completionTokens = usage.completion;
+            await input.onSelectorUsage?.(usage);
+          },
           deadlineAt: input.deadlineAt,
         });
-        return { raw };
+        return {
+          raw,
+          ...(promptTokens !== undefined ? { promptTokens } : {}),
+          ...(completionTokens !== undefined ? { completionTokens } : {}),
+        };
       };
       if (flags.frontStages && !resumed) {
         const front = await runFront({
@@ -336,6 +346,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           contentHash: await contentHash(),
           probe: defaultToolProbe(input.signal),
           ask: frontAsk,
+          isCancelled: () => input.signal.aborted,
+          ...(baselineForSurvey ? { baseline: baselineForSurvey } : {}),
           grant: stageGrant(),
           askGrantAddendum: (drafted) => stageAsk({
             call_id: `session-grant-addendum:${ledger.workId}`,
@@ -447,6 +459,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               qualityCore: flags.qualityCore,
               browserAllowed,
               ask: frontAsk,
+              isCancelled: () => input.signal.aborted,
               ...(input.now ? { now: input.now } : {}),
             });
             applyState((state) => ({ ...state, steps: replanned.steps, extras: replanned.extras }));

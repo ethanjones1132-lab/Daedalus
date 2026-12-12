@@ -122,6 +122,7 @@ function baseInput(overrides: Partial<FrontInput> = {}): FrontInput {
     contentHash: "hash-1",
     probe: okProbe,
     ask: async () => ({ raw: "{}" }),
+    isCancelled: () => false,
     grant: null,
     askGrantAddendum: async () => true,
     ...overrides,
@@ -558,6 +559,7 @@ test("replanFront sends statuses and reason and returns new steps", async () => 
     qualityCore: false,
     browserAllowed: true,
     ask: scripted.ask,
+    isCancelled: () => false,
   });
 
   expect(result.steps.length).toBeGreaterThan(0);
@@ -580,7 +582,7 @@ test("an abort error is rethrown", async () => {
   const scriptedAbort = scriptedAsk([abortError]);
   let caughtAbort: unknown;
   try {
-    await runFront(baseInput({ root, ask: scriptedAbort.ask }));
+    await runFront(baseInput({ root, ask: scriptedAbort.ask, isCancelled: () => true }));
   } catch (error) {
     caughtAbort = error;
   }
@@ -590,7 +592,7 @@ test("an abort error is rethrown", async () => {
   const scriptedStop = scriptedAsk([stopError]);
   let caughtStop: unknown;
   try {
-    await runFront(baseInput({ root, ask: scriptedStop.ask }));
+    await runFront(baseInput({ root, ask: scriptedStop.ask, isCancelled: () => true }));
   } catch (error) {
     caughtStop = error;
   }
@@ -601,9 +603,81 @@ test("an abort error is rethrown", async () => {
   const scriptedPlanAbort = scriptedAsk([judged, planAbort]);
   let caughtPlan: unknown;
   try {
-    await runFront(baseInput({ root, ask: scriptedPlanAbort.ask }));
+    await runFront(baseInput({ root, ask: scriptedPlanAbort.ask, isCancelled: () => true }));
   } catch (error) {
     caughtPlan = error;
   }
   expect(caughtPlan).toBe(planAbort);
+});
+
+test("a stalled_model stop cause falls back when the session is not cancelled and rethrows when it is", async () => {
+  const root = makeRoot();
+  const floor = [commandCriterion("R1", "test", "the test suite passes")];
+
+  const stalledFrame = scriptedAsk([new StopCauseError("stalled_model"), planReply()]);
+  const frameResult = await runFront(baseInput({
+    root,
+    floor,
+    detected: [testCommand],
+    ask: stalledFrame.ask,
+    isCancelled: () => false,
+  }));
+  expect(frameResult.criteria).toEqual(floor);
+  expect(frameResult.commands).toEqual([testCommand]);
+  expect(stalledFrame.turns.filter((turn) => turn.stage === "frame")).toHaveLength(1);
+  const frameTrace = frameResult.traces.find((trace) => trace.stage === "frame")!;
+  expect((frameTrace.output as { notes: string[] }).notes.join("\n")).toContain("frame failed: stalled model");
+
+  const judged = frameReply(
+    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
+  );
+  const stalledPlan = scriptedAsk([judged, new StopCauseError("stalled_model")]);
+  const planResult = await runFront(baseInput({
+    root,
+    ask: stalledPlan.ask,
+    isCancelled: () => false,
+  }));
+  expect(planResult.steps).toEqual([]);
+  expect(planResult.extras).toEqual([]);
+  expect(stalledPlan.turns.filter((turn) => turn.stage === "plan")).toHaveLength(1);
+  const planTrace = planResult.traces.find((trace) => trace.stage === "plan")!;
+  const planOutput = planTrace.output as { accepted: boolean; problems: string[] };
+  expect(planOutput.accepted).toBe(false);
+  expect(planOutput.problems.join("\n")).toContain("stalled model");
+
+  const cancelledStall = new StopCauseError("stalled_model");
+  const scriptedCancelled = scriptedAsk([cancelledStall]);
+  let caught: unknown;
+  try {
+    await runFront(baseInput({
+      root,
+      ask: scriptedCancelled.ask,
+      isCancelled: () => true,
+    }));
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBe(cancelledStall);
+});
+
+test("the survey trace carries the baseline when one is supplied and omits it otherwise", async () => {
+  const root = makeRoot();
+  const judged = frameReply(
+    [{ text: "the CLI still works", method: "judged_at_review", commandId: "", path: "" }],
+  );
+  const baseline = { ran: true, check: "unittest", outcome: "fail", durationMs: 12, recorded: true };
+
+  const withBaseline = scriptedAsk([judged, planReply("file:src/a.ts")]);
+  const withResult = await runFront(baseInput({
+    root,
+    ask: withBaseline.ask,
+    baseline,
+  }));
+  const withSurvey = withResult.traces.find((trace) => trace.stage === "survey")!;
+  expect((withSurvey.output as { baseline?: unknown }).baseline).toEqual(baseline);
+
+  const withoutBaseline = scriptedAsk([judged, planReply("file:src/a.ts")]);
+  const withoutResult = await runFront(baseInput({ root, ask: withoutBaseline.ask }));
+  const withoutSurvey = withoutResult.traces.find((trace) => trace.stage === "survey")!;
+  expect(withoutSurvey.output).not.toHaveProperty("baseline");
 });

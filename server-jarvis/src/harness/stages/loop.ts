@@ -54,20 +54,15 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
   };
   const trace = (stage: StageName, refs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number; durationMs?: number }) =>
     input.trace(stage, refs, output, usage);
-  let announcedStepIds = new Set<string>();
-  let announcedStepsSignature = "";
+  const announcedStepIds = new Set<string>();
   const announceDoneSteps = (snapshot: WorkLedger, hash: string): void => {
     const steps = snapshot.steps ?? [];
     if (steps.length === 0) return;
-    const signature = steps.map((step) => `${step.id}\u0000${step.observation}\u0000${step.prediction}`).join("\u0001");
-    if (signature !== announcedStepsSignature) {
-      announcedStepIds = new Set<string>();
-      announcedStepsSignature = signature;
-    }
     for (const step of steps) {
-      if (announcedStepIds.has(step.id)) continue;
+      const key = `${step.id}|${step.observation}|${step.prediction}`;
+      if (announcedStepIds.has(key)) continue;
       if (!stepDone(snapshot, step, hash)) continue;
-      announcedStepIds.add(step.id);
+      announcedStepIds.add(key);
       trace("plan", [step.id], { stepId: step.id, prediction: step.prediction, observation: step.observation, observed: "pass" });
     }
   };

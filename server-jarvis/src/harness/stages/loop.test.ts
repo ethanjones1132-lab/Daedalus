@@ -329,6 +329,37 @@ test("a step that becomes done is traced once with its prediction", async () => 
   });
 });
 
+test("a replan that keeps an identical done step does not re-announce it", async () => {
+  const steps: PlanStep[] = [
+    { id: "S1", intent: "run the check", files: ["src/a.ts"], prediction: "the check passes", observation: "command:check" },
+  ];
+  const replannedSteps: PlanStep[] = [
+    steps[0]!,
+    { id: "S2", intent: "write the docs", files: ["src/a.ts"], prediction: "the docs exist", observation: "file:src/missing.ts" },
+  ];
+  const ctx = setup({
+    steps,
+    decisions: [decision("replan", { reason: "plan changed" }), decision("review")],
+    onAttachment: (index, onState) => {
+      if (index !== 0) return;
+      onState((ledger) => addRecord(ledger, {
+        kind: "command", checkId: "check", label: "check", contentHash: "hash", outcome: "pass", exitCode: 0,
+        durationMs: 1, errors: [], errorsOmitted: 0, tail: "passing",
+      }).ledger);
+    },
+  });
+  ctx.input.replan = async () => {
+    ctx.input.onState((ledger) => ({ ...ledger, steps: replannedSteps }));
+  };
+  await runStageLoop(ctx.input);
+  const planRows = ctx.traceRows.filter((row) => row.stage === "plan");
+  expect(planRows).toHaveLength(1);
+  expect(planRows[0]!.refs).toEqual(["S1"]);
+  expect(planRows[0]!.output).toEqual({
+    stepId: "S1", prediction: "the check passes", observation: "command:check", observed: "pass",
+  });
+});
+
 test("the replan move calls input.replan and sends no planner attachment when it is provided; without it the planner attachment still runs", async () => {
   const reasons: string[] = [];
   const withReplan = setup({
