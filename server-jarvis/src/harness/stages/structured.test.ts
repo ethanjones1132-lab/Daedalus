@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { StopCauseError } from "../../orchestration/turn-budget";
 import { LOCAL_HARNESS_PREFIX } from "../selector-model";
 import { requestStructured, type StructuredRequest } from "./structured";
 
@@ -83,5 +84,83 @@ describe("requestStructured", () => {
 
     expect(result).toBe('{"ok":true}');
     expect(usage).toEqual({ prompt: 12, completion: 5 });
+  });
+
+  it("a signal already aborted before the call rejects with a StopCauseError", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let fetchCalled = false;
+    let caught: unknown;
+    try {
+      await requestStructured(baseRequest({
+        signal: controller.signal,
+        fetch: async () => {
+          fetchCalled = true;
+          return Response.json({
+            choices: [{ finish_reason: "stop", message: { content: '{"ok":true}' } }],
+          });
+        },
+      }));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(StopCauseError);
+    expect((caught as StopCauseError).stopCause).toBe("user_cancelled");
+    expect(fetchCalled).toBe(false);
+  });
+
+  it("a signal aborted while the fetch is pending rejects with a StopCauseError", async () => {
+    const controller = new AbortController();
+    let started!: () => void;
+    const requestStarted = new Promise<void>((resolve) => { started = resolve; });
+    const result = requestStructured(baseRequest({
+      signal: controller.signal,
+      fetch: async (_url, init) => new Promise<Response>((_resolve, reject) => {
+        (init.signal as AbortSignal).addEventListener("abort", () => reject((init.signal as AbortSignal).reason), { once: true });
+        started();
+      }),
+    }));
+    await requestStarted;
+    controller.abort();
+
+    let caught: unknown;
+    try {
+      await result;
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(StopCauseError);
+    expect((caught as StopCauseError).stopCause).toBe("user_cancelled");
+  });
+
+  it("a fetch rejecting with a TimeoutError rejects with a stalled_model StopCauseError", async () => {
+    const timeoutError = new Error("request timed out");
+    timeoutError.name = "TimeoutError";
+    let caught: unknown;
+    try {
+      await requestStructured(baseRequest({
+        fetch: async () => { throw timeoutError; },
+      }));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(StopCauseError);
+    expect((caught as StopCauseError).stopCause).toBe("stalled_model");
+  });
+
+  it("onUsage with no usage field reports null prompt and completion", async () => {
+    let usage: { prompt: number | null; completion: number | null } | undefined;
+    const result = await requestStructured(baseRequest({
+      onUsage: (value) => { usage = value; },
+      fetch: async () => Response.json({
+        choices: [{ finish_reason: "stop", message: { content: '{"ok":true}' } }],
+      }),
+    }));
+
+    expect(result).toBe('{"ok":true}');
+    expect(usage).toEqual({ prompt: null, completion: null });
   });
 });
