@@ -1,11 +1,13 @@
-import { realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { contentSha256 } from "../../orchestration/content-fingerprint";
 import { boundaryLabel, type SeenRange, type WorkLedger } from "../work-ledger";
 import type {
   ContractCommand,
   Criterion,
   DecisionEntry,
   ExperimentRecord,
+  JudgedVerdict,
   RecordDraft,
   StageName,
 } from "./types";
@@ -61,10 +63,22 @@ export function addRecord(
     const match = /^X(\d+)$/.exec(record.id);
     if (match) nextNumber = Math.max(nextNumber, Number(match[1]) + 1);
   }
+  const tier = ledger.tier !== undefined;
   const criterionIds = (ledger.criteria ?? [])
-    .filter((criterion) =>
-      (criterion.method.kind === "command" && criterion.method.commandId === draft.checkId)
-      || (draft.kind === "browser" && criterion.method.kind === "browser_probe"))
+    .filter((criterion) => {
+      if (!tier) {
+        return (criterion.method.kind === "command" && criterion.method.commandId === draft.checkId)
+          || (draft.kind === "browser" && criterion.method.kind === "browser_probe");
+      }
+      if (draft.kind === "example") {
+        return criterion.method.kind === "example" && criterion.method.exampleId === draft.checkId;
+      }
+      if (draft.kind === "browser") {
+        return criterion.method.kind === "browser_probe" && criterion.source !== "frame";
+      }
+      return (criterion.method.kind === "command" && criterion.method.commandId === draft.checkId && criterion.source !== "frame")
+        || (criterion.method.kind === "named_test" && criterion.method.commandId === draft.checkId);
+    })
     .map((criterion) => criterion.id);
   const record: ExperimentRecord = {
     ...draft,
@@ -79,12 +93,49 @@ export function addRecord(
   return { ledger: nextLedger, record };
 }
 
+export type CriterionStatus = "passed" | "failed" | "open" | "judged_at_review" | "not_judged" | "contested";
+
+function newestVerifiedVerdict(ledger: WorkLedger, criterionId: string, currentHash: string): JudgedVerdict | undefined {
+  return [...(ledger.verdicts ?? [])].reverse()
+    .find((candidate) => candidate.criterionId === criterionId && candidate.contentHash === currentHash && candidate.verified);
+}
+
+function workspaceFileSha256(workspace: string, filePath: string): string | null {
+  try {
+    const root = realpathSync(workspace);
+    const target = realpathSync(path.resolve(root, filePath));
+    const relative = path.relative(root, target);
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+    if (!statSync(target).isFile()) return null;
+    return contentSha256(readFileSync(target));
+  } catch {
+    return null;
+  }
+}
+
 export function criterionStatus(
   ledger: WorkLedger,
   criterion: Criterion,
   currentHash: string,
-): { status: "passed" | "failed" | "open" | "judged_at_review"; record: ExperimentRecord | null } {
-  if (criterion.method.kind === "judged_at_review") return { status: "judged_at_review", record: null };
+): { status: CriterionStatus; record: ExperimentRecord | null } {
+  const tier = ledger.tier !== undefined;
+  if (tier && criterion.contested !== undefined) {
+    const verdict = newestVerifiedVerdict(ledger, criterion.id, currentHash);
+    if (verdict?.verdict === "no") return { status: "not_judged", record: null };
+    if (verdict?.verdict !== "yes") return { status: "contested", record: null };
+  }
+  if (criterion.method.kind === "judged_at_review") {
+    if (!tier) return { status: "judged_at_review", record: null };
+    const verdict = newestVerifiedVerdict(ledger, criterion.id, currentHash);
+    if (verdict?.verdict === "yes") return { status: "passed", record: null };
+    if (verdict?.verdict === "no") return { status: "failed", record: null };
+    return { status: "not_judged", record: null };
+  }
+  if (criterion.method.kind === "unchanged") {
+    const sha256 = workspaceFileSha256(ledger.workspace, criterion.method.path);
+    const passed = sha256 !== null && criterion.method.sha256 !== null && sha256 === criterion.method.sha256;
+    return { status: passed ? "passed" : "failed", record: null };
+  }
   if (criterion.method.kind === "file_present") {
     return {
       status: filePresentUnder(ledger.workspace, criterion.method.path) ? "passed" : "open",
@@ -100,8 +151,12 @@ export function criterionStatus(
 export function openCriteria(ledger: WorkLedger, currentHash: string): Criterion[] {
   return (ledger.criteria ?? []).filter((criterion) => {
     const { status } = criterionStatus(ledger, criterion, currentHash);
-    return status !== "passed" && status !== "judged_at_review";
+    return status !== "passed" && status !== "judged_at_review" && status !== "not_judged" && status !== "contested";
   });
+}
+
+export function judgedPending(ledger: WorkLedger, currentHash: string): Criterion[] {
+  return (ledger.criteria ?? []).filter((criterion) => criterionStatus(ledger, criterion, currentHash).status === "not_judged");
 }
 
 export function passingCount(ledger: WorkLedger, currentHash: string): number {

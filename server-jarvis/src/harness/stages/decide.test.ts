@@ -320,6 +320,31 @@ test("a pass that already held at the segment start is not new progress after an
   expect(segmentNewlyPassing(before, after, { start: "end", end: "end" })).toEqual(["c1"]);
 });
 
+test("review refusal lists not_judged items as will be judged at review, never as open", () => {
+  const criteria: Criterion[] = [
+    commandCriterion("c1", "check-1", "parser passes"),
+    { id: "j1", text: "style respected", method: { kind: "judged_at_review" }, source: "frame" },
+  ];
+  const ledger: WorkLedger = { ...staged(criteria), tier: "S" };
+
+  expect(evaluateMove(decision({ move: "review" }), context(ledger))).toEqual({
+    accept: false,
+    refusal: "Not ready for review. Open: c1 (parser passes; no run on the current files); will be judged at review: j1 (style respected)",
+  });
+});
+
+test("review is accepted when only not_judged or contested criteria remain under a tier", () => {
+  const criteria: Criterion[] = [
+    commandCriterion("c1", "check-1"),
+    { id: "j1", text: "style respected", method: { kind: "judged_at_review" }, source: "frame" },
+    { id: "F1", text: "cli example", method: { kind: "example", exampleId: "ex-1" }, source: "frame", contested: "disputed" },
+  ];
+  let ledger: WorkLedger = { ...staged(criteria), tier: "S" };
+  ledger = addRecord(ledger, draft({ checkId: "check-1", contentHash: "h1" })).ledger;
+
+  expect(evaluateMove(decision({ move: "review" }), context(ledger))).toEqual({ accept: true, move: "review" });
+});
+
 test("stageProgress ignores a pass on an old hash", () => {
   const before = staged([commandCriterion("c1", "check-1")]);
   const after = addRecord(before, draft({ checkId: "check-1", contentHash: "h0" })).ledger;

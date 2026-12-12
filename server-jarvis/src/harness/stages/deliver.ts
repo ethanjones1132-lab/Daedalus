@@ -64,6 +64,7 @@ function criterionLine(ledger: WorkLedger, criterion: Criterion, currentHash: st
     return `- ${criterion.id} passed — ${detail}`;
   }
   if (status === "judged_at_review") return `- ${criterion.id} judged at review — ${oneLine(criterion.text)}`;
+  if (status === "not_judged" || status === "contested") return `- ${criterion.id} open — no run on the current files`;
   const run = record
     ? `${record.id} ${record.outcome}${errorLocation(record) ? ` at ${errorLocation(record)}` : ""}`
     : "no run on the current files";

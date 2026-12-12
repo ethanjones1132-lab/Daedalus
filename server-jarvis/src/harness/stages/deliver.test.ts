@@ -200,6 +200,27 @@ test("filterSummaryClaims handles an empty summary", () => {
   expect(filterSummaryClaims("", staged, HASH)).toEqual({ kept: "", dropped: [] });
 });
 
+test("not_judged and contested criteria render as open with no run until Task 13", () => {
+  const criteria: Criterion[] = [
+    { ...judgedCriterion("j1", "style guide respected"), source: "frame" },
+    { id: "F1", text: "cli example", method: { kind: "example", exampleId: "ex-1" }, source: "frame", contested: "disputed" },
+  ];
+  const ledger: WorkLedger = { ...toStageLedger(baseLedger(), { criteria, commands: [] }), tier: "S" };
+  const report = renderStageReport({
+    ledger,
+    currentHash: HASH,
+    outcome: "partial",
+    cause: "j1",
+    decision: decision("Work stopped before review.", ""),
+    changedFiles: [],
+    reviewFlags: [],
+  });
+
+  expect(report).toContain("- j1 open — no run on the current files");
+  expect(report).toContain("- F1 open — no run on the current files");
+  expect(reportMatchesLedger(report, ledger, HASH)).toEqual([]);
+});
+
 test("reportMatchesLedger accepts a correct report and names doctored criterion lines", () => {
   expect(reportMatchesLedger(doneReport(), doneLedger(), HASH)).toEqual([]);
 

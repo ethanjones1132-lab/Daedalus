@@ -1,5 +1,5 @@
 import type { WorkLedger } from "../work-ledger";
-import { criterionStatus, openCriteria, passingCount } from "./ledger";
+import { criterionStatus, judgedPending, openCriteria, passingCount } from "./ledger";
 import type { ExperimentRecord, StageDecision, StageMove } from "./types";
 
 export interface MoveContext {
@@ -36,7 +36,15 @@ function reviewRefusal(ctx: MoveContext): string {
     const run = `last run ${record.id} ${record.outcome}${location ? ` at ${location}` : ""}`;
     return `${criterion.id} (${text}; ${run})`;
   });
-  return `Not ready for review. Open: ${items.join("; ")}`;
+  let refusal = `Not ready for review. Open: ${items.join("; ")}`;
+  if (ctx.ledger.tier !== undefined) {
+    const pending = [
+      ...judgedPending(ctx.ledger, ctx.currentHash),
+      ...(ctx.ledger.criteria ?? []).filter((criterion) => criterionStatus(ctx.ledger, criterion, ctx.currentHash).status === "contested"),
+    ].slice(0, REVIEW_OPEN_LIMIT).map((criterion) => `${criterion.id} (${oneLine(criterion.text)})`);
+    if (pending.length > 0) refusal += `; will be judged at review: ${pending.join("; ")}`;
+  }
+  return refusal;
 }
 
 function validReferences(ctx: MoveContext): string[] {

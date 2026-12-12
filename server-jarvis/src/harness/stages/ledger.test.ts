@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { contentSha256 } from "../../orchestration/content-fingerprint";
 import { loadLedger, saveLedger } from "../selector-checkpoints";
 import { cloneLedger, createLedger, recordRead, type WorkLedger } from "../work-ledger";
 import {
   addRecord,
   criterionStatus,
+  judgedPending,
   openCriteria,
   passingCount,
   recordDecision,
@@ -33,6 +35,23 @@ function baseLedger(workspace = "C:/repo"): WorkLedger {
 
 function commandCriterion(id: string, commandId: string): Criterion {
   return { id, text: `${id} passes`, method: { kind: "command", commandId }, source: "derived" };
+}
+
+function tierLedger(criteria: Criterion[], workspace = "C:/repo"): WorkLedger {
+  return { ...toStageLedger(baseLedger(workspace), { criteria, commands: [] }), tier: "S" };
+}
+
+function verdict(overrides: Partial<JudgedVerdict> = {}): JudgedVerdict {
+  return {
+    criterionId: "j1",
+    verdict: "yes",
+    file: "src/a.ts",
+    line: 1,
+    quote: "ok",
+    verified: true,
+    contentHash: "h1",
+    ...overrides,
+  };
 }
 
 function draft(overrides: Partial<RecordDraft> = {}): RecordDraft {
@@ -208,8 +227,8 @@ test("facts, steps and extras survive a ledger clone and a checkpoint save and l
     id: "S1",
     intent: "Create the parser entry point",
     files: ["src/a.ts"],
-    prediction: "src/a.ts exists and exports the parser",
-    observation: "command:test",
+    closes: ["F1"],
+    redAtStart: ["F1"],
   }];
   const extras = ["Add usage docs"];
   const ledger: WorkLedger = { ...baseLedger(), version: 3, engine: "stage", facts, steps, extras };
@@ -366,4 +385,218 @@ test("remapSeenAfterEdit shifts unedited ranges, drops overlapping ranges and ad
     { from: 5, to: 9, sha256: otherHash, boundary: "s1·a1·r1" },
   ]);
   expect(seen.filter((range) => range.sha256 === newHash).every((range) => range.boundary === "s1·a1·r1")).toBe(true);
+});
+
+test("one green suite run does not pass frame criteria", () => {
+  const frame: Criterion = { id: "F1", text: "frame suite passes", method: { kind: "command", commandId: "suite" }, source: "frame" };
+  const derived = commandCriterion("c1", "suite");
+  const result = addRecord(tierLedger([frame, derived]), draft({ checkId: "suite", outcome: "pass" }));
+
+  expect(result.record.criterionIds).toEqual(["c1"]);
+  expect(criterionStatus(result.ledger, derived, "h1").status).toBe("passed");
+  expect(criterionStatus(result.ledger, frame, "h1")).toEqual({ status: "open", record: null });
+});
+
+test("without a tier, command linking keeps its old meaning for frame criteria", () => {
+  const frame: Criterion = { id: "F1", text: "frame suite passes", method: { kind: "command", commandId: "suite" }, source: "frame" };
+  const staged = toStageLedger(baseLedger(), { criteria: [frame], commands: [] });
+  const result = addRecord(staged, draft({ checkId: "suite", outcome: "pass" }));
+
+  expect(result.record.criterionIds).toEqual(["F1"]);
+  expect(criterionStatus(result.ledger, frame, "h1").status).toBe("passed");
+});
+
+test("an example record passes only its own criterion", () => {
+  const own: Criterion = { id: "F1", text: "cli example", method: { kind: "example", exampleId: "ex-1" }, source: "frame" };
+  const other: Criterion = { id: "F2", text: "call example", method: { kind: "example", exampleId: "ex-2" }, source: "frame" };
+  const trappingCommand = commandCriterion("c1", "ex-1");
+  const result = addRecord(tierLedger([own, other, trappingCommand]), draft({ kind: "example", checkId: "ex-1", outcome: "pass" }));
+
+  expect(result.record.criterionIds).toEqual(["F1"]);
+  expect(criterionStatus(result.ledger, own, "h1").status).toBe("passed");
+  expect(criterionStatus(result.ledger, other, "h1")).toEqual({ status: "open", record: null });
+  expect(criterionStatus(result.ledger, trappingCommand, "h1")).toEqual({ status: "open", record: null });
+});
+
+test("a command record links a named_test criterion with the same command id", () => {
+  const named: Criterion = { id: "c2", text: "named test passes", method: { kind: "named_test", commandId: "t1" }, source: "derived" };
+  const plain = commandCriterion("c1", "t1");
+  const result = addRecord(tierLedger([plain, named]), draft({ checkId: "t1", outcome: "pass" }));
+
+  expect(result.record.criterionIds).toEqual(["c1", "c2"]);
+  expect(criterionStatus(result.ledger, named, "h1").status).toBe("passed");
+});
+
+test("a browser record links only non-frame browser_probe criteria", () => {
+  const frame: Criterion = { id: "F1", text: "frame browser", method: { kind: "browser_probe" }, source: "frame" };
+  const derived: Criterion = { id: "c1", text: "browser passes", method: { kind: "browser_probe" }, source: "derived" };
+  const result = addRecord(tierLedger([frame, derived]), draft({ kind: "browser", checkId: "browser", outcome: "pass" }));
+
+  expect(result.record.criterionIds).toEqual(["c1"]);
+  expect(criterionStatus(result.ledger, derived, "h1").status).toBe("passed");
+  expect(criterionStatus(result.ledger, frame, "h1")).toEqual({ status: "open", record: null });
+});
+
+test("unchanged passes until the file changes and fails when it is deleted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jarvis-stage-unchanged-"));
+  const workspace = join(dir, "workspace");
+  mkdirSync(workspace);
+  const filePath = join(workspace, "keep.txt");
+  writeFileSync(filePath, "baseline\n");
+  const criterion: Criterion = {
+    id: "F1",
+    text: "keep.txt unchanged",
+    method: { kind: "unchanged", path: "keep.txt", sha256: contentSha256("baseline\n") },
+    source: "frame",
+  };
+  const ledger = tierLedger([criterion], workspace);
+
+  expect(criterionStatus(ledger, criterion, "h1")).toEqual({ status: "passed", record: null });
+
+  writeFileSync(filePath, "changed\n");
+  expect(criterionStatus(ledger, criterion, "h2")).toEqual({ status: "failed", record: null });
+
+  unlinkSync(filePath);
+  expect(criterionStatus(ledger, criterion, "h3")).toEqual({ status: "failed", record: null });
+});
+
+test("unchanged fails for an existing directory instead of accepting it as a file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jarvis-stage-unchanged-dir-"));
+  const workspace = join(dir, "workspace");
+  mkdirSync(join(workspace, "keepdir"), { recursive: true });
+  const criterion: Criterion = {
+    id: "F1",
+    text: "keepdir unchanged",
+    // Even the hash empty data would produce must not pass for a non-file target.
+    method: { kind: "unchanged", path: "keepdir", sha256: contentSha256("") },
+    source: "frame",
+  };
+  const ledger = tierLedger([criterion], workspace);
+
+  expect(criterionStatus(ledger, criterion, "h1")).toEqual({ status: "failed", record: null });
+});
+
+test("a judged criterion is not_judged until a verified yes verdict at the current hash", () => {
+  const judged: Criterion = { id: "j1", text: "judged later", method: { kind: "judged_at_review" }, source: "frame" };
+  const ledger = tierLedger([judged]);
+
+  expect(criterionStatus(ledger, judged, "h1")).toEqual({ status: "not_judged", record: null });
+  expect(judgedPending(ledger, "h1").map((criterion) => criterion.id)).toEqual(["j1"]);
+  expect(openCriteria(ledger, "h1")).toEqual([]);
+
+  const yes: WorkLedger = { ...ledger, verdicts: [verdict()] };
+  expect(criterionStatus(yes, judged, "h1")).toEqual({ status: "passed", record: null });
+  expect(judgedPending(yes, "h1")).toEqual([]);
+  expect(passingCount(yes, "h1")).toBe(1);
+});
+
+test("a verdict at an older hash does not count", () => {
+  const judged: Criterion = { id: "j1", text: "judged later", method: { kind: "judged_at_review" }, source: "frame" };
+  const ledger: WorkLedger = { ...tierLedger([judged]), verdicts: [verdict({ contentHash: "h0" })] };
+
+  expect(criterionStatus(ledger, judged, "h1")).toEqual({ status: "not_judged", record: null });
+});
+
+test("an unverified yes verdict stays not_judged", () => {
+  const judged: Criterion = { id: "j1", text: "judged later", method: { kind: "judged_at_review" }, source: "frame" };
+  const ledger: WorkLedger = { ...tierLedger([judged]), verdicts: [verdict({ verified: false })] };
+
+  expect(criterionStatus(ledger, judged, "h1")).toEqual({ status: "not_judged", record: null });
+});
+
+test("the newest qualifying verdict decides a judged criterion", () => {
+  const judged: Criterion = { id: "j1", text: "judged later", method: { kind: "judged_at_review" }, source: "frame" };
+  const base = tierLedger([judged]);
+
+  const yesThenNo: WorkLedger = { ...base, verdicts: [verdict(), verdict({ verdict: "no" })] };
+  expect(criterionStatus(yesThenNo, judged, "h1").status).toBe("failed");
+
+  const noThenYes: WorkLedger = { ...base, verdicts: [verdict({ verdict: "no" }), verdict({ verdict: "yes" })] };
+  expect(criterionStatus(noThenYes, judged, "h1").status).toBe("passed");
+
+  const unverifiedNewer: WorkLedger = {
+    ...base,
+    verdicts: [verdict(), verdict({ verdict: "no", verified: false }), verdict({ verdict: "no", contentHash: "h0" })],
+  };
+  expect(criterionStatus(unverifiedNewer, judged, "h1").status).toBe("passed");
+
+  const unclear: WorkLedger = { ...base, verdicts: [verdict({ verdict: "unclear" })] };
+  expect(criterionStatus(unclear, judged, "h1")).toEqual({ status: "not_judged", record: null });
+});
+
+test("contested criteria report contested", () => {
+  const example: Criterion = {
+    id: "F1",
+    text: "cli example",
+    method: { kind: "example", exampleId: "ex-1" },
+    source: "frame",
+    contested: "example is wrong",
+  };
+  let ledger = tierLedger([example]);
+  ledger = addRecord(ledger, draft({ kind: "example", checkId: "ex-1", outcome: "pass" })).ledger;
+
+  expect(criterionStatus(ledger, example, "h1")).toEqual({ status: "contested", record: null });
+  expect(openCriteria(ledger, "h1")).toEqual([]);
+  expect(judgedPending(ledger, "h1")).toEqual([]);
+});
+
+test("a contested criterion follows a verified verdict at the current hash", () => {
+  const example: Criterion = {
+    id: "F1",
+    text: "cli example",
+    method: { kind: "example", exampleId: "ex-1" },
+    source: "frame",
+    contested: "example is wrong",
+  };
+  const passing = addRecord(tierLedger([example]), draft({ kind: "example", checkId: "ex-1", outcome: "pass" })).ledger;
+  const failing = addRecord(tierLedger([example]), draft({ kind: "example", checkId: "ex-1", outcome: "fail", exitCode: 1 })).ledger;
+  const contestedVerdict = (verdictValue: JudgedVerdict["verdict"], extra: Partial<JudgedVerdict> = {}): JudgedVerdict => ({
+    ...verdict({ criterionId: "F1", verdict: verdictValue, ...extra }),
+  });
+
+  // yes overturns the contest: the normal record rule decides.
+  expect(criterionStatus({ ...passing, verdicts: [contestedVerdict("yes")] }, example, "h1").status).toBe("passed");
+  expect(criterionStatus({ ...failing, verdicts: [contestedVerdict("yes")] }, example, "h1").status).toBe("failed");
+
+  // no upholds the contest: not_judged whatever the record showed.
+  expect(criterionStatus({ ...passing, verdicts: [contestedVerdict("no")] }, example, "h1"))
+    .toEqual({ status: "not_judged", record: null });
+  expect(criterionStatus({ ...failing, verdicts: [contestedVerdict("no")] }, example, "h1"))
+    .toEqual({ status: "not_judged", record: null });
+
+  // unclear, unverified and older-hash verdicts leave the contest in place.
+  expect(criterionStatus({ ...passing, verdicts: [contestedVerdict("unclear")] }, example, "h1").status).toBe("contested");
+  expect(criterionStatus({ ...passing, verdicts: [contestedVerdict("yes", { verified: false })] }, example, "h1").status).toBe("contested");
+  expect(criterionStatus({ ...passing, verdicts: [contestedVerdict("yes", { contentHash: "h0" })] }, example, "h1").status).toBe("contested");
+});
+
+test("openCriteria excludes not_judged and contested items under a tier but keeps failed and open ones", () => {
+  const criteria: Criterion[] = [
+    commandCriterion("c1", "check-1"),
+    commandCriterion("c2", "check-2"),
+    { id: "j1", text: "judged later", method: { kind: "judged_at_review" }, source: "frame" },
+    { id: "F1", text: "cli example", method: { kind: "example", exampleId: "ex-1" }, source: "frame", contested: "disputed" },
+    commandCriterion("c5", "check-5"),
+  ];
+  let ledger = tierLedger(criteria);
+  ledger = addRecord(ledger, draft({ checkId: "check-1", outcome: "pass" })).ledger;
+  ledger = addRecord(ledger, draft({ checkId: "check-2", outcome: "fail", exitCode: 1 })).ledger;
+
+  expect(openCriteria(ledger, "h1").map((criterion) => criterion.id)).toEqual(["c2", "c5"]);
+  expect(judgedPending(ledger, "h1").map((criterion) => criterion.id)).toEqual(["j1"]);
+  expect(passingCount(ledger, "h1")).toBe(1);
+});
+
+test("without a tier, judged criteria keep the judged_at_review status and nothing is pending", () => {
+  const judged: Criterion = { id: "j1", text: "judged later", method: { kind: "judged_at_review" }, source: "derived" };
+  const contestedJudged: Criterion = { ...judged, id: "j2", contested: "disputed" };
+  const ledger: WorkLedger = {
+    ...toStageLedger(baseLedger(), { criteria: [judged, contestedJudged], commands: [] }),
+    verdicts: [verdict(), verdict({ criterionId: "j2" })],
+  };
+
+  expect(criterionStatus(ledger, judged, "h1")).toEqual({ status: "judged_at_review", record: null });
+  expect(criterionStatus(ledger, contestedJudged, "h1")).toEqual({ status: "judged_at_review", record: null });
+  expect(judgedPending(ledger, "h1")).toEqual([]);
+  expect(openCriteria(ledger, "h1")).toEqual([]);
 });
