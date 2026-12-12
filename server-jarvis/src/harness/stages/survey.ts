@@ -189,6 +189,7 @@ function indexTests(candidates: Candidate[]): FactSheet["tests"] {
   const tests: FactSheet["tests"] = [];
   for (const candidate of candidates) {
     if (tests.length >= MAX_TESTS) break;
+    if (isSecretLikePath(candidate.path)) continue;
     const base = basename(candidate.path);
     const isPython = PY_TEST_FILE.test(base);
     if (!isPython && !JS_TEST_FILE.test(base)) continue;

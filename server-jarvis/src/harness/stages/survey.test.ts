@@ -573,14 +573,19 @@ test("renderFrameDigest never includes a .env marker", async () => {
   const marker = "JARVIS_DIGEST_SECRET_MARKER_9F3A";
   writeFileSync(join(root, ".env"), `export ${marker}=yes\n`);
   writeFileSync(join(root, "api.key"), `${marker}\n`);
+  mkdirSync(join(root, "config"));
+  writeFileSync(join(root, "config", ".env.local"), `export ${marker}=yes\n`);
+  writeFileSync(join(root, "my_secrets.json"), `{"value":"${marker}"}\n`);
+  writeFileSync(join(root, "id.pem"), `${marker}\n`);
   writeFileSync(join(root, "readme.txt"), "safe text\n");
 
   const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
   const digest = renderFrameDigest(facts, root, 4000);
 
   expect(digest).not.toContain(marker);
-  expect(digest).not.toContain("--- .env ---");
-  expect(digest).not.toContain("--- api.key ---");
+  for (const path of [".env", "api.key", "config/.env.local", "my_secrets.json", "id.pem"]) {
+    expect(digest).not.toContain(`--- ${path} ---`);
+  }
   expect(digest).toContain("--- readme.txt ---");
 });
 
@@ -596,4 +601,22 @@ test("probeModules checks local tsc and isolates the pytest probe from the works
   expect(result.localTsc).toBe(true);
   expect(typeof result.pytest).toBe("boolean");
   expect(existsSync(marker)).toBe(false);
+});
+
+test("test index skips secret-named files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-secret-index-"));
+  const marker = "JARVIS_INDEX_SECRET_TITLE_6D1E";
+  const dotMarker = "JARVIS_DOT_SECRET_TITLE_4F8C";
+  writeFileSync(join(root, "token.test.ts"), `test("${marker}", () => {});\n`);
+  writeFileSync(join(root, ".secret.test.ts"), `test("${dotMarker}", () => {});\n`);
+  writeFileSync(join(root, "safe.test.ts"), 'test("safe title", () => {});\n');
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  const digest = renderFrameDigest(facts, root, 4000);
+
+  expect(facts.tests).toEqual([{ file: "safe.test.ts", name: "safe title", runner: "bun" }]);
+  expect(JSON.stringify(facts.tests)).not.toContain(marker);
+  expect(JSON.stringify(facts.tests)).not.toContain(dotMarker);
+  expect(digest).not.toContain(marker);
+  expect(digest).not.toContain(dotMarker);
 });
