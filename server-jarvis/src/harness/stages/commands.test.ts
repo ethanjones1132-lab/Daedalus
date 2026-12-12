@@ -314,3 +314,17 @@ test("criteriaFromContract adds a C- criterion for a detected command nothing re
     { id: "R-cli", source: "request", mode: "implementation", verifierIds: ["cli_behavior"] },
   ]), [command]).map((criterion) => criterion.id)).toEqual(["R-cli", "C-unittest"]);
 });
+
+test("classifyCommand closes drive-letter node ids, dotted stdlib modules and shell-expansion values", () => {
+  expect(classifyCommand([PY, "-m", "pytest", "--basetemp=D::x"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "pytest", "D::x"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "pytest", "tests/test_x.py::test_a"], null)).toBe("allowlisted");
+  expect(classifyCommand([PY, "-m", "unittest", "antigravity.x"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "unittest", "antigravity.py"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "unittest", "this.x"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "unittest", "tests.antigravity"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "unittest", "tests.test_x"], null)).toBe("allowlisted");
+  expect(classifyCommand([PY, "-m", "pytest", "-o", "cache_dir=$HOME/x"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "pytest", "--basetemp=%TEMP%"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "pytest", "--basetemp=~/x"], null)).toBe("ask");
+});

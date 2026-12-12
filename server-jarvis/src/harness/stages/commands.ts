@@ -194,11 +194,14 @@ function isPytestNodeId(value: string): boolean {
   const pathPart = value.slice(0, sep);
   const namePart = value.slice(sep + 2);
   if (!namePart || /[/\\=]/.test(namePart)) return false;
-  if (pathPart.startsWith("/") || pathPart.startsWith("\\")) return false;
+  // A real relative test file path (`tests/test_x.py`), never a drive-like
+  // single-letter head such as `D::x`.
+  if (!/^[\w.\- ]+(?:[\\/][\w.\- ]+)*\.py$/i.test(pathPart)) return false;
   return !hasParentSegment(pathPart);
 }
 
 function unsafePathValue(value: string): boolean {
+  if (/[$%]/.test(value) || value.startsWith("~")) return true;
   if (isPytestNodeId(value)) return false;
   if (value.includes(":")) return true;
   if (value.startsWith("/") || value.startsWith("\\")) return true;
@@ -237,7 +240,7 @@ function stdlibUnittestArgument(argv: readonly string[]): string | undefined {
   const runner = basename(argv[0] ?? "").replace(/\.(?:cmd|bat|exe)$/i, "").toLowerCase();
   if ((runner === "python" || runner === "python3") && argv[1] === "-m" && argv[2] === "unittest") {
     for (const arg of argv.slice(3)) {
-      if (arg === "antigravity" || arg === "this") return arg;
+      if (/^(?:this|antigravity)(?:\.|$)/i.test(arg) || /(?:^|[.\\/])(?:this|antigravity)(?:\.py)?$/i.test(arg)) return arg;
     }
   }
   return undefined;
