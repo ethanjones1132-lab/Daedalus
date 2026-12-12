@@ -14,7 +14,18 @@ import {
   setStage,
   toStageLedger,
 } from "./ledger";
-import type { Criterion, DecisionEntry, ExperimentRecord, FactSheet, PlanStep, RecordDraft } from "./types";
+import type {
+  AcceptExample,
+  CallExample,
+  CliExample,
+  Criterion,
+  DecisionEntry,
+  ExperimentRecord,
+  FactSheet,
+  JudgedVerdict,
+  PlanStep,
+  RecordDraft,
+} from "./types";
 
 function baseLedger(workspace = "C:/repo"): WorkLedger {
   return createLedger({ workId: "work-1", sessionId: "session-1", objective: "Ship the parser", workspace });
@@ -230,6 +241,101 @@ test("a version-2 ledger loads with the new fields undefined", () => {
   expect(loaded?.facts).toBeUndefined();
   expect(loaded?.steps).toBeUndefined();
   expect(loaded?.extras).toBeUndefined();
+});
+
+test("tier, examples, verdicts, plannedFiles, greenAtStart, sizeHint and entry survive clone and checkpoint round trip", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jarvis-stage-front-fields-"));
+  const dbPath = join(dir, "state.db");
+  const cliExample: CliExample = {
+    id: "ex-cli",
+    kind: "cli",
+    runtime: "bun",
+    entry: "src/cli.ts",
+    args: ["--check"],
+    stdin: "",
+    exit: "zero",
+    stdoutHas: ["ok"],
+    stderrHas: [],
+  };
+  const callExample: CallExample = {
+    id: "ex-call",
+    kind: "call",
+    runtime: "bun",
+    module: "src/mod.ts",
+    exportName: "parse",
+    argsJson: "[]",
+    outcome: "throws",
+    valueJson: "null",
+    messageHas: "bad input",
+  };
+  const examples: AcceptExample[] = [cliExample, callExample];
+  const verdicts: JudgedVerdict[] = [{
+    criterionId: "c1",
+    verdict: "yes",
+    file: "src/mod.ts",
+    line: 12,
+    quote: "returns the parsed value",
+    verified: true,
+    contentHash: "h1",
+  }];
+  const plannedFiles: WorkLedger["plannedFiles"] = [
+    { path: "src/cli.ts", role: "entry" },
+    { path: "src/mod.test.ts", role: "test" },
+  ];
+  const greenAtStart = ["check-1"];
+  const expectedCli = { ...cliExample, args: [...cliExample.args] };
+  const ledger: WorkLedger = {
+    ...baseLedger(),
+    version: 3,
+    engine: "stage",
+    tier: "S",
+    examples,
+    verdicts,
+    plannedFiles,
+    greenAtStart,
+    sizeHint: "minimal",
+    entry: { runtime: "bun", path: "src/cli.ts" },
+  };
+
+  const clone = cloneLedger(ledger);
+  expect(clone.tier).toBe("S");
+  expect(clone.examples).toEqual(examples);
+  expect(clone.verdicts).toEqual(verdicts);
+  expect(clone.plannedFiles).toEqual(plannedFiles);
+  expect(clone.greenAtStart).toEqual(greenAtStart);
+  expect(clone.sizeHint).toBe("minimal");
+  expect(clone.entry).toEqual({ runtime: "bun", path: "src/cli.ts" });
+
+  saveLedger(ledger, dbPath);
+  const loaded = loadLedger(ledger.workId, dbPath);
+  expect(loaded?.tier).toBe("S");
+  expect(loaded?.examples).toEqual(examples);
+  expect(loaded?.verdicts).toEqual(verdicts);
+  expect(loaded?.plannedFiles).toEqual(plannedFiles);
+  expect(loaded?.greenAtStart).toEqual(greenAtStart);
+  expect(loaded?.sizeHint).toBe("minimal");
+  expect(loaded?.entry).toEqual({ runtime: "bun", path: "src/cli.ts" });
+
+  const mutated = clone.examples![0]!;
+  if (mutated.kind === "cli") mutated.args.push("--mutated");
+  expect(cliExample).toEqual(expectedCli);
+  expect(ledger.examples![0]).toEqual(expectedCli);
+  expect(examples[0]).toEqual(expectedCli);
+});
+
+test("a ledger without the new fields loads with them undefined", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jarvis-stage-front-absent-"));
+  const dbPath = join(dir, "state.db");
+  const legacy = baseLedger();
+  saveLedger(legacy, dbPath);
+  const loaded = loadLedger(legacy.workId, dbPath);
+  expect(loaded?.tier).toBeUndefined();
+  expect(loaded?.examples).toBeUndefined();
+  expect(loaded?.verdicts).toBeUndefined();
+  expect(loaded?.plannedFiles).toBeUndefined();
+  expect(loaded?.greenAtStart).toBeUndefined();
+  expect(loaded?.sizeHint).toBeUndefined();
+  expect(loaded?.entry).toBeUndefined();
 });
 
 test("remapSeenAfterEdit shifts unedited ranges, drops overlapping ranges and adds shown ranges", () => {

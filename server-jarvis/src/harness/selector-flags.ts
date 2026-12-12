@@ -11,6 +11,8 @@ export interface SelectorTrialFlags {
   stageEngine: boolean;
   qualityCore: boolean;
   frontStages: boolean;
+  frontExamples: boolean;
+  reviewVerdicts: boolean;
 }
 
 export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
@@ -25,6 +27,8 @@ export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
   stageEngine: false,
   qualityCore: false,
   frontStages: false,
+  frontExamples: false,
+  reviewVerdicts: false,
 };
 
 export function resolveSelectorFlags(flags?: Partial<SelectorTrialFlags>): SelectorTrialFlags {

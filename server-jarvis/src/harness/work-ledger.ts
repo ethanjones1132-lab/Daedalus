@@ -3,7 +3,7 @@ import { applyReport, type Deliverable } from "./selector-gate";
 import type { ReceiptOutcome, RequirementState } from "./selector-contract";
 import type { HelperSummary } from "../code-mode/helper-types";
 import { outlineFile, type OutlineEntry } from "./file-outline";
-import type { ContractCommand, Criterion, DecisionEntry, ExperimentRecord, FactSheet, PlanStep, SessionGrant, StageName, TaskKind } from "./stages/types";
+import type { AcceptExample, ContractCommand, Criterion, DecisionEntry, ExperimentRecord, FactSheet, JudgedVerdict, PlanStep, SessionGrant, StageName, TaskKind, Tier } from "./stages/types";
 
 export interface SeenRange {
   from: number;
@@ -86,6 +86,13 @@ export interface WorkLedger {
   grant?: SessionGrant | null;
   facts?: FactSheet;
   steps?: PlanStep[];
+  tier?: Tier;
+  examples?: AcceptExample[];
+  verdicts?: JudgedVerdict[];
+  plannedFiles?: Array<{ path: string; role: "entry" | "module" | "test" | "doc" | "config" }>;
+  greenAtStart?: string[];
+  sizeHint?: "minimal";
+  entry?: { runtime: "python" | "node" | "bun"; path: string };
   extras?: string[];
   ambiguousClaims: number;
   segment: number;
@@ -144,7 +151,13 @@ export function cloneLedger(ledger: WorkLedger): WorkLedger {
     failedAttempts: ledger.failedAttempts.map((attempt) => ({ ...attempt })),
     checks: ledger.checks.map((check) => ({ ...check })),
     blockers: ledger.blockers.map((blocker) => ({ ...blocker })),
-    ...(ledger.criteria ? { criteria: ledger.criteria.map((criterion) => ({ ...criterion, method: { ...criterion.method } })) } : {}),
+    ...(ledger.criteria ? {
+      criteria: ledger.criteria.map((criterion) => ({
+        ...criterion,
+        method: { ...criterion.method },
+        ...(criterion.origin ? { origin: { ...criterion.origin } } : {}),
+      })),
+    } : {}),
     ...(ledger.commands ? { commands: ledger.commands.map((command) => ({ ...command, argv: [...command.argv] })) } : {}),
     ...(ledger.records ? {
       records: ledger.records.map((record) => ({
@@ -163,7 +176,30 @@ export function cloneLedger(ledger: WorkLedger): WorkLedger {
         commandChecks: ledger.facts.commandChecks.map((check) => ({ ...check })),
       },
     } : {}),
-    ...(ledger.steps ? { steps: ledger.steps.map((step) => ({ ...step, files: [...step.files] })) } : {}),
+    ...(ledger.steps ? {
+      steps: ledger.steps.map((step) => ({
+        ...step,
+        files: [...step.files],
+        ...(step.closes ? { closes: [...step.closes] } : {}),
+        ...(step.redAtStart ? { redAtStart: [...step.redAtStart] } : {}),
+      })),
+    } : {}),
+    ...(ledger.tier ? { tier: ledger.tier } : {}),
+    ...(ledger.examples ? {
+      examples: ledger.examples.map((example) => example.kind === "cli"
+        ? {
+          ...example,
+          args: [...example.args],
+          stdoutHas: [...example.stdoutHas],
+          stderrHas: [...example.stderrHas],
+        }
+        : { ...example }),
+    } : {}),
+    ...(ledger.verdicts ? { verdicts: ledger.verdicts.map((verdict) => ({ ...verdict })) } : {}),
+    ...(ledger.plannedFiles ? { plannedFiles: ledger.plannedFiles.map((file) => ({ ...file })) } : {}),
+    ...(ledger.greenAtStart ? { greenAtStart: [...ledger.greenAtStart] } : {}),
+    ...(ledger.sizeHint ? { sizeHint: ledger.sizeHint } : {}),
+    ...(ledger.entry ? { entry: { ...ledger.entry } } : {}),
     ...(ledger.extras ? { extras: [...ledger.extras] } : {}),
     ...(ledger.grant !== undefined
       ? { grant: ledger.grant ? { ...ledger.grant, commandIds: [...ledger.grant.commandIds] } : null }

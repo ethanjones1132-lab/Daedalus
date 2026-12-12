@@ -4,17 +4,72 @@ export type StageName = "frame" | "survey" | "plan" | "build" | "experiment" | "
 
 export type TaskKind = "build" | "fix" | "change" | "review" | "answer";
 
+export type Tier = "XS" | "S" | "M" | "L";
+
+export type ImpliedWhy =
+  | "first_run"
+  | "empty_input"
+  | "bad_input"
+  | "error_message"
+  | "help"
+  | "persistence"
+  | "install_and_import"
+  | "phone_width"
+  | "restart"
+  | "existing_behaviour";
+
 export type ObservationMethod =
   | { kind: "command"; commandId: string }
   | { kind: "browser_probe" }
   | { kind: "file_present"; path: string }
-  | { kind: "judged_at_review" };
+  | { kind: "judged_at_review" }
+  | { kind: "example"; exampleId: string }
+  | { kind: "named_test"; commandId: string }
+  | { kind: "unchanged"; path: string; sha256: string | null };
 
 export interface Criterion {
   id: string;
   text: string;
   method: ObservationMethod;
   source: "derived" | "command" | "frame";
+  origin?: { quote: string } | { implied: ImpliedWhy } | { clause: string };
+  contested?: string;
+}
+
+export interface CliExample {
+  id: string;
+  kind: "cli";
+  runtime: "python" | "node" | "bun";
+  entry: string;
+  args: string[];
+  stdin: string;
+  exit: "zero" | "nonzero";
+  stdoutHas: string[];
+  stderrHas: string[];
+}
+
+export interface CallExample {
+  id: string;
+  kind: "call";
+  runtime: "bun" | "python";
+  module: string;
+  exportName: string;
+  argsJson: string;
+  outcome: "returns" | "throws";
+  valueJson: string;
+  messageHas: string;
+}
+
+export type AcceptExample = CliExample | CallExample;
+
+export interface JudgedVerdict {
+  criterionId: string;
+  verdict: "yes" | "no" | "unclear";
+  file: string;
+  line: number;
+  quote: string;
+  verified: boolean;
+  contentHash: string;
 }
 
 export interface FactFile {
@@ -51,6 +106,8 @@ export interface PlanStep {
   files: string[];
   prediction: string;
   observation: string;
+  closes?: string[];
+  redAtStart?: string[];
 }
 
 export interface ContractCommand {
@@ -63,7 +120,7 @@ export interface ContractCommand {
 
 export interface ExperimentRecord {
   id: string;
-  kind: "command" | "browser";
+  kind: "command" | "browser" | "example";
   checkId: string;
   label: string;
   contentHash: string;

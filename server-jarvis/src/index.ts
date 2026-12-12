@@ -2481,6 +2481,8 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
       const stageEngineFlag = envSelectorFlag("JARVIS_STAGE_ENGINE", false);
       const qualityCore = envSelectorFlag("JARVIS_QUALITY_CORE", false);
       const frontStages = envSelectorFlag("JARVIS_FRONT_STAGES", false);
+      const frontExamples = envSelectorFlag("JARVIS_FRONT_EXAMPLES", false);
+      const reviewVerdicts = envSelectorFlag("JARVIS_REVIEW_VERDICTS", false);
       // Sessions handles these SSE frames directly (the Native fallback relays
       // them). Register first so a fast decision cannot outrun the registry.
       let sessionApprovalClock: ReturnType<typeof createSessionApprovalClock> | undefined;
@@ -2728,6 +2730,8 @@ async function streamJarvis(message: string, sessionId: string, options: StreamJ
                 stageEngine: engine === "stage",
                 qualityCore,
                 frontStages,
+                frontExamples,
+                reviewVerdicts,
               },
               sensors: execution.sensors,
               runMaker: execution.runMaker,

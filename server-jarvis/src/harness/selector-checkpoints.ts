@@ -322,7 +322,13 @@ export function compactLedger(ledger: WorkLedger): WorkLedger {
     failedAttempts: ledger.failedAttempts.slice(-30).map((attempt) => ({ ...attempt })),
     checks: ledger.checks.slice(-50).map((check) => ({ ...check })),
     blockers: ledger.blockers.map((blocker) => ({ ...blocker })),
-    ...(ledger.criteria ? { criteria: ledger.criteria.map((criterion) => ({ ...criterion, method: { ...criterion.method } })) } : {}),
+    ...(ledger.criteria ? {
+      criteria: ledger.criteria.map((criterion) => ({
+        ...criterion,
+        method: { ...criterion.method },
+        ...(criterion.origin ? { origin: { ...criterion.origin } } : {}),
+      })),
+    } : {}),
     ...(ledger.commands ? { commands: ledger.commands.map((command) => ({ ...command, argv: [...command.argv] })) } : {}),
     ...(ledger.records ? {
       records: ledger.records.slice(-RECORD_CAP).map((record) => ({
@@ -341,7 +347,30 @@ export function compactLedger(ledger: WorkLedger): WorkLedger {
         commandChecks: ledger.facts.commandChecks.map((check) => ({ ...check })),
       },
     } : {}),
-    ...(ledger.steps ? { steps: ledger.steps.map((step) => ({ ...step, files: [...step.files] })) } : {}),
+    ...(ledger.steps ? {
+      steps: ledger.steps.map((step) => ({
+        ...step,
+        files: [...step.files],
+        ...(step.closes ? { closes: [...step.closes] } : {}),
+        ...(step.redAtStart ? { redAtStart: [...step.redAtStart] } : {}),
+      })),
+    } : {}),
+    ...(ledger.tier ? { tier: ledger.tier } : {}),
+    ...(ledger.examples ? {
+      examples: ledger.examples.map((example) => example.kind === "cli"
+        ? {
+          ...example,
+          args: [...example.args],
+          stdoutHas: [...example.stdoutHas],
+          stderrHas: [...example.stderrHas],
+        }
+        : { ...example }),
+    } : {}),
+    ...(ledger.verdicts ? { verdicts: ledger.verdicts.map((verdict) => ({ ...verdict })) } : {}),
+    ...(ledger.plannedFiles ? { plannedFiles: ledger.plannedFiles.map((file) => ({ ...file })) } : {}),
+    ...(ledger.greenAtStart ? { greenAtStart: [...ledger.greenAtStart] } : {}),
+    ...(ledger.sizeHint ? { sizeHint: ledger.sizeHint } : {}),
+    ...(ledger.entry ? { entry: { ...ledger.entry } } : {}),
     ...(ledger.extras ? { extras: [...ledger.extras] } : {}),
     ...(ledger.grant !== undefined
       ? { grant: ledger.grant ? { ...ledger.grant, commandIds: [...ledger.grant.commandIds] } : null }

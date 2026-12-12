@@ -149,6 +149,8 @@ function methodLabel(criterion: Criterion): string {
       return `file_present:${criterion.method.path}`;
     case "judged_at_review":
       return "judged_at_review";
+    default:
+      return criterion.method.kind;
   }
 }
 
