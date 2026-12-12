@@ -218,6 +218,32 @@ test("spawnBounded runs in a cwd containing a space without a shell", async () =
   expect(spawned.output.toLowerCase()).toContain("root with space");
 });
 
+test("spawnBounded passes stdin to the child", async () => {
+  const root = workspace();
+  const echo = join(root, "echo-stdin.mjs");
+  writeFileSync(echo, [
+    'let data = "";',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data", (chunk) => { data += chunk; });',
+    'process.stdin.on("end", () => { process.stdout.write(data); });',
+    "",
+  ].join("\n"));
+
+  const spawned = await spawnBounded({
+    argv: ["bun", echo],
+    cwd: root,
+    env: noNetworkEnv(process.env),
+    timeoutMs: 10_000,
+    signal: signal(),
+    stdin: "hello from stdin",
+  });
+
+  expect(spawned.spawnError).toBeNull();
+  expect(spawned.timedOut).toBe(false);
+  expect(spawned.exitCode).toBe(0);
+  expect(spawned.output).toBe("hello from stdin");
+});
+
 test("an injected contentHash is called once, before the command changes the workspace", async () => {
   const root = workspace();
   const sentinel = join(root, "written-by-command");

@@ -283,11 +283,13 @@ export function classifyCommand(
   if (unsafeArgvArgument(argv) !== undefined) return "ask";
 
   if (name === "bun") {
-    if (args[0] === "test") return "allowlisted";
-    if (args[0] === "run" && typeof args[1] === "string") return scriptAllowlisted(scripts, args[1]) ? "allowlisted" : "ask";
+    // App-built forms carry one leading `--no-install`; strip it before the rules below.
+    const bunArgs = args[0] === "--no-install" ? args.slice(1) : args;
+    if (bunArgs[0] === "test") return "allowlisted";
+    if (bunArgs[0] === "run" && typeof bunArgs[1] === "string") return scriptAllowlisted(scripts, bunArgs[1]) ? "allowlisted" : "ask";
     // `bun x`/`bunx` can fetch a package, so it never runs unattended.
-    if (args[0] === "x") return "ask";
-    return isWorkspaceFile(root, args[0]) ? "allowlisted" : "ask";
+    if (bunArgs[0] === "x") return "ask";
+    return isWorkspaceFile(root, bunArgs[0]) ? "allowlisted" : "ask";
   }
   if (name === "npm") {
     if (args[0] === "test") return scriptAllowlisted(scripts, "test") ? "allowlisted" : "ask";

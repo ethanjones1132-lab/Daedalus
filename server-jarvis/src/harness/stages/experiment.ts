@@ -24,6 +24,7 @@ export interface SpawnBoundedInput {
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
   signal: AbortSignal;
+  stdin?: string;
 }
 
 export interface SpawnBoundedResult {
@@ -95,7 +96,7 @@ export function spawnBounded(input: SpawnBoundedInput): Promise<SpawnBoundedResu
         env: input.env,
         shell: false,
         windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: input.stdin !== undefined ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
       });
     } catch (error) {
@@ -114,6 +115,11 @@ export function spawnBounded(input: SpawnBoundedInput): Promise<SpawnBoundedResu
     };
     child.stdout?.on("data", capture);
     child.stderr?.on("data", capture);
+    if (input.stdin !== undefined && child.stdin) {
+      // The child may exit before reading; a broken stdin pipe is not an error.
+      child.stdin.on("error", () => { /* ignored */ });
+      child.stdin.end(input.stdin);
+    }
     child.on("error", (error: NodeJS.ErrnoException) => {
       spawnError = error.code ?? error.message;
       finish(null);
