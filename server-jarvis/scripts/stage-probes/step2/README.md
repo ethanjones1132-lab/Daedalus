@@ -52,6 +52,21 @@ step2/
   least once), `commandIncludes` (each string is a substring of some
   joined command argv), `stepOneObservation` (`command`, `browser_probe`
   or `file` — the kind of step 1's observation), and `maxSteps`.
+  `commandIncludes` is matched against the final contract commands in
+  both arms: the baseline arm's detected commands after the survey
+  downgrades unrunnable ones, and the front arm's `runFront` commands
+  after frame validation, survey downgrade and the grant addendum.
+  The step-based keys (`stepOneObservation`, `maxSteps`) apply only to
+  the front arm; the baseline arm plans no steps, so they are excluded
+  from its checks.
+
+Scoring gate (`scoreFrontRun`): a run passes only with at least one
+executable criterion, every check holding, `commandsRunnable` true (every
+surveyed contract command was runnable) in both arms, and — front arm
+only — `stepOneRunnable` true and a prediction on every step. A baseline
+run can therefore pass on contract-only checks. A repeat that errors
+still writes its run JSON (`passed: false`, an `error` string) and a
+contract-review entry, and the runner exits 1.
 
 ## Run
 
@@ -67,7 +82,8 @@ bun scripts/stage-probes/run-front-probes.ts \
 ```
 
 - `--arm baseline` uses no model: the task classifier, the `deriveContract`
-  floor, `detectContractCommands`, a survey for command runnability, and no
+  floor, `detectContractCommands`, a survey for command runnability (whose
+  unrunnable commands are downgraded from the final contract), and no
   steps.
 - `--arm front` calls `runFront` against the live llama.cpp backend from
   `loadConfig()`. Drafted commands join the probe grant whenever one
@@ -84,11 +100,14 @@ is written to the probe folders.
 ## Output
 
 Results go to `<out>/<probe>-<arm>-<n>.json` (a scored `FrontRun`, see
-`../score-front.ts`) plus `<out>/contract-review.md`, which lists for each
-run the request, the criteria with their observation methods, the
-commands, the survey facts line and the steps, for a frontier reviewer to
-read. The local model never judges; quality verdicts come from a frontier
-reviewer reading `contract-review.md`.
+`../score-front.ts`) plus `<out>/contract-review.md`. Per probe the review
+shows the source, catalogue, `expect` block, `hideTools`, workspace file
+paths (paths only, at most 60), then the baseline run and the front runs
+side by side under the probe heading, each with the criteria and their
+observation methods, the final contract commands, the survey facts line
+and the steps. Mechanical pass/check labels stay in the JSON only, not in
+the reviewer-facing text. The local model never judges; quality verdicts
+come from a frontier reviewer reading `contract-review.md`.
 
 ## Smoke test
 

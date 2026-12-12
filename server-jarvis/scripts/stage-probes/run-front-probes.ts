@@ -14,6 +14,7 @@ import { choiceUrl } from "../../src/harness/chat-selector";
 import { deriveContract } from "../../src/harness/selector-contract";
 import { isAuditTurn, isPlanningRequest, isReadOnlyTurn } from "../../src/harness/selector-gate";
 import { criteriaFromContract, detectContractCommands } from "../../src/harness/stages/commands";
+import { downgradeUnrunnable } from "../../src/harness/stages/frame";
 import { runFront, type FrontAsk, type FrontTraceRow } from "../../src/harness/stages/front";
 import { requestStructured } from "../../src/harness/stages/structured";
 import { confirmCommands, defaultToolProbe, renderFacts, scanWorkspace, type ToolProbe } from "../../src/harness/stages/survey";
@@ -162,13 +163,18 @@ async function runBaseline(input: {
   const { kind, audit, readOnly } = classifyProbeRequest(spec, files);
   const contract = deriveContract({ request: spec.request, audit, readOnly, requiredVerifierIds: [] });
   const detected = await detectContractCommands(workspace);
-  const criteria = criteriaFromContract(contract, detected);
+  const floorCriteria = criteriaFromContract(contract, detected);
   const contentHash = await workspaceContentHash(workspace);
   const facts = confirmCommands(
     await scanWorkspace({ root: workspace, contentHash, probe: probeFor(spec, signal) }),
     detected,
     workspace,
   );
+  // Final contract commands, as in the front arm: surveyed commands that
+  // cannot run are downgraded and dropped. `commandsRunnable` still
+  // reports the survey over every detected command, before the downgrade.
+  const downgraded = downgradeUnrunnable({ criteria: floorCriteria, commands: detected }, facts.commandChecks);
+  const criteria = downgraded.criteria;
   const labels: Record<string, string> = {};
   for (const command of detected) labels[command.id] = command.label;
   const executable = criteria.filter((criterion) => criterion.method.kind !== "judged_at_review").length;
@@ -180,7 +186,7 @@ async function runBaseline(input: {
     criteria: criteria.length,
     executable,
     methods: methodCounts(criteria),
-    commands: detected.map((command) => command.label),
+    commands: downgraded.commands.map((command) => command.label),
     commandsRunnable: facts.commandChecks.every((check) => check.runnable),
     stepCount: 0,
     everyStepPredicted: false,
@@ -195,6 +201,7 @@ async function runBaseline(input: {
     steps: [],
     factsLine: renderFacts(facts, contentHash, 1_200, labels),
     request: spec.request,
+    workspaceFiles: [...files].sort(),
   };
 }
 
@@ -302,6 +309,7 @@ async function runFrontArm(input: {
     stepOneObservation: front.steps[0]?.observation,
     factsLine: renderFacts(front.facts, contentHash, 1_200, labels),
     request: spec.request,
+    workspaceFiles: [...files].sort(),
   };
 }
 
@@ -338,57 +346,132 @@ async function runOne(input: {
   }
 }
 
-function renderReview(entries: Array<{ spec: FrontProbeSpec; run: FrontRun }>): string {
+export function renderReview(entries: Array<{ spec: FrontProbeSpec; run: FrontRun }>): string {
   const lines: string[] = [
     "# Front probe contract review",
     "",
-    "For a frontier reviewer: each run below lists the request, the criteria",
-    "with their observation methods, the contract commands, the survey facts",
-    "line and the planned steps. Judge the contract and the plan, not the code.",
+    "For a frontier reviewer: each probe below lists its source, catalogue,",
+    "expectations, hidden tools and workspace files, then the baseline run",
+    "and the front runs side by side with their criteria, contract commands,",
+    "survey facts line and planned steps. Judge the contract and the plan,",
+    "not the code.",
     "",
   ];
+  const byProbe = new Map<string, { spec: FrontProbeSpec; runs: FrontRun[] }>();
   for (const { spec, run } of entries) {
-    lines.push(`## ${run.probeId} ${run.arm} repeat ${run.repeat} — ${run.passed ? "passed" : "failed"}`, "");
-    lines.push(`Request: ${spec.request}`, "");
+    const group = byProbe.get(run.probeId) ?? { spec, runs: [] };
+    group.runs.push(run);
+    byProbe.set(run.probeId, group);
+  }
+  for (const { spec, runs } of byProbe.values()) {
+    lines.push(`## ${spec.id}`, "");
     lines.push(
-      `Task kind: ${run.taskKind}; criteria: ${run.criteria} (${run.executable} executable); `
-      + `commands runnable: ${run.commandsRunnable}; steps: ${run.stepCount}; `
-      + `frame: ${run.frameMs ?? "—"} ms; plan: ${run.planMs ?? "—"} ms; `
-      + `prompt tokens: ${run.promptTokens}; wall: ${run.wallMs} ms.`,
+      `Source: ${spec.source}; Catalogue: ${spec.catalogue.length > 0 ? spec.catalogue.join(", ") : "none"}; `
+      + `Hide tools: ${spec.hideTools && spec.hideTools.length > 0 ? spec.hideTools.join(", ") : "none"}`,
       "",
     );
-    if (run.gaps.length > 0) lines.push(`Gaps: ${run.gaps.join(", ")}`, "");
-    lines.push("Criteria:", "");
-    if (run.criteriaDetail && run.criteriaDetail.length > 0) {
-      for (const criterion of run.criteriaDetail) {
-        lines.push(`- ${criterion.id} · ${methodLabel(criterion)} · ${criterion.text}`);
-      }
-    } else {
-      lines.push("- none recorded");
-    }
-    lines.push("", "Commands:", "");
-    if (run.commands.length > 0) {
-      for (const command of run.commands) lines.push(`- ${command}`);
-    } else {
+    lines.push(`Workspace folder: ${spec.workspace ?? "workspace"}`, "");
+    lines.push(`Request: ${spec.request}`, "");
+    lines.push("Expect:", "", "```json", JSON.stringify(spec.expect ?? {}, null, 2), "```", "");
+    const workspaceFiles = [...new Set(runs.flatMap((run) => run.workspaceFiles ?? []))].sort();
+    lines.push("Workspace files:", "");
+    if (workspaceFiles.length === 0) {
       lines.push("- none");
-    }
-    lines.push("", "Facts:", "", "```text", run.factsLine ?? "(no facts recorded)", "```", "");
-    lines.push("Steps:", "");
-    if (run.steps && run.steps.length > 0) {
-      for (const step of run.steps) {
-        lines.push(
-          `- ${step.id} · ${step.intent} · files: ${step.files.join(", ") || "none"}`,
-          `  Expect: ${step.prediction}`,
-          `  Observe: ${step.observation}`,
-        );
-      }
     } else {
-      lines.push("- none (the baseline arm plans no steps)");
+      for (const file of workspaceFiles.slice(0, 60)) {
+        lines.push(`${"  ".repeat(file.split("/").length - 1)}- ${file}`);
+      }
+      if (workspaceFiles.length > 60) {
+        lines.push(`- … and ${workspaceFiles.length - 60} more files not shown`);
+      }
     }
-    const checks = Object.entries(run.checks).map(([key, value]) => `${key}=${value}`).join(", ");
-    lines.push("", `Checks: ${checks || "none"}`, "");
+    lines.push("");
+    for (const arm of ["baseline", "front"] as const) {
+      const armRuns = runs.filter((run) => run.arm === arm).sort((a, b) => a.repeat - b.repeat);
+      for (const run of armRuns) {
+        lines.push(`### ${run.arm} repeat ${run.repeat}`, "");
+        if (run.error) {
+          lines.push(`Error: ${run.error}`, "");
+          continue;
+        }
+        lines.push(
+          `Task kind: ${run.taskKind}; criteria: ${run.criteria} (${run.executable} executable); `
+          + `commands runnable: ${run.commandsRunnable}; steps: ${run.stepCount}; `
+          + `frame: ${run.frameMs ?? "—"} ms; plan: ${run.planMs ?? "—"} ms; `
+          + `prompt tokens: ${run.promptTokens}; wall: ${run.wallMs} ms.`,
+          "",
+        );
+        if (run.gaps.length > 0) lines.push(`Gaps: ${run.gaps.join(", ")}`, "");
+        lines.push("Criteria:", "");
+        if (run.criteriaDetail && run.criteriaDetail.length > 0) {
+          for (const criterion of run.criteriaDetail) {
+            lines.push(`- ${criterion.id} · ${methodLabel(criterion)} · ${criterion.text}`);
+          }
+        } else {
+          lines.push("- none recorded");
+        }
+        lines.push("", "Commands:", "");
+        if (run.commands.length > 0) {
+          for (const command of run.commands) lines.push(`- ${command}`);
+        } else {
+          lines.push("- none");
+        }
+        lines.push("", "Facts:", "", "```text", run.factsLine ?? "(no facts recorded)", "```", "");
+        lines.push("Steps:", "");
+        if (run.steps && run.steps.length > 0) {
+          for (const step of run.steps) {
+            lines.push(
+              `- ${step.id} · ${step.intent} · files: ${step.files.join(", ") || "none"}`,
+              `  Expect: ${step.prediction}`,
+              `  Observe: ${step.observation}`,
+            );
+          }
+        } else {
+          lines.push("- none (the baseline arm plans no steps)");
+        }
+        lines.push("");
+      }
+    }
   }
   return lines.join("\n");
+}
+
+/** A failed repeat still records a run: no contract, the error, and `passed: false`. */
+function errorFrontRun(
+  spec: FrontProbeSpec,
+  arm: FrontArm,
+  repeat: number,
+  error: string,
+  wallMs: number,
+  workspaceFiles: string[],
+): FrontRun {
+  return {
+    probeId: spec.id,
+    arm,
+    repeat,
+    taskKind: "fix",
+    criteria: 0,
+    executable: 0,
+    methods: {},
+    commands: [],
+    commandsRunnable: false,
+    stepCount: 0,
+    everyStepPredicted: false,
+    stepOneRunnable: false,
+    gaps: [],
+    frameMs: null,
+    planMs: null,
+    promptTokens: 0,
+    completionTokens: 0,
+    wallMs,
+    checks: {},
+    passed: false,
+    criteriaDetail: [],
+    steps: [],
+    request: spec.request,
+    workspaceFiles,
+    error,
+  };
 }
 
 async function main(): Promise<void> {
@@ -401,11 +484,29 @@ async function main(): Promise<void> {
   for (const entry of entries) {
     for (let repeat = 1; repeat <= options.repeats; repeat += 1) {
       checkFreeRam(options.minFreeRamGb);
+      const startedAt = Date.now();
       try {
         collected.push(await runOne({ entry, arm: options.arm, repeat, options, config }));
       } catch (error) {
         console.error(`${entry.spec.id} ${options.arm} ${repeat}: ${error instanceof Error ? error.stack : String(error)}`);
         process.exitCode = 1;
+        const message = error instanceof Error ? error.message : String(error);
+        let workspaceFiles: string[] = [];
+        try {
+          workspaceFiles = [...(await readTextWorkspace(sourceWorkspace(entry.spec, entry.dir))).keys()].sort();
+        } catch {
+          workspaceFiles = [];
+        }
+        const run = errorFrontRun(entry.spec, options.arm, repeat, message, Date.now() - startedAt, workspaceFiles);
+        try {
+          await writeFile(
+            path.join(options.out, `${entry.spec.id}-${options.arm}-${repeat}.json`),
+            `${JSON.stringify(run, null, 2)}\n`,
+          );
+        } catch {
+          // The original failure above is already reported and recorded in the review.
+        }
+        collected.push({ spec: entry.spec, run });
       }
     }
   }

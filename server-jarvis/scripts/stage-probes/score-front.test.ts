@@ -41,14 +41,19 @@ function frontRun(overrides: Partial<Omit<FrontRun, "checks" | "passed">> = {}):
 test("passed requires an executable criterion, predicted steps and every expect check", () => {
   const spec = frontSpec({ minCriteria: 2, methodsInclude: ["command"] });
   expect(scoreFrontRun(spec, frontRun()).passed).toBe(true);
-  expect(scoreFrontRun(spec, frontRun()).checks).toEqual({ minCriteria: true, methodsInclude: true });
+  expect(scoreFrontRun(spec, frontRun()).checks).toEqual({
+    minCriteria: true,
+    methodsInclude: true,
+    commandsRunnable: true,
+    stepOneRunnable: true,
+  });
 
   // No executable criterion fails even when every expect check holds.
   const noExecutable = scoreFrontRun(
     frontSpec({ minCriteria: 1 }),
     frontRun({ executable: 0, methods: { judged_at_review: 2 } }),
   );
-  expect(noExecutable.checks).toEqual({ minCriteria: true });
+  expect(noExecutable.checks).toEqual({ minCriteria: true, commandsRunnable: true, stepOneRunnable: true });
   expect(noExecutable.passed).toBe(false);
 
   // A step without a prediction fails even when every expect check holds.
@@ -72,6 +77,78 @@ test("commandIncludes matches a substring of a joined argv", () => {
   const missing = scoreFrontRun(frontSpec({ commandIncludes: ["pytest"] }), run);
   expect(missing.checks.commandIncludes).toBe(false);
   expect(missing.passed).toBe(false);
+
+  // The same final contract commands are matched in the baseline arm.
+  const baseline = frontRun({ arm: "baseline", commands: ["bun test src/foo.test.ts"] });
+  expect(scoreFrontRun(frontSpec({ commandIncludes: ["bun test"] }), baseline).checks.commandIncludes).toBe(true);
+});
+
+test("a baseline run with a good contract passes without any steps", () => {
+  const spec = frontSpec({
+    minCriteria: 1,
+    methodsInclude: ["command"],
+    stepOneObservation: "file",
+    maxSteps: 3,
+  });
+  const run = scoreFrontRun(spec, frontRun({
+    arm: "baseline",
+    steps: [],
+    stepCount: 0,
+    everyStepPredicted: false,
+    stepOneRunnable: false,
+  }));
+  expect(run.passed).toBe(true);
+  expect(run.checks).toEqual({ minCriteria: true, methodsInclude: true, commandsRunnable: true });
+});
+
+test("a baseline run with no executable criterion fails", () => {
+  const run = scoreFrontRun(
+    frontSpec({ minCriteria: 1 }),
+    frontRun({
+      arm: "baseline",
+      executable: 0,
+      methods: { judged_at_review: 2 },
+      steps: [],
+      stepCount: 0,
+      everyStepPredicted: false,
+      stepOneRunnable: false,
+    }),
+  );
+  expect(run.checks.minCriteria).toBe(true);
+  expect(run.passed).toBe(false);
+});
+
+test("commandsRunnable gates both arms and stepOneRunnable gates only the front arm", () => {
+  const spec = frontSpec({ minCriteria: 1 });
+
+  const frontUnrunnable = scoreFrontRun(spec, frontRun({ commandsRunnable: false }));
+  expect(frontUnrunnable.checks.commandsRunnable).toBe(false);
+  expect(frontUnrunnable.passed).toBe(false);
+
+  const baselineUnrunnable = scoreFrontRun(spec, frontRun({
+    arm: "baseline",
+    commandsRunnable: false,
+    steps: [],
+    stepCount: 0,
+    everyStepPredicted: false,
+    stepOneRunnable: false,
+  }));
+  expect(baselineUnrunnable.checks.commandsRunnable).toBe(false);
+  expect(baselineUnrunnable.passed).toBe(false);
+
+  const frontStepOne = scoreFrontRun(spec, frontRun({ stepOneRunnable: false }));
+  expect(frontStepOne.checks.stepOneRunnable).toBe(false);
+  expect(frontStepOne.passed).toBe(false);
+
+  const baselineStepOne = scoreFrontRun(spec, frontRun({
+    arm: "baseline",
+    steps: [],
+    stepCount: 0,
+    everyStepPredicted: false,
+    stepOneRunnable: false,
+  }));
+  expect(baselineStepOne.checks).not.toHaveProperty("stepOneRunnable");
+  expect(baselineStepOne.passed).toBe(true);
 });
 
 test("stepOneObservation 'file' accepts file:<path>", () => {
@@ -113,6 +190,20 @@ test("summarizeFront reports pass rate, medians and spread per arm", () => {
   expect(summary.byArm.front?.medianFrameMs).toBe(200);
   expect(summary.byArm.front?.medianPlanMs).toBe(200);
   expect(summary.byArm.front?.medianPromptTokens).toBe(2_000);
-  // One probe: spread is the gap between the arms' pass rates (2/3 - 1/2).
-  expect(summary.spread).toBeCloseTo(1 / 6);
+  // Spread: per arm per probe, max minus min passed across repeats, averaged.
+  // Baseline repeats are pass/fail (1 - 0) and front repeats are pass/pass/fail
+  // (1 - 0), so the averaged spread is 1.
+  expect(summary.spread).toBe(1);
+  // Arm gap: the gap between the arms' pass rates (2/3 - 1/2).
+  expect(summary.armGap).toBeCloseTo(1 / 6);
+
+  const consistent: FrontRun[] = [
+    completed({ arm: "baseline", repeat: 1, passed: true, frameMs: null, planMs: null, promptTokens: 0 }),
+    completed({ arm: "baseline", repeat: 2, passed: true, frameMs: null, planMs: null, promptTokens: 0 }),
+    completed({ arm: "front", repeat: 1, passed: true, frameMs: 100, planMs: 100, promptTokens: 10 }),
+    completed({ arm: "front", repeat: 2, passed: true, frameMs: 100, planMs: 100, promptTokens: 10 }),
+  ];
+  const consistentSummary = summarizeFront(consistent);
+  expect(consistentSummary.spread).toBe(0);
+  expect(consistentSummary.armGap).toBe(0);
 });

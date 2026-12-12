@@ -359,8 +359,8 @@ async function runOne(input: {
     countRequest();
     if (options.fakeModel) {
       const schemaName = structuredSchemaName(init);
-      if (schemaName === "stage_frame") return fakeReply(fakeStageFrameDraft());
-      if (schemaName === "stage_plan") return fakeReply(fakeStagePlanDraft());
+      if (flags.frontStages && schemaName === "stage_frame") return fakeReply(fakeStageFrameDraft());
+      if (flags.frontStages && schemaName === "stage_plan") return fakeReply(fakeStagePlanDraft());
       return fakeReply(isReviewRequest(init)
         ? { decision: "continue", next: "Recheck the report against the request.", why: "The gate was refused." }
         : { choice: "request_complete" });
@@ -489,6 +489,15 @@ async function runOne(input: {
       const request = { ...grantRequest(workspace, commands), call_id: `session-grant:${workId}` };
       const approved = await requestApproval(request);
       grantPreaccepted = approved;
+      // Probe policy, recorded up front like the grant: a
+      // session_grant_addendum is pre-accepted in every stage arm, whether
+      // or not the arm drafts commands that need one.
+      await requestApproval({
+        call_id: `session-grant-addendum:${workId}`,
+        name: "session_grant_addendum",
+        arguments: { workspace, commands: commands.map((command) => command.label) },
+        policy_source: "session_grant",
+      });
       ledger = {
         ...ledger,
         grant: approved ? {

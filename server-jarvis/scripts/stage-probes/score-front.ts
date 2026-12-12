@@ -32,6 +32,10 @@ export interface FrontRun {
   factsLine?: string;
   /** The probe request, kept with the run for the contract review. */
   request?: string;
+  /** Workspace file paths (paths only) for the contract review file tree. */
+  workspaceFiles?: string[];
+  /** Failure message when the run errored before producing a contract. */
+  error?: string;
 }
 
 type FrontRunInput = Omit<FrontRun, "checks" | "passed">;
@@ -47,22 +51,22 @@ function observationKind(observation: string | undefined): "command" | "browser_
 
 function stepOneObservationOf(run: FrontRunInput): string | undefined {
   if (typeof run.stepOneObservation === "string" && run.stepOneObservation.trim()) return run.stepOneObservation;
-  const record = run as unknown as Record<string, unknown>;
-  for (const key of ["step1Observation", "firstStepObservation"]) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim()) return value;
-  }
   const first = run.steps?.[0]?.observation;
   return typeof first === "string" && first.trim() ? first : undefined;
 }
 
 /**
  * Fill `checks` for each `expect` key present on the spec. A run passes
- * only when every check holds, at least one criterion is executable, and
- * every step carries a prediction.
+ * only when every check holds and at least one criterion is executable.
+ * The baseline arm plans no steps, so the step-based expectations
+ * (`stepOneObservation`, `maxSteps`, the every-step-predicted rule and
+ * `stepOneRunnable`) never apply to it: it passes on contract-only
+ * checks. `commandsRunnable` gates both arms and `commandIncludes`
+ * matches the final contract commands (`run.commands`) in both arms.
  */
 export function scoreFrontRun(spec: FrontProbeSpec, run: FrontRunInput): FrontRun {
   const expect = spec.expect ?? {};
+  const isBaseline = run.arm === "baseline";
   const checks: Record<string, boolean> = {};
 
   if (expect.minCriteria !== undefined) {
@@ -72,19 +76,24 @@ export function scoreFrontRun(spec: FrontProbeSpec, run: FrontRunInput): FrontRu
     checks.methodsInclude = expect.methodsInclude.every((method) => (run.methods[method] ?? 0) >= 1);
   }
   if (expect.commandIncludes !== undefined) {
-    // Each entry in `run.commands` is one joined argv (`argv.join(" ")`).
+    // Each entry in `run.commands` is one joined argv (`argv.join(" ")`):
+    // the arm's final contract commands in both arms.
     checks.commandIncludes = expect.commandIncludes.every((needle) =>
       run.commands.some((command) => command.includes(needle)));
   }
-  if (expect.stepOneObservation !== undefined) {
+  if (!isBaseline && expect.stepOneObservation !== undefined) {
     checks.stepOneObservation = observationKind(stepOneObservationOf(run)) === expect.stepOneObservation;
   }
-  if (expect.maxSteps !== undefined) {
+  if (!isBaseline && expect.maxSteps !== undefined) {
     checks.maxSteps = run.stepCount <= expect.maxSteps;
+  }
+  checks.commandsRunnable = run.commandsRunnable;
+  if (!isBaseline) {
+    checks.stepOneRunnable = run.stepOneRunnable;
   }
 
   const passed = run.executable >= 1
-    && run.everyStepPredicted
+    && (isBaseline || run.everyStepPredicted)
     && Object.values(checks).every(Boolean);
   return { ...run, checks, passed };
 }
@@ -114,12 +123,15 @@ export interface FrontArmSummary {
 export interface FrontSummary {
   byArm: Record<string, FrontArmSummary>;
   spread: number;
+  armGap: number;
 }
 
 /**
- * Per-arm pass rates and medians, plus the repeat spread: for each probe,
- * the gap between its arms' pass rates (each averaged over that probe's
- * repeats in the arm), averaged over probes that ran in more than one arm.
+ * Per-arm pass rates and medians, plus two spreads. `spread` is the repeat
+ * spread: per arm per probe, max minus min pass (1/0) across the repeats,
+ * averaged over probe/arm groups. `armGap` is the between-arm gap: per
+ * probe that ran in more than one arm, max minus min arm pass rate (each
+ * averaged over that probe's repeats in the arm), averaged over probes.
  */
 export function summarizeFront(runs: FrontRun[]): FrontSummary {
   const byArmRuns = new Map<string, FrontRun[]>();
@@ -152,13 +164,22 @@ export function summarizeFront(runs: FrontRun[]): FrontSummary {
     arms.set(run.arm, group);
   }
   const gaps: number[] = [];
+  const repeatSpreads: number[] = [];
   for (const arms of probeArms.values()) {
+    for (const group of arms.values()) {
+      if (group.length === 0) continue;
+      const outcomes = group.map((run) => (run.passed ? 1 : 0));
+      repeatSpreads.push(Math.max(...outcomes) - Math.min(...outcomes));
+    }
     if (arms.size < 2) continue;
     const rates = [...arms.values()].map((group) =>
       group.length === 0 ? 0 : group.filter((run) => run.passed).length / group.length);
     gaps.push(Math.max(...rates) - Math.min(...rates));
   }
-  const spread = gaps.length === 0 ? 0 : gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length;
+  const armGap = gaps.length === 0 ? 0 : gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length;
+  const spread = repeatSpreads.length === 0
+    ? 0
+    : repeatSpreads.reduce((sum, value) => sum + value, 0) / repeatSpreads.length;
 
-  return { byArm, spread };
+  return { byArm, spread, armGap };
 }

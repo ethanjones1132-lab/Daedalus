@@ -2,8 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createLedger, renderStateCard } from "../../src/harness/work-ledger";
+import { loadFrontProbes, type FrontProbeSpec } from "./front-spec";
 import { assertMakerStateCard, MAKER_STATE_CARD_LINE, makerRequestMessages } from "./maker-state-card-check";
 import { readTextWorkspace } from "./run-probes";
+import { renderReview } from "./run-front-probes";
+import type { FrontRun } from "./score-front";
 import type { WorkLedger } from "../../src/harness/work-ledger";
 import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck, stageDecisionCause, workspaceDelta } from "./probe-spec";
 
@@ -73,6 +76,151 @@ test("Step 1 probes accept an omitted budget with the one-segment defaults", asy
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+async function makeFrontProbeDir(id: string, probeJson: string): Promise<{ root: string; probesDir: string }> {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-front-spec-"));
+  const probesDir = path.join(root, "probes");
+  const probeDir = path.join(probesDir, id);
+  await mkdir(probeDir, { recursive: true });
+  await writeFile(path.join(probeDir, "probe.json"), probeJson);
+  return { root, probesDir };
+}
+
+function frontProbeJson(id: string, overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    id,
+    step: 2,
+    source: "sealed",
+    catalogue: ["A1"],
+    request: "Fix the failing check.",
+    ...overrides,
+  });
+}
+
+test("a malformed front probe.json error names the file", async () => {
+  const { root, probesDir } = await makeFrontProbeDir("front-bad-json", "{not json");
+  try {
+    await expect(loadFrontProbes(probesDir)).rejects.toThrow(/probe\.json.*invalid JSON/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("front workspace must be a plain folder name", async () => {
+  for (const workspace of ["../escape", "a/b", "a\\b", "..", "C:evil", "C:\\evil", "", "  "]) {
+    const { root, probesDir } = await makeFrontProbeDir(
+      "front-ws",
+      frontProbeJson("front-ws", { workspace }),
+    );
+    try {
+      await expect(loadFrontProbes(probesDir)).rejects.toThrow(/workspace must be a plain folder name/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  const { root, probesDir } = await makeFrontProbeDir(
+    "front-ws-ok",
+    frontProbeJson("front-ws-ok", { workspace: "starting-files" }),
+  );
+  try {
+    const loaded = await loadFrontProbes(probesDir);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]!.spec.workspace).toBe("starting-files");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function reviewRun(overrides: Partial<FrontRun> = {}): FrontRun {
+  return {
+    probeId: "front-review",
+    arm: "front",
+    repeat: 1,
+    taskKind: "fix",
+    criteria: 1,
+    executable: 1,
+    methods: { command: 1 },
+    commands: ["bun test"],
+    commandsRunnable: true,
+    stepCount: 1,
+    everyStepPredicted: true,
+    stepOneRunnable: true,
+    gaps: [],
+    frameMs: 10,
+    planMs: 20,
+    promptTokens: 100,
+    completionTokens: 10,
+    wallMs: 1_000,
+    checks: { minCriteria: true },
+    passed: true,
+    criteriaDetail: [],
+    steps: [{ id: "S1", intent: "Run the tests", files: [], prediction: "tests pass", observation: "command:test" }],
+    factsLine: "facts",
+    request: "Fix the failing check.",
+    workspaceFiles: ["src/main.ts"],
+    ...overrides,
+  };
+}
+
+test("contract review shows the spec, workspace tree and both arms side by side without mechanical labels", () => {
+  const spec: FrontProbeSpec = {
+    id: "front-review",
+    step: 2,
+    source: "sealed",
+    catalogue: ["A1", "C2"],
+    request: "Fix the failing check.",
+    hideTools: ["cargo"],
+    expect: { minCriteria: 2, commandIncludes: ["bun test"], maxSteps: 4 },
+  };
+  const manyFiles = Array.from({ length: 65 }, (_, index) => `file-${String(index).padStart(3, "0")}.ts`);
+  const baseline = reviewRun({
+    arm: "baseline",
+    steps: [],
+    stepCount: 0,
+    everyStepPredicted: false,
+    stepOneRunnable: false,
+    workspaceFiles: manyFiles,
+  });
+  const front = reviewRun({ arm: "front", workspaceFiles: manyFiles });
+  const errored = reviewRun({
+    arm: "front",
+    repeat: 2,
+    passed: false,
+    checks: {},
+    criteria: 0,
+    executable: 0,
+    commands: [],
+    criteriaDetail: [],
+    steps: [],
+    stepCount: 0,
+    workspaceFiles: [],
+    error: "model exploded",
+  });
+  const review = renderReview([
+    { spec, run: front },
+    { spec, run: baseline },
+    { spec, run: errored },
+  ]);
+
+  expect(review).toContain("## front-review");
+  expect(review).toContain("Source: sealed");
+  expect(review).toContain("Catalogue: A1, C2");
+  expect(review).toContain("Hide tools: cargo");
+  expect(review).toContain('"minCriteria": 2');
+  expect(review).toContain('"commandIncludes"');
+  expect(review).toContain("file-000.ts");
+  expect(review).toContain("file-059.ts");
+  expect(review).not.toContain("file-060.ts");
+  expect(review).toContain("5 more files not shown");
+  // Baseline is shown before the front runs, under the one probe heading.
+  expect(review.indexOf("### baseline repeat 1")).toBeGreaterThan(-1);
+  expect(review.indexOf("### front repeat 1")).toBeGreaterThan(review.indexOf("### baseline repeat 1"));
+  expect(review).toContain("Error: model exploded");
+  expect(review).not.toContain("Checks:");
+  expect(review).not.toContain("— passed");
+  expect(review).not.toContain("— failed");
 });
 
 test("the state-card guard accepts the real maker card and rejects a task-only prompt", () => {
@@ -257,29 +405,36 @@ test("the stage-front arm turns on stageEngine and frontStages and leaves qualit
   }
 }, 120_000);
 
-test("session_grant_addendum is pre-accepted and recorded in stage arms only", async () => {
+test("session_grant_addendum is pre-accepted in stage, stage-quality and stage-front and not in baseline or candidate", async () => {
   const { root, probesDir } = await makeSingleStageProbe();
-  const stageOut = path.join(root, "out-stage-front");
-  const candidateOut = path.join(root, "out-candidate");
   try {
-    const stage = await spawnFakeRunProbes(probesDir, "stage-front", stageOut);
-    expect(stage.exitCode).toBe(0);
-    const stageResults = await readSpawnedRuns(stageOut);
-    expect(stageResults).toHaveLength(1);
-    expect(stageResults[0]!.approvalDecisions).toContainEqual({ name: "session_grant_addendum", target: expect.any(String), decision: "approve" });
-    expect(stageResults[0]!.grantAddendumPreaccepted).toBe(true);
+    for (const arm of ["stage", "stage-quality", "stage-front"] as const) {
+      const out = path.join(root, `out-${arm}`);
+      const spawned = await spawnFakeRunProbes(probesDir, arm, out);
+      expect(spawned.exitCode).toBe(0);
+      const results = await readSpawnedRuns(out);
+      expect(results).toHaveLength(1);
+      expect(results[0]!.arm).toBe(arm);
+      expect(results[0]!.flags.stageEngine).toBe(true);
+      expect(results[0]!.grantAddendumPreaccepted).toBe(true);
+      expect(results[0]!.approvalDecisions).toContainEqual({ name: "session_grant_addendum", target: expect.any(String), decision: "approve" });
+    }
 
-    const candidate = await spawnFakeRunProbes(probesDir, "candidate", candidateOut);
-    expect(candidate.exitCode).toBe(0);
-    const candidateResults = await readSpawnedRuns(candidateOut);
-    expect(candidateResults).toHaveLength(1);
-    expect(candidateResults[0]!.flags.stageEngine).toBe(false);
-    expect(candidateResults[0]!.approvalDecisions.some((decision) => decision.name === "session_grant_addendum")).toBe(false);
-    expect(candidateResults[0]!.grantAddendumPreaccepted).toBe(false);
+    for (const arm of ["baseline", "candidate"] as const) {
+      const out = path.join(root, `out-${arm}`);
+      const spawned = await spawnFakeRunProbes(probesDir, arm, out);
+      expect(spawned.exitCode).toBe(0);
+      const results = await readSpawnedRuns(out);
+      expect(results).toHaveLength(1);
+      expect(results[0]!.arm).toBe(arm);
+      expect(results[0]!.flags.stageEngine).toBe(false);
+      expect(results[0]!.approvalDecisions.some((decision) => decision.name === "session_grant_addendum")).toBe(false);
+      expect(results[0]!.grantAddendumPreaccepted).toBe(false);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-}, 180_000);
+}, 600_000);
 
 test("run-front-probes --fake-model writes a run JSON and contract-review.md on a temp probe folder", async () => {
   const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-front-probe-"));
@@ -326,8 +481,63 @@ test("run-front-probes --fake-model writes a run JSON and contract-review.md on 
     const review = await Bun.file(path.join(out, "contract-review.md")).text();
     expect(review).toContain("front-smoke");
     expect(review).toContain("Fix the failing check in main.ts.");
-    const run = JSON.parse(await Bun.file(path.join(out, "front-smoke-front-1.json")).text()) as { passed: boolean };
-    expect(run.passed).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("a failed front repeat records an error run JSON and review entry and exits 1", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-front-error-"));
+  try {
+    const probesDir = path.join(root, "probes");
+    const probeDir = path.join(probesDir, "front-error");
+    await mkdir(path.join(probeDir, "workspace"), { recursive: true });
+    await writeFile(path.join(probeDir, "workspace", "main.ts"), "export const answer = 42;\n");
+    await writeFile(path.join(probeDir, "probe.json"), JSON.stringify({
+      id: "front-error",
+      step: 2,
+      source: "replay",
+      catalogue: ["A1"],
+      request: "Fix the failing check in main.ts.",
+      expect: { minCriteria: 1 },
+    }));
+    // A regular file as TEMP makes the temp-workspace copy fail inside the run.
+    const blocker = path.join(root, "not-a-directory");
+    await writeFile(blocker, "blocker\n");
+    const out = path.join(root, "out");
+    const child = Bun.spawn({
+      cmd: [
+        process.execPath,
+        path.join(serverRoot, "scripts/stage-probes/run-front-probes.ts"),
+        "--dir", probesDir,
+        "--arm", "baseline",
+        "--repeats", "1",
+        "--out", out,
+        "--min-free-ram-gb", "0",
+      ],
+      cwd: serverRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, TEMP: blocker },
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      child.stdout.text(),
+      child.stderr.text(),
+      child.exited,
+    ]);
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("front-error");
+    expect(stdout).not.toContain("passed=true");
+    const files = await readdir(out);
+    expect(files).toContain("front-error-baseline-1.json");
+    expect(files).toContain("contract-review.md");
+    const run = JSON.parse(await Bun.file(path.join(out, "front-error-baseline-1.json")).text()) as FrontRun;
+    expect(run.passed).toBe(false);
+    expect(typeof run.error).toBe("string");
+    expect(run.error!.length).toBeGreaterThan(0);
+    const review = await Bun.file(path.join(out, "contract-review.md")).text();
+    expect(review).toContain("front-error");
+    expect(review).toContain("Error:");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

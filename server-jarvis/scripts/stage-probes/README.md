@@ -36,10 +36,11 @@ turns both on. For Step 1, the `candidate` arm is the Phase 0 reference;
 `--arm stage` adds `stageEngine`, and `--arm stage-quality` additionally enables
 `qualityCore`. For Step 2, `--arm stage-front` is `stageEngine` plus
 `frontStages` with `qualityCore` off. Stage arms pre-accept the
-`session_grant` request and record that decision; the stage-front arm also
-pre-accepts `session_grant_addendum` (recorded as
-`grantAddendumPreaccepted`) and the fake model answers the `stage_frame`
-and `stage_plan` structured turns with fixed valid drafts. A probe without
+`session_grant` request and record that decision; stage arms also
+pre-accept `session_grant_addendum` (recorded as
+`grantAddendumPreaccepted`), and the fake model answers the `stage_frame`
+and `stage_plan` structured turns with fixed valid drafts only for the
+`stage-front` arm. A probe without
 a budget uses 40 requests and 900,000 ms. Before every
 run the runner compares available RAM with
 `--min-free-ram-gb` (default 4) and exits with code 2 below the floor. Each
@@ -97,9 +98,14 @@ Arm table:
 
 The front runner writes `<out>/<probe>-<arm>-<n>.json` (a scored
 `FrontRun` from `score-front.ts`) and `<out>/contract-review.md` listing,
-per run, the request, criteria with methods, commands, facts line and
-steps for a frontier reviewer. `--fake-model` answers Frame and Plan with
-fixed valid JSON so the runner can be smoke-tested without the GPU.
+per probe, the source, catalogue, `expect` block, `hideTools` and
+workspace file paths, then the baseline and front runs side by side (the
+request, criteria with methods, final contract commands, facts line and
+steps) for a frontier reviewer; pass/check labels stay in the JSON. A
+repeat that errors still writes its run JSON (`passed: false`, an `error`
+string) and a review entry, and the runner exits 1. `--fake-model`
+answers Frame and Plan with fixed valid JSON so the runner can be
+smoke-tested without the GPU.
 
 ## Independent check
 

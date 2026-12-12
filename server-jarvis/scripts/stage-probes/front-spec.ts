@@ -43,7 +43,12 @@ export async function loadFrontProbes(dir: string): Promise<Array<{ spec: FrontP
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
     }
-    const spec = JSON.parse(raw) as FrontProbeSpec;
+    let spec: FrontProbeSpec;
+    try {
+      spec = JSON.parse(raw) as FrontProbeSpec;
+    } catch (error) {
+      throw new Error(`${file}: invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
     if (spec.id !== name) throw new Error(`${file}: id must match the folder name`);
     if (spec.step !== 2 || !["replay", "sealed"].includes(spec.source)) {
       throw new Error(`${file}: step must be 2 and source replay or sealed`);
@@ -57,8 +62,15 @@ export async function loadFrontProbes(dir: string): Promise<Array<{ spec: FrontP
     if (!spec.expect || typeof spec.expect !== "object" || Array.isArray(spec.expect)) {
       throw new Error(`${file}: expect must be an object`);
     }
-    if (spec.workspace !== undefined && (typeof spec.workspace !== "string" || !spec.workspace.trim())) {
-      throw new Error(`${file}: workspace must be a non-empty folder name when given`);
+    if (spec.workspace !== undefined
+      && (typeof spec.workspace !== "string"
+        || !spec.workspace.trim()
+        || spec.workspace.includes("/")
+        || spec.workspace.includes("\\")
+        || spec.workspace.includes("..")
+        || /^[a-zA-Z]:/.test(spec.workspace)
+        || path.isAbsolute(spec.workspace))) {
+      throw new Error(`${file}: workspace must be a plain folder name when given`);
     }
     if (spec.hideTools !== undefined
       && (!Array.isArray(spec.hideTools) || !spec.hideTools.every((tool) => HIDE_TOOLS.has(tool)))) {
