@@ -333,6 +333,16 @@ export function compactLedger(ledger: WorkLedger): WorkLedger {
       })),
     } : {}),
     ...(ledger.decisions ? { decisions: ledger.decisions.slice(-DECISION_CAP).map((decision) => ({ ...decision })) } : {}),
+    ...(ledger.facts ? {
+      facts: {
+        ...ledger.facts,
+        files: ledger.facts.files.map((file) => ({ ...file, outline: [...file.outline] })),
+        toolchain: ledger.facts.toolchain.map((tool) => ({ ...tool })),
+        commandChecks: ledger.facts.commandChecks.map((check) => ({ ...check })),
+      },
+    } : {}),
+    ...(ledger.steps ? { steps: ledger.steps.map((step) => ({ ...step, files: [...step.files] })) } : {}),
+    ...(ledger.extras ? { extras: [...ledger.extras] } : {}),
     ...(ledger.grant !== undefined
       ? { grant: ledger.grant ? { ...ledger.grant, commandIds: [...ledger.grant.commandIds] } : null }
       : {}),

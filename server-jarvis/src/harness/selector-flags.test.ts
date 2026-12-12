@@ -9,6 +9,11 @@ test("quickFixes and midWorkChecks are off by default", () => {
   expect(flags.qualityCore).toBe(false);
 });
 
+test("frontStages defaults to false and resolves from a partial", () => {
+  expect(resolveSelectorFlags({}).frontStages).toBe(false);
+  expect(resolveSelectorFlags({ frontStages: true }).frontStages).toBe(true);
+});
+
 test("enabling quickFixes keeps every other default", () => {
   const defaults = resolveSelectorFlags();
   expect(resolveSelectorFlags({ quickFixes: true })).toEqual({

@@ -22,7 +22,7 @@ function cloneRecord(record: ExperimentRecord): ExperimentRecord {
   };
 }
 
-function filePresentUnder(workspace: string, filePath: string): boolean {
+export function filePresentUnder(workspace: string, filePath: string): boolean {
   try {
     const root = realpathSync(workspace);
     const target = realpathSync(path.resolve(root, filePath));

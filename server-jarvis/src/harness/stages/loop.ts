@@ -12,7 +12,7 @@ export interface StageLoopInput {
   contentHash: () => Promise<string>; gaps: readonly string[];
   runAttachment(harnessId: "planner" | "worker", brief: string): Promise<AttachmentEvidence>;
   review(card: string, standards: string): Promise<{ action: "deliver" | "continue" | "stop_blocked"; next?: string; needsUser?: string } | undefined>;
-  trace(stage: StageName, inputRefs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number }): void;
+  trace(stage: StageName, inputRefs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number; durationMs?: number }): void;
   planAtStart: boolean;
   qualityCore: boolean;
   /** Put at the head of the first worker brief only (the baseline check the app ran before the worker). */
@@ -48,7 +48,7 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
     const live = input.liveDeadlineAt?.();
     return typeof live === "number" && Number.isFinite(live) ? live : input.deadlineAt;
   };
-  const trace = (stage: StageName, refs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number }) =>
+  const trace = (stage: StageName, refs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number; durationMs?: number }) =>
     input.trace(stage, refs, output, usage);
   const finish = async (outcome: "done" | "partial", cause: string | null, final: boolean, code?: string): Promise<SelectorLoopResult> => {
     if (!currentHash) currentHash = await input.contentHash();

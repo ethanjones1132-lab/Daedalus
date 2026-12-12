@@ -10,6 +10,7 @@ export interface SelectorTrialFlags {
   midWorkChecks: boolean;
   stageEngine: boolean;
   qualityCore: boolean;
+  frontStages: boolean;
 }
 
 export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
@@ -23,6 +24,7 @@ export const DEFAULT_SELECTOR_TRIAL_FLAGS: SelectorTrialFlags = {
   midWorkChecks: false,
   stageEngine: false,
   qualityCore: false,
+  frontStages: false,
 };
 
 export function resolveSelectorFlags(flags?: Partial<SelectorTrialFlags>): SelectorTrialFlags {

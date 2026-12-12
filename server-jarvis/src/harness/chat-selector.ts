@@ -24,7 +24,7 @@ import { createEditLinesTool } from "./stages/edit-lines-tool";
 import { addRecord, criterionStatus, recordDecision, remapSeenAfterEdit, toStageLedger } from "./stages/ledger";
 import { runStageLoop } from "./stages/loop";
 import { classifyTaskKind, isFeatureRequest, meaningfulFileCount } from "./stages/task-kind";
-import { recordStageTrace } from "./stages/traces";
+import { recordStageTrace, stageTraceStartedAt } from "./stages/traces";
 import { workspaceContentHash } from "./stages/workspace-hash";
 import { seenRangesCover } from "./stages/seen-ranges";
 import { STAGE_BROWSER_MAX_MS } from "./selector-browser-runtime";
@@ -225,10 +225,10 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
     if (ledger.requirements.length === 0) await updateLedgerRequirements(undefined);
     if (stageEngine) {
       const contentHash = () => workspaceContentHash(input.workspace);
-      const trace = (stage: StageName, inputRefs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number }) => {
+      const trace = (stage: StageName, inputRefs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number; durationMs?: number }) => {
         const endedAt = Date.now();
         recordStageTrace({ sessionId: input.sessionId ?? "selector", workId: ledger.workId, workspace: input.workspace,
-          stage, startedAt: endedAt, endedAt, inputRefs, output, model: input.model,
+          stage, startedAt: stageTraceStartedAt(endedAt, usage), endedAt, inputRefs, output, model: input.model,
           promptTokens: usage?.promptTokens ?? null, completionTokens: usage?.completionTokens ?? null },
         input.handoff?.dbPath ?? serverStateDbPath());
       };

@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createLedger, recordRead, type WorkLedger } from "../work-ledger";
+import { loadLedger, saveLedger } from "../selector-checkpoints";
+import { cloneLedger, createLedger, recordRead, type WorkLedger } from "../work-ledger";
 import {
   addRecord,
   criterionStatus,
@@ -13,7 +14,7 @@ import {
   setStage,
   toStageLedger,
 } from "./ledger";
-import type { Criterion, DecisionEntry, ExperimentRecord, RecordDraft } from "./types";
+import type { Criterion, DecisionEntry, ExperimentRecord, FactSheet, PlanStep, RecordDraft } from "./types";
 
 function baseLedger(workspace = "C:/repo"): WorkLedger {
   return createLedger({ workId: "work-1", sessionId: "session-1", objective: "Ship the parser", workspace });
@@ -177,6 +178,58 @@ test("setStage records the active stage without downgrading the ledger", () => {
   expect(next.stage).toBe("experiment");
   expect(next.version).toBe(3);
   expect(staged.stage).toBeUndefined();
+});
+
+test("facts, steps and extras survive a ledger clone and a checkpoint save and load", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jarvis-stage-front-fields-"));
+  const dbPath = join(dir, "state.db");
+  const facts: FactSheet = {
+    contentHash: "hash-1",
+    files: [{ path: "src/a.ts", bytes: 42, sha8: "abcd1234", outline: ["export const a = 1"] }],
+    filesOmitted: 2,
+    toolchain: [
+      { tool: "bun", available: true, version: "1.3.12" },
+      { tool: "cargo", available: false, version: null },
+    ],
+    commandChecks: [{ commandId: "test", runnable: true, reason: null }],
+  };
+  const steps: PlanStep[] = [{
+    id: "S1",
+    intent: "Create the parser entry point",
+    files: ["src/a.ts"],
+    prediction: "src/a.ts exists and exports the parser",
+    observation: "command:test",
+  }];
+  const extras = ["Add usage docs"];
+  const ledger: WorkLedger = { ...baseLedger(), version: 3, engine: "stage", facts, steps, extras };
+
+  const clone = cloneLedger(ledger);
+  expect(clone.facts).toEqual(facts);
+  expect(clone.steps).toEqual(steps);
+  expect(clone.extras).toEqual(extras);
+
+  saveLedger(ledger, dbPath);
+  const loaded = loadLedger(ledger.workId, dbPath);
+  expect(loaded?.facts).toEqual(facts);
+  expect(loaded?.steps).toEqual(steps);
+  expect(loaded?.extras).toEqual(extras);
+
+  clone.steps![0]!.files.push("src/mutated.ts");
+  expect(ledger.steps![0]!.files).toEqual(["src/a.ts"]);
+  expect(steps[0]!.files).toEqual(["src/a.ts"]);
+});
+
+test("a version-2 ledger loads with the new fields undefined", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jarvis-stage-front-v2-"));
+  const dbPath = join(dir, "state.db");
+  const legacy = baseLedger();
+  expect(legacy.version).toBe(2);
+  saveLedger(legacy, dbPath);
+  const loaded = loadLedger(legacy.workId, dbPath);
+  expect(loaded?.version).toBe(2);
+  expect(loaded?.facts).toBeUndefined();
+  expect(loaded?.steps).toBeUndefined();
+  expect(loaded?.extras).toBeUndefined();
 });
 
 test("remapSeenAfterEdit shifts unedited ranges, drops overlapping ranges and adds shown ranges", () => {

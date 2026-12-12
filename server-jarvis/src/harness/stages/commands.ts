@@ -10,8 +10,8 @@ import type { TaskContract } from "../selector-contract";
 import type { ContractCommand, Criterion } from "./types";
 
 /** Bun cannot launch the Windows `py` Store alias, so use the real executable. */
-const PY = process.platform === "win32" ? "python" : "python3";
-const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", "build", "__pycache__", ".venv", ".jarvis"]);
+export const PY: string = process.platform === "win32" ? "python" : "python3";
+export const IGNORED_DIRS: ReadonlySet<string> = new Set(["node_modules", ".git", "dist", "build", "__pycache__", ".venv", ".jarvis"]);
 const TEST_FILE = /\.test\.(?:ts|tsx|js|mjs|mts)$/i;
 const PYTHON_TEST_FILE = /^test_.*\.py$/i;
 

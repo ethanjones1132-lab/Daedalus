@@ -14,7 +14,42 @@ export interface Criterion {
   id: string;
   text: string;
   method: ObservationMethod;
-  source: "derived" | "command";
+  source: "derived" | "command" | "frame";
+}
+
+export interface FactFile {
+  path: string;
+  bytes: number;
+  sha8: string;
+  outline: string[];
+}
+
+export interface ToolFact {
+  tool: "bun" | "node" | "python" | "cargo";
+  available: boolean;
+  version: string | null;
+}
+
+export interface CommandCheck {
+  commandId: string;
+  runnable: boolean;
+  reason: string | null;
+}
+
+export interface FactSheet {
+  contentHash: string;
+  files: FactFile[];
+  filesOmitted: number;
+  toolchain: ToolFact[];
+  commandChecks: CommandCheck[];
+}
+
+export interface PlanStep {
+  id: string;
+  intent: string;
+  files: string[];
+  prediction: string;
+  observation: string;
 }
 
 export interface ContractCommand {

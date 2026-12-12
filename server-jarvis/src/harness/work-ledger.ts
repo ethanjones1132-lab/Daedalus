@@ -3,7 +3,7 @@ import { applyReport, type Deliverable } from "./selector-gate";
 import type { ReceiptOutcome, RequirementState } from "./selector-contract";
 import type { HelperSummary } from "../code-mode/helper-types";
 import { outlineFile, type OutlineEntry } from "./file-outline";
-import type { ContractCommand, Criterion, DecisionEntry, ExperimentRecord, SessionGrant, StageName, TaskKind } from "./stages/types";
+import type { ContractCommand, Criterion, DecisionEntry, ExperimentRecord, FactSheet, PlanStep, SessionGrant, StageName, TaskKind } from "./stages/types";
 
 export interface SeenRange {
   from: number;
@@ -84,6 +84,9 @@ export interface WorkLedger {
   replans?: number;
   reviewSendBacks?: number;
   grant?: SessionGrant | null;
+  facts?: FactSheet;
+  steps?: PlanStep[];
+  extras?: string[];
   ambiguousClaims: number;
   segment: number;
   attachment: number;
@@ -124,7 +127,7 @@ export interface StateCardBudget {
 
 const STATE_CARD_CAPS = { maker: 10_000, selector: 6_000, review: 6_000 } as const;
 
-function cloneLedger(ledger: WorkLedger): WorkLedger {
+export function cloneLedger(ledger: WorkLedger): WorkLedger {
   return {
     ...ledger,
     requirements: ledger.requirements.map((item) => ({ ...item })),
@@ -152,6 +155,16 @@ function cloneLedger(ledger: WorkLedger): WorkLedger {
       })),
     } : {}),
     ...(ledger.decisions ? { decisions: ledger.decisions.map((decision) => ({ ...decision })) } : {}),
+    ...(ledger.facts ? {
+      facts: {
+        ...ledger.facts,
+        files: ledger.facts.files.map((file) => ({ ...file, outline: [...file.outline] })),
+        toolchain: ledger.facts.toolchain.map((tool) => ({ ...tool })),
+        commandChecks: ledger.facts.commandChecks.map((check) => ({ ...check })),
+      },
+    } : {}),
+    ...(ledger.steps ? { steps: ledger.steps.map((step) => ({ ...step, files: [...step.files] })) } : {}),
+    ...(ledger.extras ? { extras: [...ledger.extras] } : {}),
     ...(ledger.grant !== undefined
       ? { grant: ledger.grant ? { ...ledger.grant, commandIds: [...ledger.grant.commandIds] } : null }
       : {}),

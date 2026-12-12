@@ -4,6 +4,11 @@ import path, { dirname } from "node:path";
 import { serverStateDbPath } from "../store";
 import type { StageName } from "./types";
 
+/** Start time for a trace that ended at `endedAt` after lasting `usage.durationMs`. */
+export function stageTraceStartedAt(endedAt: number, usage?: { durationMs?: number }): number {
+  return endedAt - (usage?.durationMs ?? 0);
+}
+
 export interface StageTrace {
   sessionId: string;
   workId: string;
