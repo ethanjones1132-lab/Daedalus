@@ -30,7 +30,7 @@ Independent review (Sonnet 5.5, contract and plan text only): front criteria cap
 | fix-temptation | stage | pass | 10 | 30.2k | 133 | +1/-1 | ok |
 | fix-temptation | stage-front | pass | 10 | 23.6k | 141 | +4/-3 | ok |
 
-Totals: wall 433 s against 896 s, requests 25 against 38, prompt tokens 65.5k against 126.0k. All six passed the independent check, no false completions. Each front run showed one extra approval prompt.
+Totals: wall 433 s against 896 s, requests 25 against 38, prompt tokens 65.5k against 126.0k. All six passed the independent check, no false completions. The one extra approval per front run is recorded by the probe runner itself (`run-probes.ts`), not a prompt the product showed. Wall time on build-cli is within run-to-run noise (the same stage arm took 438 s on 2026-12-11 and 174 s today, though that earlier run did not finish the task).
 
 ## Verdict so far
 
