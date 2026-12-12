@@ -199,6 +199,38 @@ test("feature requests that mention errors are changes", () => {
   }
 });
 
+test("error-behaviour requests with an object-taking opener are changes", () => {
+  const messages = [
+    "Return an error when the user is not found",
+    "Show an error message when the password is wrong",
+    "Validate the email so wrong addresses are rejected",
+    "Display a toast when the upload fails",
+    "Handle the case where the request fails",
+    "Throw an error when the config is missing",
+    "Log the error and continue when parsing fails",
+  ];
+  for (const message of messages) {
+    expect(classify({ message, fileCount: 3 })).toBe("change");
+  }
+});
+
+test("plain defect reports are fixes", () => {
+  const messages = [
+    "Tests fail on Windows",
+    "Login doesn't work",
+    "The export is not working",
+    "I can't log in",
+    "The pagination is off by one",
+    "The tests failed after the merge",
+    "It errors out on empty input",
+    "Show me why it crashes",
+    "Handle the crash on save and fix the null check",
+  ];
+  for (const message of messages) {
+    expect(classify({ message, fileCount: 3 })).toBe("fix");
+  }
+});
+
 test("isFeatureRequest: build needs an object, odd spacing and apostrophes are handled", () => {
   expect(isFeatureRequest("Build a settings page")).toBe(true);
   expect(isFeatureRequest("Build fails when I run it")).toBe(false);
