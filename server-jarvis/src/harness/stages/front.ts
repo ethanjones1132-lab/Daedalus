@@ -475,7 +475,7 @@ export async function replanFront(input: {
   ask: FrontAsk;
   isCancelled: () => boolean;
   now?: () => number;
-}): Promise<{ steps: PlanStep[]; extras: string[]; traces: FrontTraceRow[] }> {
+}): Promise<{ steps: PlanStep[]; extras: string[]; accepted: boolean; traces: FrontTraceRow[] }> {
   const now = input.now ?? Date.now;
   const quality = input.qualityCore ? qualityFor("planner", input.kind).text : "";
   const plan = await runPlanAttempts({
@@ -491,5 +491,5 @@ export async function replanFront(input: {
     isCancelled: input.isCancelled,
     now,
   });
-  return { steps: plan.steps, extras: plan.extras, traces: [planTraceRow(plan)] };
+  return { steps: plan.steps, extras: plan.extras, accepted: plan.accepted, traces: [planTraceRow(plan)] };
 }

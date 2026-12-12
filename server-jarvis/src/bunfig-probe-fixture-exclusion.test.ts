@@ -36,6 +36,7 @@ test("bun test skips probe replay workspaces but keeps the probe kit tests", asy
       .sort();
     expect(suites).toEqual([
       "scripts/stage-probes/run-probes.test.ts",
+      "scripts/stage-probes/score-front.test.ts",
       "scripts/stage-probes/score.test.ts",
     ]);
   } finally {

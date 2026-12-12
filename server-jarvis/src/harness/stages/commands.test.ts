@@ -189,6 +189,77 @@ test("classifyCommand asks for script bodies that eval, print, or invoke a shell
   expect(classifyCommand(["bun", "run", "typecheck"], { scripts: { typecheck: "tsc --noEmit" } })).toBe("allowlisted");
 });
 
+test("classifyCommand rejects argv that can write or delete outside the workspace via --flag=<value>", () => {
+  const rejected: string[][] = [
+    [PY, "-m", "pytest", "--basetemp=C:\\Users\\victim\\Documents"],
+    [PY, "-m", "pytest", "--basetemp=/home/x"],
+    [PY, "-m", "pytest", "-o", "cache_dir=C:\\outside"],
+    [PY, "-m", "pytest", "--junitxml=C:\\outside\\x.xml"],
+    ["node", "--test", "--test-reporter-destination=C:\\outside\\x.txt"],
+    [PY, "-m", "pytest", "--basetemp", "C:\\outside"],
+    [PY, "-m", "pytest", "--basetemp", "/home/x"],
+    ["bun", "test", "../outside"],
+    ["bun", "test", "src/../outside"],
+    ["bun", "test", "http://example.com/x.js"],
+  ];
+  for (const argv of rejected) {
+    expect(classifyCommand(argv, null), argv.join(" ")).toBe("ask");
+  }
+});
+
+test("classifyCommand still allows workspace-relative node ids and plain runner forms", () => {
+  const accepted: string[][] = [
+    [PY, "-m", "pytest", "tests/test_x.py::test_a"],
+    ["node", "--test", "tests/a.test.js"],
+    ["bun", "test", "src/a.test.ts"],
+    ["cargo", "test", "--lib"],
+    [PY, "-m", "unittest", "discover", "-s", "tests"],
+  ];
+  for (const argv of accepted) {
+    expect(classifyCommand(argv, null), argv.join(" ")).toBe("allowlisted");
+  }
+});
+
+test("classifyCommand asks for every dangerous argument form, including inspect, install, filter, workspace, prefix, script-shell, registry and -i", () => {
+  const tokens = [
+    "--inspect",
+    "--inspect=9229",
+    "--inspect-brk",
+    "--inspect-brk=9229",
+    "--inspect-wait",
+    "--inspect-wait=9229",
+    "--install",
+    "--install=x",
+    "-i",
+    "--filter",
+    "--filter=x",
+    "--workspace",
+    "--workspaces",
+    "--workspace=other",
+    "--prefix",
+    "--script-shell",
+    "--registry",
+  ];
+  for (const token of tokens) {
+    expect(classifyCommand(["bun", "test", token], null), `bun test ${token}`).toBe("ask");
+    expect(classifyCommand(["node", "--test", token], null), `node --test ${token}`).toBe("ask");
+    expect(classifyCommand(["cargo", "test", token], null), `cargo test ${token}`).toBe("ask");
+  }
+  // Attached/separate value forms are rejected too.
+  expect(classifyCommand(["bun", "test", "--filter", "x"], null)).toBe("ask");
+  expect(classifyCommand(["bun", "test", "--workspace", "other"], null)).toBe("ask");
+  expect(classifyCommand(["bun", "test", "--prefix=other"], null)).toBe("ask");
+  expect(classifyCommand(["bun", "test", "--script-shell=bash"], null)).toBe("ask");
+  expect(classifyCommand(["bun", "test", "--registry=evil"], null)).toBe("ask");
+});
+
+test("classifyCommand asks for python -m unittest antigravity and this, but allows discover", () => {
+  expect(classifyCommand([PY, "-m", "unittest", "antigravity"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "unittest", "this"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "unittest", "discover", "antigravity"], null)).toBe("ask");
+  expect(classifyCommand([PY, "-m", "unittest", "discover", "-s", "tests"], null)).toBe("allowlisted");
+});
+
 test("classifyCommand allows a workspace python package but not an unknown one", () => {
   const root = workspace({ "tally/__init__.py": "", "tally/cli.py": "pass\n" });
 

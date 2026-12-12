@@ -168,6 +168,104 @@ function isWorkspaceModule(root: string | undefined, name: string | undefined): 
   return existsSync(join(absolute, "__init__.py")) || existsSync(`${absolute}.py`);
 }
 
+/** Arguments that must never run unattended: eval/import hooks, installs and workspace escapes. */
+const DANGEROUS_ARGS: ReadonlySet<string> = new Set([
+  "-c", "-e", "-p", "-r", "-i",
+  "--eval", "--print", "--import", "--require",
+  "--preload", "--loader", "--config", "--manifest-path", "--target-dir",
+  "--experimental-loader", "--cwd", "--env-file",
+  "--install", "--filter", "--workspace", "--workspaces",
+  "--prefix", "--script-shell", "--registry",
+]);
+
+function hasParentSegment(value: string): boolean {
+  return value.split(/[\\/]+/).includes("..");
+}
+
+/**
+ * A plain pytest node id such as `tests/test_x.py::test_a` is the one element
+ * allowed to carry colons: exactly one `::`, no other `:`, and a path part
+ * that itself stays inside the workspace.
+ */
+function isPytestNodeId(value: string): boolean {
+  const sep = value.indexOf("::");
+  if (sep <= 0) return false;
+  if ((value.match(/:/g)?.length ?? 0) !== 2) return false;
+  const pathPart = value.slice(0, sep);
+  const namePart = value.slice(sep + 2);
+  if (!namePart || /[/\\=]/.test(namePart)) return false;
+  if (pathPart.startsWith("/") || pathPart.startsWith("\\")) return false;
+  return !hasParentSegment(pathPart);
+}
+
+function unsafePathValue(value: string): boolean {
+  if (isPytestNodeId(value)) return false;
+  if (value.includes(":")) return true;
+  if (value.startsWith("/") || value.startsWith("\\")) return true;
+  return hasParentSegment(value);
+}
+
+function unsafeArgElement(arg: string): boolean {
+  if (unsafePathValue(arg)) return true;
+  const eq = arg.indexOf("=");
+  if (eq > 0) return unsafePathValue(arg.slice(eq + 1));
+  return false;
+}
+
+function dangerousArgument(argv: readonly string[]): string | undefined {
+  const runner = basename(argv[0] ?? "").replace(/\.(?:cmd|bat|exe)$/i, "").toLowerCase();
+  // `-p` is a legitimate package/project flag for cargo and tsc.
+  const allowShortP = runner === "cargo" || runner === "tsc";
+  for (const arg of argv) {
+    if (typeof arg !== "string") continue;
+    const eq = arg.indexOf("=");
+    const head = eq > 0 ? arg.slice(0, eq) : arg;
+    if (head.startsWith("--inspect")) return arg;
+    if (DANGEROUS_ARGS.has(head) && !(allowShortP && head === "-p")) return arg;
+    // Attached short form, e.g. `-cfoo`, matching /^-[cepr]./ but with the
+    // third character allowed to be a line terminator such as `\r`, which
+    // `.` would not match.
+    if (arg.length >= 3 && arg[0] === "-" && "cepr".includes(arg[1] ?? "")) {
+      if (allowShortP && arg[1] === "p") continue;
+      return arg;
+    }
+  }
+  return undefined;
+}
+
+function stdlibUnittestArgument(argv: readonly string[]): string | undefined {
+  const runner = basename(argv[0] ?? "").replace(/\.(?:cmd|bat|exe)$/i, "").toLowerCase();
+  if ((runner === "python" || runner === "python3") && argv[1] === "-m" && argv[2] === "unittest") {
+    for (const arg of argv.slice(3)) {
+      if (arg === "antigravity" || arg === "this") return arg;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The one shared argv vetter, used for drafted commands (Frame validation)
+ * and again at run time (`classifyCommand`), so detected, drafted and
+ * run-time vetting agree. Returns the offending element, or `undefined`
+ * when argv is safe. After argv[0], any element that contains `:`
+ * (drive or URL), starts with `/` or `\`, contains a `..` segment, or
+ * carries a dangerous argument can write or delete outside the workspace
+ * once a runner interprets it (e.g. `--basetemp=C:\outside`); `--key=value`
+ * elements are tested whole and in the part after the first `=`. The plain
+ * pytest node-id form `tests/test_x.py::test_a` is the sole colon exception.
+ */
+export function unsafeArgvArgument(argv: readonly string[]): string | undefined {
+  const dangerous = dangerousArgument(argv);
+  if (dangerous !== undefined) return dangerous;
+  const stdlib = stdlibUnittestArgument(argv);
+  if (stdlib !== undefined) return stdlib;
+  for (const arg of argv.slice(1)) {
+    if (typeof arg !== "string") return String(arg);
+    if (unsafeArgElement(arg)) return arg;
+  }
+  return undefined;
+}
+
 /** Vet a command before it can run without an approval prompt. */
 export function classifyCommand(
   argv: string[],
@@ -179,6 +277,7 @@ export function classifyCommand(
   if (typeof executable !== "string") return "ask";
   const name = basename(executable).replace(/\.(?:cmd|bat|exe)$/i, "").toLowerCase();
   const scripts = packageJson?.scripts;
+  if (unsafeArgvArgument(argv) !== undefined) return "ask";
 
   if (name === "bun") {
     if (args[0] === "test") return "allowlisted";

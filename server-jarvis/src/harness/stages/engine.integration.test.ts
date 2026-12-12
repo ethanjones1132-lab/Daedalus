@@ -545,8 +545,12 @@ async function frontStageRun(input: {
   frameContent: (requestIndex: number) => string;
   planContent: (requestIndex: number) => string;
   makerMove?: string;
+  makerMoves?: string[];
   makerCauseRef?: string;
   delayFrontMs?: number;
+  deadlineInMs?: number;
+  liveDeadlineAt?: () => number;
+  approvalDelayMs?: number;
 }) {
   const root = input.reuseRoot ?? await workspace();
   const dbPath = path.join(tmpdir(), `jarvis-stage-front-${input.workId}-${crypto.randomUUID()}.db`);
@@ -593,17 +597,25 @@ async function frontStageRun(input: {
       : { stageEngine: true, qualityCore: false, frontStages: input.frontStages ?? false };
     const result = await runChatHarnessSelector({
       workspace: root, message: input.message, baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
-      deadlineAt: Date.now() + 600_000, signal: new AbortController().signal,
+      deadlineAt: Date.now() + (input.deadlineInMs ?? 600_000),
+      ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}),
+      signal: new AbortController().signal,
       flags, ledger, sessionId: "test", turnId: `turn-${input.workId}`,
       handoff: { workId: input.workId, objective: input.message, model: "fixture", startedAt: new Date().toISOString(), dbPath },
       fetch: fetchImpl,
-      requestApproval: async (req) => { approvals.push(req); return input.approved ?? true; },
+      requestApproval: async (req) => {
+        approvals.push(req);
+        if (req.name === "session_grant_addendum" && input.approvalDelayMs) {
+          await new Promise((resolve) => setTimeout(resolve, input.approvalDelayMs));
+        }
+        return input.approved ?? true;
+      },
       runMaker: async (maker) => {
         briefs.push(maker.briefValues?.task ?? "");
         const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true,
           onFileEvidence: maker.onFileEvidence, requestApproval: maker.requestApproval, extraTools: maker.extraTools, stageTools: maker.stageTools,
           runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
-        const move = input.makerMove ?? "review";
+        const move = input.makerMoves?.[briefs.length - 1] ?? input.makerMove ?? "review";
         const causeRef = input.makerCauseRef ?? "";
         return runInklingMaker({ prompt: maker.briefValues?.task ?? "work", backend: { base_url: "http://127.0.0.1:1/v1", model: "fixture" },
           round: maker.round, signal: maker.signal, tools, recordEvent: () => {}, onActivity: maker.onActivity,
@@ -899,6 +911,163 @@ test("unrunnable cargo: the report line for the cargo criterion says judged at r
     expect(run.briefs.length).toBeGreaterThan(0);
   } finally {
     if (run) await cleanupStageRun(run);
+  }
+});
+
+test("a floor criterion downgraded by Survey is reported open, never verified, even when the session succeeds", async () => {
+  const cargoExe = Bun.which("cargo");
+  const sep = process.platform === "win32" ? ";" : ":";
+  const savedPath = process.env.PATH;
+  if (cargoExe) {
+    const cargoDir = path.resolve(path.dirname(cargoExe)).toLowerCase();
+    const kept = (savedPath ?? "").split(sep).filter((entry) => entry && path.resolve(entry).toLowerCase() !== cargoDir);
+    process.env.PATH = kept.join(sep);
+  }
+  let run: Awaited<ReturnType<typeof frontStageRun>> | undefined;
+  try {
+    run = await frontStageRun({
+      workId: "front-cargo-open",
+      message: "Fix the Rust crate so cargo test passes",
+      files: { "Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n", "src/lib.rs": "pub fn total() -> i32 { 3 }\n" },
+      frontStages: true,
+      frameContent: () => frameReplyOf([
+        { text: "the crate handles empty input", method: "judged_at_review", commandId: "", path: "" },
+      ]),
+      planContent: () => planReplyOf("file:src/lib.rs"),
+    });
+  } finally {
+    if (savedPath !== undefined) process.env.PATH = savedPath;
+  }
+  try {
+    expect(run.result.subtype).toBe("success");
+    const downgraded = run.result.ledger?.criteria?.find((criterion) =>
+      criterion.text.includes("[cannot be run here:"));
+    expect(downgraded).toBeDefined();
+    const requirement = run.result.ledger?.requirements?.find((item) => item.id === downgraded!.id);
+    expect(requirement?.state).toBe("open");
+  } finally {
+    if (run) await cleanupStageRun(run);
+  }
+});
+
+test("a failed replan (two invalid attempts) keeps the previous steps and extras", async () => {
+  const run = await frontStageRun({
+    workId: "front-replan-invalid",
+    message: "Add a parser flag to src/a.ts",
+    files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
+    frontStages: true,
+    frameContent: () => judgedFrameReply,
+    planContent: (index) => index === 0 ? planReplyOf() : planReplyOf("command:nope"),
+    makerMoves: ["replan", "deliver_partial"],
+    makerCauseRef: "F1",
+  });
+  try {
+    expect(run.schemaNames.filter((name) => name === "stage_plan")).toHaveLength(3);
+    expect(run.result.ledger?.steps).toEqual([{
+      id: "S1",
+      intent: "create the parser module",
+      files: ["src/parser.ts"],
+      prediction: "src/parser.ts exists and exports parseFlag",
+      observation: "file:src/parser.ts",
+    }]);
+    expect(run.result.ledger?.extras).toEqual(["document the flag"]);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("a stalled replan keeps the previous steps and extras", async () => {
+  const run = await frontStageRun({
+    workId: "front-replan-stall",
+    message: "Add a parser flag to src/a.ts",
+    files: { "src/a.ts": "export const a = 1;\n", "a.test.ts": "export const t = 1;\n" },
+    frontStages: true,
+    frameContent: () => judgedFrameReply,
+    planContent: (index) => {
+      if (index === 0) return planReplyOf();
+      throw new StopCauseError("stalled_model");
+    },
+    makerMoves: ["replan", "deliver_partial"],
+    makerCauseRef: "F1",
+  });
+  try {
+    expect(run.result.ledger?.steps).toEqual([{
+      id: "S1",
+      intent: "create the parser module",
+      files: ["src/parser.ts"],
+      prediction: "src/parser.ts exists and exports parseFlag",
+      observation: "file:src/parser.ts",
+    }]);
+    expect(run.result.ledger?.extras).toEqual(["document the flag"]);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("a long addendum wait does not starve the Plan turn: the live deadline, not the frozen one, bounds front asks", async () => {
+  if (!Bun.which("python")) return;
+  const startedAt = Date.now();
+  const run = await frontStageRun({
+    workId: "front-live-deadline",
+    message: "Add a parser flag to src/a.ts",
+    files: {
+      "src/a.ts": "export const a = 1;\n",
+      "tests/test_a.py": "import unittest\nclass TestA(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n",
+    },
+    frontStages: true,
+    approved: true,
+    frameContent: () => pytestFrameReply,
+    planContent: () => planReplyOf(),
+    ledger: (root) => ({
+      ...createLedger({ workId: "front-live-deadline", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
+      grant: { workspace: root, edits: true as const, commandIds: ["unittest"], grantedAt: new Date().toISOString() },
+    }),
+    deadlineInMs: 1_500,
+    liveDeadlineAt: () => startedAt + 600_000,
+    approvalDelayMs: 1_800,
+  });
+  try {
+    expect(run.approvals.filter((approval) => approval.name === "session_grant_addendum")).toHaveLength(1);
+    expect(Date.now() - startedAt).toBeGreaterThan(1_500);
+    const planTraces = listStageTraces("front-live-deadline", run.dbPath).filter((row) => row.stage === "plan");
+    expect(planTraces.length).toBeGreaterThan(0);
+    const output = planTraces[0]!.output as { accepted: boolean; problems: string[] };
+    expect(output.accepted).toBe(true);
+    expect(output.problems.join("\n")).not.toContain("segment_budget");
+    expect(output.problems.join("\n")).not.toContain("segment budget");
+    expect(run.result.ledger?.steps).toHaveLength(1);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("the addendum prompt quotes an argv element that contains a space", async () => {
+  if (!Bun.which("python")) return;
+  const run = await frontStageRun({
+    workId: "front-addendum-quote",
+    message: "Add a parser flag to src/a.ts",
+    files: {
+      "src/a.ts": "export const a = 1;\n",
+      "tests/test_a.py": "import unittest\nclass TestA(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n",
+    },
+    frontStages: true,
+    approved: false,
+    frameContent: () => frameReplyOf(
+      [{ text: "python tests pass", method: "command", commandId: "pytest", path: "" }],
+      [{ id: "pytest", argv: ["python", "-m", "pytest", "my dir"] }],
+    ),
+    planContent: () => planReplyOf(),
+    ledger: (root) => ({
+      ...createLedger({ workId: "front-addendum-quote", sessionId: "test", objective: "Add a parser flag to src/a.ts", workspace: root }),
+      grant: { workspace: root, edits: true as const, commandIds: ["unittest"], grantedAt: new Date().toISOString() },
+    }),
+  });
+  try {
+    const addenda = run.approvals.filter((approval) => approval.name === "session_grant_addendum");
+    expect(addenda).toHaveLength(1);
+    expect(addenda[0]!.arguments).toMatchObject({ commands: ['python -m pytest "my dir"'] });
+  } finally {
+    await cleanupStageRun(run);
   }
 });
 

@@ -324,7 +324,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             if (typeof usage.completion === "number") completionTokens = usage.completion;
             await input.onSelectorUsage?.(usage);
           },
-          deadlineAt: input.deadlineAt,
+          deadlineAt: input.liveDeadlineAt?.() ?? input.deadlineAt,
         });
         return {
           raw,
@@ -354,7 +354,8 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             name: "session_grant_addendum",
             arguments: {
               workspace: input.workspace,
-              commands: drafted.map((command) => command.label),
+              commands: drafted.map((command) =>
+                command.argv.map((part) => part.includes(" ") ? `"${part}"` : part).join(" ")),
               edits_inside_workspace: false,
             },
             policy_source: "session_grant",
@@ -462,7 +463,12 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
               isCancelled: () => input.signal.aborted,
               ...(input.now ? { now: input.now } : {}),
             });
-            applyState((state) => ({ ...state, steps: replanned.steps, extras: replanned.extras }));
+            // Only an accepted replan replaces the plan; a failed, stalled or
+            // empty one (two invalid attempts, a stall, or an error) keeps the
+            // previous steps and extras.
+            if (replanned.accepted) {
+              applyState((state) => ({ ...state, steps: replanned.steps, extras: replanned.extras }));
+            }
             for (const row of replanned.traces) trace(row.stage, row.refs, row.output, row.usage);
           },
         } : {}),
@@ -550,9 +556,14 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         ledger = setRequirements(ledger, contract.requirements.map((requirement) => {
           const criterion = (ledger.criteria ?? []).find((item) => item.id === requirement.id);
           const status = criterion ? criterionStatus(ledger, criterion, hash) : undefined;
-          const state = status?.status === "passed" || (succeeded && status?.status === "judged_at_review")
-            ? "verified"
-            : status?.status === "failed" ? "blocked" : "open";
+          // A criterion Survey could not run here stays open even when the
+          // session succeeded; it was never observed.
+          const cannotRunHere = criterion?.text.includes(" [cannot be run here:") ?? false;
+          const state = cannotRunHere
+            ? "open"
+            : status?.status === "passed" || (succeeded && status?.status === "judged_at_review")
+              ? "verified"
+              : status?.status === "failed" ? "blocked" : "open";
           return {
             id: requirement.id,
             text: requirement.text?.trim() ? requirement.text : requirement.id,

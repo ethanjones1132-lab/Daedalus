@@ -8,7 +8,7 @@
  */
 
 import { basename, isAbsolute } from "node:path";
-import { classifyCommand } from "./commands";
+import { classifyCommand, unsafeArgvArgument } from "./commands";
 import type { CommandCheck, ContractCommand, Criterion, TaskKind } from "./types";
 
 export type FrameCriterionMethod = "command" | "browser_probe" | "file_present" | "judged_at_review";
@@ -166,7 +166,7 @@ export function buildFramePrompt(input: {
     "Draft only what the request asks for plus what a user expects to work; do not add unrelated features or checks.",
     "Give every criterion a method: command, browser_probe, file_present, or judged_at_review.",
     "Use judged_at_review for anything no command, browser probe or file check can observe.",
-    "Only propose commands of these forms: bun test; bun run <script>; npm test; npm run <script>; node --test; python -m unittest …; python -m pytest …; python -m <package>; python <file>; node <file>; tsc --noEmit; cargo test.",
+    "Only propose commands of these forms: bun test; bun run <script>; node --test; python -m unittest …; python -m pytest …; cargo test.",
     "Never propose installs, downloads, shells or deletions: no package installs, no network fetches, no shell operators, and no delete commands.",
   ].join("\n");
 
@@ -263,39 +263,10 @@ function isUsableFilePath(path: string): boolean {
   return !path.split(/[\\/]+/).includes("..");
 }
 
-function absoluteOrParentArg(argv: string[]): string | undefined {
-  for (const arg of argv.slice(1)) {
-    if (isAbsolutePath(arg)) return arg;
-    if (arg.split(/[\\/]+/).includes("..")) return arg;
-  }
-  return undefined;
-}
-
 const SHELL_METACHARACTER = /[;&|<>\`$()%^\n\r]/;
-const DANGEROUS_ARGS: ReadonlySet<string> = new Set([
-  "-c", "-e", "-p", "-r", "--eval", "--print", "--import", "--require",
-  "--preload", "--loader", "--config", "--manifest-path", "--target-dir",
-  "--experimental-loader", "--cwd", "--env-file",
-]);
 
-function dangerousArg(argv: string[]): string | undefined {
-  const runner = executableName(argv[0] ?? "");
-  // `-p` is a legitimate package/project flag for cargo and tsc.
-  const allowShortP = runner === "cargo" || runner === "tsc";
-  for (const arg of argv) {
-    const eq = arg.indexOf("=");
-    const head = eq > 0 ? arg.slice(0, eq) : arg;
-    if (DANGEROUS_ARGS.has(head) && !(allowShortP && head === "-p")) return arg;
-    // Attached short form, e.g. `-cfoo`, matching /^-[cepr]./ but with the
-    // third character allowed to be a line terminator such as `\r`, which
-    // `.` would not match.
-    if (arg.length >= 3 && arg[0] === "-" && "cepr".includes(arg[1] ?? "")) {
-      if (allowShortP && arg[1] === "p") continue;
-      return arg;
-    }
-  }
-  return undefined;
-}
+/** Ids already owned by the run_check tool itself; a drafted command may not claim them. */
+const RESERVED_COMMAND_IDS: ReadonlySet<string> = new Set(["browser", "consumer", "readme", "adhoc"]);
 
 /** A structurally malformed draft is treated as no draft at all: the floor wins. */
 function sanitizedDraft(draft: unknown): FrameDraft | undefined {
@@ -353,6 +324,10 @@ export function validateFrame(input: {
       notes.push(`dropped command ${command.id}: id does not match ^[a-z][a-z0-9_]{1,23}$ (${label})`);
       continue;
     }
+    if (RESERVED_COMMAND_IDS.has(command.id)) {
+      notes.push(`dropped command ${command.id}: id is reserved (${label})`);
+      continue;
+    }
     if (takenIds.has(command.id)) {
       notes.push(`dropped command ${command.id}: id is already taken (${label})`);
       continue;
@@ -372,14 +347,9 @@ export function validateFrame(input: {
       notes.push(`dropped command ${command.id}: argv contains a shell metacharacter (${label})`);
       continue;
     }
-    const dangerous = dangerousArg(command.argv);
-    if (dangerous !== undefined) {
-      notes.push(`dropped command ${command.id}: argv contains dangerous argument "${dangerous}" (${label})`);
-      continue;
-    }
-    const absoluteArg = absoluteOrParentArg(command.argv);
-    if (absoluteArg !== undefined) {
-      notes.push(`dropped command ${command.id}: argv contains absolute or parent path argument "${absoluteArg}" (${label})`);
+    const unsafe = unsafeArgvArgument(command.argv);
+    if (unsafe !== undefined) {
+      notes.push(`dropped command ${command.id}: argv contains unsafe argument "${unsafe}" (${label})`);
       continue;
     }
     if (classifyCommand(command.argv, input.packageJson, input.root) !== "allowlisted") {

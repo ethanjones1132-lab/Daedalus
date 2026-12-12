@@ -440,19 +440,16 @@ test("buildFramePrompt includes the request, the floor ids, the detected command
   const allowedForms = [
     "bun test",
     "bun run <script>",
-    "npm test",
-    "npm run <script>",
     "node --test",
     "python -m unittest",
     "python -m pytest",
-    "python -m <package>",
-    "python <file>",
-    "node <file>",
-    "tsc --noEmit",
     "cargo test",
   ];
   for (const form of allowedForms) {
     expect(prompt.system).toContain(form);
+  }
+  for (const form of ["npm test", "npm run <script>", "tsc --noEmit", "python -m <package>", "python <file>", "node <file>"]) {
+    expect(prompt.system).not.toContain(form);
   }
   expect(prompt.system.toLowerCase()).toContain("judged_at_review");
   expect(prompt.system.toLowerCase()).toContain("install");
@@ -573,6 +570,11 @@ test("every listed dangerous flag rejects an otherwise allowlisted drafted comma
     "-c", "-e", "-r", "--eval", "--print", "--import", "--require",
     "--preload", "--loader", "--config", "--manifest-path", "--target-dir",
     "--experimental-loader", "--cwd", "--env-file",
+    "--inspect", "--inspect=9229", "--inspect-brk", "--inspect-brk=9229",
+    "--inspect-wait", "--inspect-wait=9229",
+    "--install", "--install=x", "-i", "--filter", "--filter=x",
+    "--workspace", "--workspaces", "--workspace=other",
+    "--prefix", "--script-shell", "--registry",
   ];
   for (const token of tokens) {
     const result = validate({
@@ -730,6 +732,90 @@ test("file_present with leading or trailing whitespace in the path is downgraded
     expect(criterion.method).toEqual({ kind: "judged_at_review" });
   }
   expect(result.criteria.at(-1)?.method).toEqual({ kind: "file_present", path: "src/app.ts" });
+});
+
+test("drafted argv that escapes the workspace via --flag=<value> is rejected, while a plain pytest node id is kept", () => {
+  const rejected: string[][] = [
+    ["python", "-m", "pytest", "--basetemp=C:\\Users\\victim\\Documents"],
+    ["python", "-m", "pytest", "--basetemp=/home/x"],
+    ["python", "-m", "pytest", "-o", "cache_dir=C:\\outside"],
+    ["python", "-m", "pytest", "--junitxml=C:\\outside\\x.xml"],
+    ["node", "--test", "--test-reporter-destination=C:\\outside\\x.txt"],
+  ];
+  for (const argv of rejected) {
+    const result = validate({
+      draft: draft({
+        criteria: [draftCriterion({ text: "escape passes", method: "command", commandId: "escape_cmd" })],
+        commands: [{ id: "escape_cmd", argv }],
+      }),
+    });
+    expect(result.commands, argv.join(" ")).toEqual([]);
+    expect(result.criteria[0]?.method).toEqual({ kind: "judged_at_review" });
+    expect(result.notes.join("\n")).toContain("escape_cmd");
+  }
+
+  const accepted: Array<{ id: string; argv: string[] }> = [
+    { id: "pytest_node", argv: ["python", "-m", "pytest", "tests/test_x.py::test_a"] },
+    { id: "node_rel", argv: ["node", "--test", "tests/a.test.js"] },
+    { id: "bun_rel", argv: ["bun", "test", "src/a.test.ts"] },
+    { id: "cargo_lib", argv: ["cargo", "test", "--lib"] },
+    { id: "unittest_cmd", argv: ["python", "-m", "unittest", "discover", "-s", "tests"] },
+  ];
+  for (const command of accepted) {
+    const result = validate({
+      draft: draft({
+        criteria: [draftCriterion({ text: "rel passes", method: "command", commandId: command.id })],
+        commands: [command],
+      }),
+    });
+    expect(result.commands.map((acceptedCommand) => acceptedCommand.argv), command.argv.join(" ")).toEqual([command.argv]);
+    expect(result.criteria[0]?.method).toEqual({ kind: "command", commandId: command.id });
+  }
+});
+
+test("a drafted python -m unittest antigravity or this command is rejected", () => {
+  for (const argv of [
+    ["python", "-m", "unittest", "antigravity"],
+    ["python", "-m", "unittest", "this"],
+  ]) {
+    const result = validate({
+      draft: draft({
+        criteria: [draftCriterion({ text: "stdlib passes", method: "command", commandId: "stdlib_cmd" })],
+        commands: [{ id: "stdlib_cmd", argv }],
+      }),
+    });
+    expect(result.commands, argv.join(" ")).toEqual([]);
+    expect(result.criteria[0]?.method).toEqual({ kind: "judged_at_review" });
+    expect(result.notes.join("\n")).toContain("stdlib_cmd");
+  }
+});
+
+test("drafted commands with reserved ids browser, consumer, readme and adhoc are rejected", () => {
+  const reserved: Array<{ id: string; argv: string[] }> = [
+    { id: "browser", argv: ["bun", "test"] },
+    { id: "consumer", argv: ["cargo", "test"] },
+    { id: "readme", argv: ["node", "--test"] },
+    { id: "adhoc", argv: ["python", "-m", "pytest", "-q"] },
+  ];
+  const result = validate({
+    draft: draft({
+      criteria: reserved.map((command) => draftCriterion({
+        text: `${command.id} passes`,
+        method: "command",
+        commandId: command.id,
+      })),
+      commands: reserved,
+    }),
+  });
+
+  expect(result.commands).toEqual([]);
+  expect(result.criteria.map((criterion) => criterion.method)).toEqual(
+    reserved.map(() => ({ kind: "judged_at_review" })),
+  );
+  const notes = result.notes.join("\n");
+  for (const command of reserved) {
+    expect(notes).toContain(command.id);
+  }
 });
 
 test("validateFrame never throws on a malformed draft and falls back to the floor with a note", () => {
