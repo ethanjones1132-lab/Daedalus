@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { IGNORED_DIRS, PY } from "./commands";
 import { noNetworkEnv, spawnBounded } from "./experiment";
@@ -56,28 +56,43 @@ interface Candidate {
 }
 
 /**
- * Walk the workspace without following symlinks, skipping ignored directories.
+ * Walk the workspace breadth-first (queue by depth) without following symlinks,
+ * skipping ignored directories. Breadth-first means the entry cap cuts the
+ * deepest entries first, so a large subtree cannot hide shallower files.
  * Stops examining entries once `maxEntries` have been seen, and does not
- * descend past depth {@link MAX_DEPTH}.
+ * descend past depth {@link MAX_DEPTH}. Truncated is set when either cap
+ * stopped the walk from seeing everything.
  */
-function walkCandidates(root: string, maxEntries: number): Candidate[] {
+function walkCandidates(root: string, maxEntries: number): { candidates: Candidate[]; truncated: boolean } {
   const candidates: Candidate[] = [];
   let examined = 0;
-  const visit = (directory: string, prefix: string, depth: number): void => {
+  let truncated = false;
+  let entryCapHit = false;
+  const queue: Array<{ directory: string; prefix: string; depth: number }> = [
+    { directory: root, prefix: "", depth: 0 },
+  ];
+  for (let head = 0; head < queue.length && !entryCapHit; head++) {
+    const { directory, prefix, depth } = queue[head]!;
     let entries;
     try {
       entries = readdirSync(directory, { withFileTypes: true });
     } catch {
-      return;
+      continue;
     }
     for (const entry of entries) {
-      if (examined >= maxEntries) return;
+      if (examined >= maxEntries) {
+        truncated = true;
+        entryCapHit = true;
+        break;
+      }
       examined++;
       if (entry.isSymbolicLink()) continue;
       const absolute = join(directory, entry.name);
       const path = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (depth < MAX_DEPTH && !IGNORED_DIRS.has(entry.name.toLowerCase())) visit(absolute, path, depth + 1);
+        if (IGNORED_DIRS.has(entry.name.toLowerCase())) continue;
+        if (depth < MAX_DEPTH) queue.push({ directory: absolute, prefix: path, depth: depth + 1 });
+        else truncated = true;
       } else if (entry.isFile()) {
         try {
           candidates.push({ path, absolute, depth, size: lstatSync(absolute).size });
@@ -86,13 +101,12 @@ function walkCandidates(root: string, maxEntries: number): Candidate[] {
         }
       }
     }
-  };
-  visit(root, "", 0);
+  }
   candidates.sort((left, right) => {
     if (left.depth !== right.depth) return left.depth - right.depth;
     return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
   });
-  return candidates;
+  return { candidates, truncated };
 }
 
 function factFor(candidate: Candidate): FactFile | null {
@@ -124,8 +138,10 @@ function factFor(candidate: Candidate): FactFile | null {
 
 /**
  * Scan the workspace into a fact sheet: files by depth then path, capped at 40.
- * The walk examines at most `maxEntries` entries (default 5,000), so `filesOmitted`
- * counts only files seen beyond the 40-file selection, not files past the walk cap.
+ * The walk examines at most `maxEntries` entries (default 5,000; a non-finite
+ * or non-positive value falls back to the default), so `filesOmitted` counts
+ * only files seen beyond the 40-file selection, not files past the walk cap.
+ * When a cap stops the walk, the sheet is flagged `truncated`.
  */
 export async function scanWorkspace(input: {
   root: string;
@@ -133,7 +149,9 @@ export async function scanWorkspace(input: {
   probe: ToolProbe;
   maxEntries?: number;
 }): Promise<FactSheet> {
-  const candidates = walkCandidates(input.root, input.maxEntries ?? MAX_ENTRIES);
+  const requested = input.maxEntries ?? MAX_ENTRIES;
+  const maxEntries = Number.isFinite(requested) && requested > 0 ? requested : MAX_ENTRIES;
+  const { candidates, truncated } = walkCandidates(input.root, maxEntries);
   const kept = candidates.slice(0, MAX_FILES);
   const files = kept.map(factFor).filter((file): file is FactFile => file !== null);
 
@@ -152,6 +170,7 @@ export async function scanWorkspace(input: {
     contentHash: input.contentHash,
     files,
     filesOmitted: candidates.length - files.length,
+    ...(truncated ? { truncated: true } : {}),
     toolchain,
     commandChecks: [],
   };
@@ -162,6 +181,12 @@ function fileExistsUnder(root: string, candidate: string): boolean {
   const absolute = resolve(base, candidate);
   const path = relative(base, absolute);
   if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) return false;
+  try {
+    const realPath = relative(realpathSync(base), realpathSync(absolute));
+    if (!realPath || realPath === ".." || realPath.startsWith(`..${sep}`) || isAbsolute(realPath)) return false;
+  } catch {
+    // Realpath did not resolve (e.g. a component does not exist): fall back to the lexical check above.
+  }
   try {
     return statSync(absolute).isFile();
   } catch {
@@ -230,6 +255,9 @@ export function renderFacts(
     const label =
       (labels && Object.hasOwn(labels, check.commandId) ? labels[check.commandId] : undefined) ?? check.commandId;
     lines.push(`Cannot run: ${label} (${check.reason ?? "not runnable"})`);
+  }
+  if (facts.truncated) {
+    lines.push("(file list is partial: the workspace is larger than the survey walked)");
   }
 
   if (facts.contentHash !== currentHash) {

@@ -15,6 +15,17 @@ import type { ContractCommand, FactSheet } from "./types";
 
 const okProbe: ToolProbe = async () => ({ available: true, version: "1.0.0" });
 
+const canSymlink = ((): boolean => {
+  try {
+    const dir = mkdtempSync(join(tmpdir(), "jarvis-survey-symlink-probe-"));
+    writeFileSync(join(dir, "target.txt"), "x\n");
+    symlinkSync(join(dir, "target.txt"), join(dir, "link.txt"));
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 function command(id: string, argv: string[], family: ContractCommand["family"]): ContractCommand {
   return { id, argv, label: argv.join(" "), timeoutMs: 60_000, family };
 }
@@ -255,20 +266,14 @@ test("scanWorkspace does not descend past depth 8", async () => {
   expect(paths.some((path) => path.endsWith("at9.txt"))).toBe(false);
 });
 
-test("scanWorkspace skips symlinked files and directories", async () => {
+test.skipIf(!canSymlink)("scanWorkspace skips symlinked files and directories", async () => {
   const root = mkdtempSync(join(tmpdir(), "jarvis-survey-symlink-"));
   writeFileSync(join(root, "real.txt"), "real\n");
   mkdirSync(join(root, "realdir"));
   writeFileSync(join(root, "realdir", "inner.txt"), "inner\n");
 
-  try {
-    symlinkSync(join(root, "real.txt"), join(root, "link.txt"));
-    symlinkSync(join(root, "realdir"), join(root, "linkdir"), "dir");
-  } catch {
-    // Symlink creation is not permitted here (e.g. Windows without privilege
-    // or developer mode): skip rather than fail.
-    return;
-  }
+  symlinkSync(join(root, "real.txt"), join(root, "link.txt"));
+  symlinkSync(join(root, "realdir"), join(root, "linkdir"), "dir");
 
   const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
   const paths = facts.files.map((file) => file.path);
@@ -369,3 +374,104 @@ test("renderFacts does not inherit a label for commandId constructor from Object
   const rendered = renderFacts(facts, "h", 1200, {});
   expect(rendered).toContain("Cannot run: constructor (unknown tool constructor)");
 });
+
+test("the capped walk is breadth-first so a large subtree cannot hide root-level files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-bfs-"));
+  // Create the large subtree first so a depth-first walk would meet it early
+  // and spend the whole entry budget inside it.
+  mkdirSync(join(root, "big"));
+  for (let index = 0; index < 200; index++) {
+    writeFileSync(join(root, "big", `f${String(index).padStart(3, "0")}.txt`), `x${index}\n`);
+  }
+  for (let index = 0; index < 30; index++) {
+    writeFileSync(join(root, `root${String(index).padStart(2, "0")}.txt`), `r${index}\n`);
+  }
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe, maxEntries: 50 });
+  const paths = facts.files.map((file) => file.path);
+  for (let index = 0; index < 30; index++) {
+    expect(paths).toContain(`root${String(index).padStart(2, "0")}.txt`);
+  }
+});
+
+test("scanWorkspace flags truncated when the entry cap stops the walk", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-truncated-cap-"));
+  for (let index = 0; index < 20; index++) {
+    writeFileSync(join(root, `f${String(index).padStart(2, "0")}.txt`), `x${index}\n`);
+  }
+
+  const capped = await scanWorkspace({ root, contentHash: "h", probe: okProbe, maxEntries: 5 });
+  expect(capped.truncated).toBe(true);
+
+  const uncapped = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  expect(uncapped.truncated).toBeUndefined();
+});
+
+test("scanWorkspace flags truncated when the depth cap stops the walk", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-truncated-depth-"));
+  writeFileSync(join(root, "shallow.txt"), "shallow\n");
+  const segments = ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"];
+  let current = root;
+  for (const segment of segments) {
+    current = join(current, segment);
+    mkdirSync(current);
+  }
+  writeFileSync(join(root, ...segments, "at9.txt"), "at nine\n");
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  expect(facts.files.some((file) => file.path.endsWith("at9.txt"))).toBe(false);
+  expect(facts.truncated).toBe(true);
+});
+
+test("scanWorkspace falls back to the default entry cap for a non-finite or non-positive maxEntries", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-maxentries-"));
+  for (let index = 0; index < 20; index++) {
+    writeFileSync(join(root, `f${String(index).padStart(2, "0")}.txt`), `x${index}\n`);
+  }
+
+  for (const maxEntries of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe, maxEntries });
+    expect(facts.files).toHaveLength(20);
+    expect(facts.truncated).toBeUndefined();
+  }
+});
+
+test("renderFacts notes a partial file list when truncated is true", () => {
+  const base: FactSheet = {
+    contentHash: "h",
+    files: [{ path: "a.ts", bytes: 10, sha8: "deadbeef", outline: [] }],
+    filesOmitted: 0,
+    toolchain: [{ tool: "bun", available: true, version: "1.3.2" }],
+    commandChecks: [],
+  };
+
+  const complete = renderFacts(base, "h");
+  expect(complete).not.toContain("file list is partial");
+
+  const partial = renderFacts({ ...base, truncated: true }, "h");
+  expect(partial).toContain("(file list is partial: the workspace is larger than the survey walked)");
+});
+
+test.skipIf(!canSymlink)(
+  "confirmCommands treats a workspace symlink pointing outside the workspace as not runnable",
+  () => {
+    const base = mkdtempSync(join(tmpdir(), "jarvis-survey-symlink-escape-"));
+    const root = join(base, "ws");
+    mkdirSync(root);
+    mkdirSync(join(base, "outside"));
+    writeFileSync(join(base, "outside", "tsc"), "outside\n");
+    symlinkSync(join(base, "outside", "tsc"), join(root, "tsc-link"));
+
+    const facts: FactSheet = {
+      contentHash: "h",
+      files: [],
+      filesOmitted: 0,
+      toolchain: [{ tool: "bun", available: true, version: "1.0.0" }],
+      commandChecks: [],
+    };
+    const result = confirmCommands(facts, [command("escape", ["./tsc-link", "--noEmit"], "typescript")], root);
+    expect(result.commandChecks).toEqual([
+      { commandId: "escape", runnable: false, reason: "./tsc-link is not installed in the workspace" },
+    ]);
+  },
+);

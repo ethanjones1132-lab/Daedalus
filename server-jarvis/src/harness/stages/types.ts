@@ -40,6 +40,7 @@ export interface FactSheet {
   contentHash: string;
   files: FactFile[];
   filesOmitted: number;
+  truncated?: boolean;
   toolchain: ToolFact[];
   commandChecks: CommandCheck[];
 }
