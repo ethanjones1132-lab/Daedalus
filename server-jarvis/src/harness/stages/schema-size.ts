@@ -2,8 +2,9 @@
  *
  * The counts are deliberately pessimistic: every string is quoted, every
  * property name is quoted and followed by a colon, and arrays are filled to
- * their declared maximum. A schema that cannot be bounded (an unbounded
- * string or array) is rejected rather than silently undercounted.
+ * their declared maximum. A shape that cannot be bounded is rejected rather
+ * than silently undercounted: unbounded strings/arrays, open objects, `allOf`,
+ * and branch combinators mixed with `properties` or `items`.
  */
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -11,11 +12,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function branchesOf(node: Record<string, unknown>): unknown[] | undefined {
-  const oneOf = node.oneOf;
-  if (Array.isArray(oneOf)) return oneOf;
-  const anyOf = node.anyOf;
-  if (Array.isArray(anyOf)) return anyOf;
-  return undefined;
+  if (Object.hasOwn(node, "allOf")) throw new Error("allOf cannot be bounded");
+  const hasOneOf = Object.hasOwn(node, "oneOf");
+  const hasAnyOf = Object.hasOwn(node, "anyOf");
+  if (!hasOneOf && !hasAnyOf) return undefined;
+  if (Object.hasOwn(node, "properties") || Object.hasOwn(node, "items")) {
+    throw new Error("oneOf/anyOf mixed with properties or items cannot be bounded");
+  }
+  const branches: unknown[] = [];
+  for (const key of ["oneOf", "anyOf"] as const) {
+    if (!Object.hasOwn(node, key)) continue;
+    const value = node[key];
+    if (!Array.isArray(value) || value.length === 0) {
+      throw new Error(`${key} must be a non-empty array`);
+    }
+    branches.push(...value);
+  }
+  return branches;
 }
 
 function count(node: unknown): number {
@@ -28,11 +41,12 @@ function count(node: unknown): number {
   switch (node.type) {
     case "object": {
       const properties = node.properties;
+      if (!isRecord(properties) || node.additionalProperties !== false) {
+        throw new Error("object schema needs a properties record and additionalProperties: false");
+      }
       let total = 2;
-      if (isRecord(properties)) {
-        for (const [key, child] of Object.entries(properties)) {
-          total += key.length + 4 + count(child);
-        }
+      for (const [key, child] of Object.entries(properties)) {
+        total += key.length + 4 + count(child);
       }
       return total;
     }
