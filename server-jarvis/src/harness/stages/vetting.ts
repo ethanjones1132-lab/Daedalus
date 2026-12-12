@@ -29,6 +29,11 @@ function isAllowlisted(argv: string[], root?: string): boolean {
   return classifyCommand(argv, null, root) === "allowlisted";
 }
 
+/** Rule R3, shared by vetted paths and the acceptance copy. */
+export function isSecretLikeBasename(name: string): boolean {
+  return name.toLowerCase().startsWith(".env") || SECRET_BASENAME.test(name);
+}
+
 /** Rule S5 (and R3 for secret-looking basenames). Returns the problem, or `null`. */
 export function vetPath(path: string): string | null {
   if (typeof path !== "string" || path.length === 0) return "path is empty";
@@ -44,7 +49,7 @@ export function vetPath(path: string): string | null {
     return `path "${path}" is inside node_modules`;
   }
   const base = segments[segments.length - 1] ?? "";
-  if (base.toLowerCase().startsWith(".env") || SECRET_BASENAME.test(base)) {
+  if (isSecretLikeBasename(base)) {
     return `path "${path}" names a secret-looking file`;
   }
   return null;

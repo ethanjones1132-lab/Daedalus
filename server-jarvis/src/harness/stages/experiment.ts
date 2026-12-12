@@ -25,11 +25,17 @@ export interface SpawnBoundedInput {
   timeoutMs: number;
   signal: AbortSignal;
   stdin?: string;
+  separate?: true;
+  maxCaptureBytes?: number;
+  /** A complete runner result starts the timeout for the next example. */
+  stdoutProgress?: (chunk: Buffer) => boolean;
 }
 
 export interface SpawnBoundedResult {
   exitCode: number | null;
   output: string;
+  stdout?: string;
+  stderr?: string;
   timedOut: boolean;
   spawnError: string | null;
   durationMs: number;
@@ -68,6 +74,9 @@ export function spawnBounded(input: SpawnBoundedInput): Promise<SpawnBoundedResu
 
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    const captureLimit = input.maxCaptureBytes ?? CAPTURE_BYTES;
     let captured = 0;
     let timedOut = false;
     let spawnError: string | null = null;
@@ -83,6 +92,10 @@ export function spawnBounded(input: SpawnBoundedInput): Promise<SpawnBoundedResu
       resolve({
         exitCode,
         output: Buffer.concat(chunks, captured).toString("utf8"),
+        ...(input.separate && {
+          stdout: Buffer.concat(stdout).toString("utf8"),
+          stderr: Buffer.concat(stderr).toString("utf8"),
+        }),
         timedOut,
         spawnError,
         durationMs: Date.now() - started,
@@ -107,14 +120,26 @@ export function spawnBounded(input: SpawnBoundedInput): Promise<SpawnBoundedResu
 
     // Keep draining both streams after the cap: a process writing more than the
     // cap must not block on a full pipe and then miss its own timeout.
-    const capture = (chunk: Buffer): void => {
-      if (captured >= CAPTURE_BYTES) return;
-      const kept = chunk.subarray(0, CAPTURE_BYTES - captured);
+    const capture = (chunk: Buffer, stream: Buffer[]): void => {
+      if (captured >= captureLimit) return;
+      const kept = chunk.subarray(0, captureLimit - captured);
       chunks.push(kept);
+      if (input.separate) stream.push(kept);
       captured += kept.length;
     };
-    child.stdout?.on("data", capture);
-    child.stderr?.on("data", capture);
+    const startTimer = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        killTree(child);
+        finish(null);
+      }, input.timeoutMs);
+    };
+    child.stdout?.on("data", (chunk: Buffer) => {
+      capture(chunk, stdout);
+      if (!settled && input.stdoutProgress?.(chunk)) startTimer();
+    });
+    child.stderr?.on("data", (chunk: Buffer) => capture(chunk, stderr));
     if (input.stdin !== undefined && child.stdin) {
       // The child may exit before reading; a broken stdin pipe is not an error.
       child.stdin.on("error", () => { /* ignored */ });
@@ -126,11 +151,7 @@ export function spawnBounded(input: SpawnBoundedInput): Promise<SpawnBoundedResu
     });
     child.on("close", (code) => finish(code));
 
-    timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child);
-      finish(null);
-    }, input.timeoutMs);
+    startTimer();
     onAbort = () => {
       killTree(child);
       if (spawnError === null) spawnError = "aborted";
