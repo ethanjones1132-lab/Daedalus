@@ -66,6 +66,9 @@ function context(ledger: WorkLedger, gaps: string[] = []): MoveContext {
   return { ledger, currentHash: "h1", gaps };
 }
 
+const PARTIAL_CAUSE_PASSES_REFUSAL =
+  "That cause passes on the current files. If every criterion has a passing run, choose review; otherwise name the failing or open criterion, a failing record, or a gap.";
+
 test("review is accepted when every criterion passes on the current hash (Trial 5 replay)", () => {
   const criteria = [commandCriterion("c1", "check-1"), commandCriterion("c2", "check-2")];
   let ledger = staged(criteria);
@@ -212,12 +215,62 @@ test("a cause written out as the whole record line resolves to its record id (st
 
 test("deliver_partial accepts a record id, a criterion id or a gap as its cause", () => {
   let ledger = staged([commandCriterion("c1", "check-1"), commandCriterion("c2", "check-2")]);
-  ledger = addRecord(ledger, draft({ checkId: "check-1", contentHash: "h1" })).ledger;
+  // The record must be failing: a pass on the current files is no longer a valid partial cause.
+  ledger = addRecord(ledger, draft({ checkId: "check-1", contentHash: "h1", outcome: "fail", exitCode: 1 })).ledger;
   const ctx = context(ledger, ["missing-cli"]);
 
   for (const causeRef of ["X1", "c2", "missing-cli"]) {
     expect(evaluateMove(decision({ move: "deliver_partial", causeRef }), ctx)).toEqual({ accept: true, move: "deliver_partial" });
   }
+});
+
+test("deliver_partial refuses a passing criterion as its cause", () => {
+  let ledger = staged([commandCriterion("c1", "check-1")]);
+  ledger = addRecord(ledger, draft({ checkId: "check-1", contentHash: "h1", outcome: "pass" })).ledger;
+
+  expect(evaluateMove(decision({ move: "deliver_partial", causeRef: "c1" }), context(ledger))).toEqual({
+    accept: false,
+    refusal: PARTIAL_CAUSE_PASSES_REFUSAL,
+  });
+});
+
+test("deliver_partial refuses a pass record on the current hash as its cause", () => {
+  let ledger = staged([commandCriterion("c1", "check-1")]);
+  ledger = addRecord(ledger, draft({ checkId: "check-1", contentHash: "h1", outcome: "pass" })).ledger;
+
+  expect(evaluateMove(decision({ move: "deliver_partial", causeRef: "X1" }), context(ledger))).toEqual({
+    accept: false,
+    refusal: PARTIAL_CAUSE_PASSES_REFUSAL,
+  });
+});
+
+test("deliver_partial accepts a failing criterion as its cause", () => {
+  let ledger = staged([commandCriterion("c1", "check-1")]);
+  ledger = addRecord(ledger, draft({ checkId: "check-1", contentHash: "h1", outcome: "fail", exitCode: 1 })).ledger;
+
+  expect(evaluateMove(decision({ move: "deliver_partial", causeRef: "c1" }), context(ledger))).toEqual({
+    accept: true,
+    move: "deliver_partial",
+  });
+});
+
+test("deliver_partial accepts a gap as its cause", () => {
+  const ledger = staged([commandCriterion("c1", "check-1")]);
+
+  expect(evaluateMove(decision({ move: "deliver_partial", causeRef: "missing-cli" }), context(ledger, ["missing-cli"]))).toEqual({
+    accept: true,
+    move: "deliver_partial",
+  });
+});
+
+test("deliver_partial accepts a pass record on an older hash as its cause", () => {
+  let ledger = staged([commandCriterion("c1", "check-1")]);
+  ledger = addRecord(ledger, draft({ checkId: "check-1", contentHash: "h0", outcome: "pass" })).ledger;
+
+  expect(evaluateMove(decision({ move: "deliver_partial", causeRef: "X1" }), context(ledger))).toEqual({
+    accept: true,
+    move: "deliver_partial",
+  });
 });
 
 test("deliver_partial with an unknown cause is refused and lists the valid references", () => {

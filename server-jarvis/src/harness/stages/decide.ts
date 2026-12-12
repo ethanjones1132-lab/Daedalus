@@ -15,6 +15,7 @@ export type MoveVerdict =
 
 const ASK_REFUSAL = "Ask only for a permission, credential or fact only the owner can give; otherwise choose deliver_partial with a cause.";
 const REPLAN_REFUSAL = "two replans without a newly passing criterion";
+const PARTIAL_CAUSE_PASSES_REFUSAL = "That cause passes on the current files. If every criterion has a passing run, choose review; otherwise name the failing or open criterion, a failing record, or a gap.";
 const REVIEW_OPEN_LIMIT = 6;
 
 function oneLine(value: string): string {
@@ -49,6 +50,15 @@ function validReferences(ctx: MoveContext): string[] {
 function partialRefusal(ctx: MoveContext): string {
   const valid = validReferences(ctx);
   return `Deliver partial only with a cause naming a record id, criterion id or gap. Valid: ${valid.length > 0 ? valid.join(", ") : "none"}.`;
+}
+
+/** True when a cause ref names a criterion or record that passes on the current files. */
+function causePassesOnCurrentFiles(ref: string, ctx: MoveContext): boolean {
+  const criterion = (ctx.ledger.criteria ?? []).find((item) => item.id === ref);
+  if (criterion && criterionStatus(ctx.ledger, criterion, ctx.currentHash).status === "passed") return true;
+  const record = (ctx.ledger.records ?? []).find((item) => item.id === ref);
+  if (record && record.outcome === "pass" && record.contentHash === ctx.currentHash) return true;
+  return false;
 }
 
 /** True for a record id, a criterion id or a gap the deliver_partial and ask moves can name. */
@@ -108,7 +118,12 @@ export function evaluateMove(decision: StageDecision, ctx: MoveContext): MoveVer
       }
       return { accept: false, refusal: ASK_REFUSAL };
     case "deliver_partial":
-      if (resolveCauseRef(decision.causeRef, ctx)) return { accept: true, move: "deliver_partial" };
+      if (resolveCauseRef(decision.causeRef, ctx)) {
+        if (causePassesOnCurrentFiles(decision.causeRef, ctx)) {
+          return { accept: false, refusal: PARTIAL_CAUSE_PASSES_REFUSAL };
+        }
+        return { accept: true, move: "deliver_partial" };
+      }
       return { accept: false, refusal: partialRefusal(ctx) };
     case "replan":
       if (replanLimitReached(ctx)) {
