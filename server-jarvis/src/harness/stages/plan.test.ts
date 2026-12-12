@@ -622,3 +622,164 @@ test("buildPlanPrompt includes the observation grammar, the criteria, and on a r
   });
   expect(oversized.user.length).toBeLessThanOrEqual(4_000);
 });
+
+test("validatePlan never throws on malformed drafts and returns a problem for each case", () => {
+  const ctx = validateCtx();
+  const cases: Array<[unknown, string]> = [
+    [null, "draft"],
+    ["nope", "draft"],
+    [42, "draft"],
+    [[], "draft"],
+    [{ steps: "nope", extras: [] }, "steps"],
+    [{ steps: null, extras: [] }, "steps"],
+    [{ steps: [null], extras: [] }, "S1"],
+    [{ steps: ["junk"], extras: [] }, "S1"],
+    [{ steps: [draftStep({ files: "src/a.ts" as unknown as string[] })], extras: [] }, "files"],
+    [{ steps: [draftStep({ files: [3 as unknown as string] })], extras: [] }, "files"],
+    [
+      { steps: [{ intent: "x", prediction: "y", observation: "command:test" }], extras: [] },
+      "files",
+    ],
+    [{ steps: validDraft().steps, extras: "docs" }, "extras"],
+    [{ steps: validDraft().steps, extras: [3] }, "extras"],
+    [{ steps: validDraft().steps, extras: null }, "extras"],
+  ];
+  for (const [draft, needle] of cases) {
+    let result: ReturnType<typeof validatePlan> | undefined;
+    expect(() => {
+      result = validatePlan(draft, ctx);
+    }).not.toThrow();
+    expect(result?.ok).toBe(false);
+    if (result && !result.ok) {
+      expect(result.problems.join("\n")).toContain(needle);
+    }
+  }
+});
+
+test("buildPlanPrompt keeps replan statuses, reason, repair and request when criteria are oversized", () => {
+  const prompt = buildPlanPrompt({
+    request: "add a parser flag",
+    kind: "build",
+    criteria: Array.from({ length: 40 }, (_, i) =>
+      commandCriterion(`R${i}`, "test", `criterion ${i} ${"c".repeat(120)}`)),
+    commands: [testCommand],
+    facts: "Toolchain: bun 1.3.12",
+    quality: "",
+    statuses: "S1 done marker-status",
+    reason: "the typecheck still fails marker-reason",
+    repair: "fix the parser marker-repair",
+  });
+  expect(prompt.user.length).toBeLessThanOrEqual(4_000);
+  expect(prompt.user).toContain("add a parser flag");
+  expect(prompt.user).toContain("S1 done marker-status");
+  expect(prompt.user).toContain("the typecheck still fails marker-reason");
+  expect(prompt.user).toContain("fix the parser marker-repair");
+  expect(prompt.user).toContain("R0");
+  expect(prompt.user).toContain("…");
+
+  const oversizedCommands = buildPlanPrompt({
+    request: "add a parser flag",
+    kind: "build",
+    criteria: [commandCriterion("R1", "test", "tests pass")],
+    commands: Array.from({ length: 40 }, (_, i) => ({
+      ...testCommand,
+      id: `cmd${i}`,
+      argv: ["bun", "test", "a".repeat(120)],
+    })),
+    facts: "",
+    quality: "",
+    statuses: "S1 done marker-status",
+    reason: "marker-reason",
+  });
+  expect(oversizedCommands.user.length).toBeLessThanOrEqual(4_000);
+  expect(oversizedCommands.user).toContain("S1 done marker-status");
+  expect(oversizedCommands.user).toContain("marker-reason");
+  expect(oversizedCommands.user).toContain("…");
+});
+
+test("buildPlanPrompt strips newlines from single-line fields", () => {
+  const prompt = buildPlanPrompt({
+    request: "add a parser flag",
+    kind: "build",
+    criteria: [commandCriterion("R1", "test", "the test\n suite   passes")],
+    commands: [testCommand],
+    facts: "Toolchain: bun",
+    quality: "",
+    statuses: "S1 done\n and   waiting",
+    reason: "the typecheck\nstill fails",
+    repair: "fix\nthis now",
+  });
+  expect(prompt.user).toContain("the test suite passes");
+  expect(prompt.user).not.toContain("test\n suite");
+  expect(prompt.user).toContain("S1 done and waiting");
+  expect(prompt.user).toContain("the typecheck still fails");
+  expect(prompt.user).toContain("fix this now");
+});
+
+test("stepDone has no criterionStatus fallback", () => {
+  const commandLedger = ledgerWith({
+    criteria: [commandCriterion("R1", "test", "tests pass")],
+    records: [
+      record({ id: "X1", checkId: "other", contentHash: "h1", outcome: "pass", criterionIds: ["R1"] }),
+    ],
+  });
+  expect(stepDone(commandLedger, step("S1", { observation: "command:test" }), "h1")).toBe(false);
+
+  const browserLedger = ledgerWith({
+    criteria: [browserCriterion("R2", "the page renders")],
+    records: [
+      record({ id: "X1", kind: "command", checkId: "test", contentHash: "h1", outcome: "pass", criterionIds: ["R2"] }),
+    ],
+  });
+  expect(stepDone(browserLedger, step("S2", { observation: "browser_probe" }), "h1")).toBe(false);
+});
+
+test("renderPlanCard and currentStep tolerate malformed persisted steps, strip newlines, and guard non-finite maxChars", () => {
+  const malformedObject = {
+    id: 42,
+    intent: 123,
+    files: "src/a.ts",
+    prediction: null,
+    observation: 9,
+  } as unknown as PlanStep;
+  const ledger = ledgerWith({
+    steps: [
+      null as unknown as PlanStep,
+      "junk" as unknown as PlanStep,
+      step("S1", {
+        intent: "create\n\n  the   parser",
+        files: ["src/parser.ts"],
+        prediction: "it\nexists\nnow",
+        observation: "command:test",
+      }),
+      malformedObject,
+    ],
+    extras: ["add\ndocs", 42 as unknown as string, "add benchmarks"],
+    records: [],
+  });
+
+  const current = currentStep(ledger, "h1");
+  expect(current?.step.id).toBe("S1");
+  expect(current?.index).toBe(0);
+
+  const card = renderPlanCard(ledger, "h1");
+  expect(card).toContain("S1 · create the parser · files: src/parser.ts");
+  expect(card).toContain("Expect: it exists now");
+  expect(card).not.toContain("create\n");
+  expect(card).not.toContain("add\ndocs");
+  expect(card).toContain("Extras, after the required criteria pass: add docs; add benchmarks");
+
+  const longLedger = ledgerWith({
+    steps: [
+      step("S1", { intent: "x".repeat(160), prediction: "y".repeat(200), observation: "command:test" }),
+    ],
+    extras: ["e".repeat(120), "f".repeat(120)],
+  });
+  expect(renderPlanCard(longLedger, "h1", Number.NaN).length).toBeLessThanOrEqual(900);
+  expect(renderPlanCard(longLedger, "h1", Number.NaN)).toContain("S1");
+  expect(renderPlanCard(longLedger, "h1", Number.POSITIVE_INFINITY).length).toBeLessThanOrEqual(900);
+  expect(renderPlanCard(longLedger, "h1", Number.POSITIVE_INFINITY)).toContain("S1");
+
+  expect(currentStep(ledgerWith({ steps: "junk" as unknown as PlanStep[] }), "h1")).toBeNull();
+  expect(renderPlanCard(ledgerWith({ steps: "junk" as unknown as PlanStep[] }), "h1")).toBe("");
+});
