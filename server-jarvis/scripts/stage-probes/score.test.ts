@@ -29,7 +29,7 @@ function run(overrides: Partial<ProbeRun> & Pick<ProbeRun, "arm" | "repeat" | "r
     readBacks: 0,
     decisions: [],
     grantPreaccepted: false,
-    flags: { quickFixes: overrides.arm !== "baseline", midWorkChecks: overrides.arm !== "baseline", stageEngine: overrides.arm === "stage" || overrides.arm === "stage-quality", qualityCore: overrides.arm === "stage-quality" },
+    flags: { quickFixes: overrides.arm !== "baseline", midWorkChecks: overrides.arm !== "baseline", stageEngine: overrides.arm === "stage" || overrides.arm === "stage-quality" || overrides.arm === "stage-front", qualityCore: overrides.arm === "stage-quality", frontStages: overrides.arm === "stage-front" },
     ...overrides,
   };
 }

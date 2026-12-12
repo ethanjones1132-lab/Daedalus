@@ -84,7 +84,7 @@ export function scoreRuns(runs: ProbeRun[]): ScoreResult {
   for (const run of runs) {
     let arms = byProbe.get(run.probeId);
     if (!arms) {
-      arms = { baseline: [], candidate: [], stage: [], "stage-quality": [] };
+      arms = { baseline: [], candidate: [], stage: [], "stage-quality": [], "stage-front": [] };
       byProbe.set(run.probeId, arms);
     }
     arms[run.arm].push(run);

@@ -164,7 +164,7 @@ test("stage arms enable the stage flags and pre-accept the session grant", async
     const results = await Promise.all((await readdir(out)).map(async (file) =>
       JSON.parse(await Bun.file(path.join(out, file)).text()) as {
         arm: string;
-        flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean };
+        flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean; frontStages: boolean };
         grantPreaccepted: boolean;
         approvalDecisions: Array<{ name: string; target: string; decision: string }>;
       },
@@ -172,7 +172,7 @@ test("stage arms enable the stage flags and pre-accept the session grant", async
     expect(results).toHaveLength(4);
     for (const result of results) {
       expect(result.arm).toBe("stage");
-      expect(result.flags).toEqual({ quickFixes: true, midWorkChecks: true, stageEngine: true, qualityCore: false });
+      expect(result.flags).toEqual({ quickFixes: true, midWorkChecks: true, stageEngine: true, qualityCore: false, frontStages: false });
       expect(result.grantPreaccepted).toBe(true);
       expect(result.approvalDecisions).toContainEqual({ name: "session_grant", target: expect.any(String), decision: "approve" });
     }
@@ -181,6 +181,157 @@ test("stage arms enable the stage flags and pre-accept the session grant", async
     await rm(out, { recursive: true, force: true });
   }
 }, 180_000);
+
+async function makeSingleStageProbe(): Promise<{ root: string; probesDir: string }> {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-single-"));
+  const probesDir = path.join(root, "probes");
+  const probeDir = path.join(probesDir, "s2-front-single");
+  await mkdir(path.join(probeDir, "workspace"), { recursive: true });
+  await writeFile(path.join(probeDir, "workspace", "index.html"), "<!doctype html><title>probe</title><script>const score = 5;</script>\n");
+  await writeFile(path.join(probeDir, "probe.json"), JSON.stringify({
+    id: "s2-front-single",
+    step: 1,
+    source: "replay",
+    catalogue: ["C1"],
+    reconstruction: "synthetic single-file stage probe",
+    request: "Repair the known scoring bug in this single-file browser game. Run the checks and report the result.",
+    target: { delivered: true },
+  }));
+  return { root, probesDir };
+}
+
+async function spawnFakeRunProbes(probesDir: string, arm: string, out: string): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const child = Bun.spawn({
+    cmd: [
+      process.execPath,
+      path.join(serverRoot, "scripts/stage-probes/run-probes.ts"),
+      "--dir", probesDir,
+      "--arm", arm,
+      "--repeats", "1",
+      "--out", out,
+      "--min-free-ram-gb", "0",
+      "--fake-model",
+    ],
+    cwd: serverRoot,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    child.stdout.text(),
+    child.stderr.text(),
+    child.exited,
+  ]);
+  return { stdout, stderr, exitCode };
+}
+
+interface SpawnedProbeRun {
+  arm: string;
+  flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean; frontStages: boolean };
+  grantPreaccepted: boolean;
+  grantAddendumPreaccepted?: boolean;
+  approvalDecisions: Array<{ name: string; target: string; decision: string }>;
+}
+
+async function readSpawnedRuns(out: string): Promise<SpawnedProbeRun[]> {
+  return Promise.all((await readdir(out))
+    .filter((file) => file.endsWith(".json"))
+    .map(async (file) => JSON.parse(await Bun.file(path.join(out, file)).text()) as SpawnedProbeRun));
+}
+
+test("the stage-front arm turns on stageEngine and frontStages and leaves qualityCore off", async () => {
+  const { root, probesDir } = await makeSingleStageProbe();
+  const out = path.join(root, "out-stage-front");
+  try {
+    const { stdout, stderr, exitCode } = await spawnFakeRunProbes(probesDir, "stage-front", out);
+    expect(stderr).not.toContain("not used by local probe makers");
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("fake-model maker state card: ok");
+    const results = await readSpawnedRuns(out);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.arm).toBe("stage-front");
+    expect(results[0]!.flags).toEqual({ quickFixes: true, midWorkChecks: true, stageEngine: true, qualityCore: false, frontStages: true });
+    expect(results[0]!.grantPreaccepted).toBe(true);
+    expect(results[0]!.approvalDecisions).toContainEqual({ name: "session_grant", target: expect.any(String), decision: "approve" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 120_000);
+
+test("session_grant_addendum is pre-accepted and recorded in stage arms only", async () => {
+  const { root, probesDir } = await makeSingleStageProbe();
+  const stageOut = path.join(root, "out-stage-front");
+  const candidateOut = path.join(root, "out-candidate");
+  try {
+    const stage = await spawnFakeRunProbes(probesDir, "stage-front", stageOut);
+    expect(stage.exitCode).toBe(0);
+    const stageResults = await readSpawnedRuns(stageOut);
+    expect(stageResults).toHaveLength(1);
+    expect(stageResults[0]!.approvalDecisions).toContainEqual({ name: "session_grant_addendum", target: expect.any(String), decision: "approve" });
+    expect(stageResults[0]!.grantAddendumPreaccepted).toBe(true);
+
+    const candidate = await spawnFakeRunProbes(probesDir, "candidate", candidateOut);
+    expect(candidate.exitCode).toBe(0);
+    const candidateResults = await readSpawnedRuns(candidateOut);
+    expect(candidateResults).toHaveLength(1);
+    expect(candidateResults[0]!.flags.stageEngine).toBe(false);
+    expect(candidateResults[0]!.approvalDecisions.some((decision) => decision.name === "session_grant_addendum")).toBe(false);
+    expect(candidateResults[0]!.grantAddendumPreaccepted).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 180_000);
+
+test("run-front-probes --fake-model writes a run JSON and contract-review.md on a temp probe folder", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-front-probe-"));
+  try {
+    const probesDir = path.join(root, "probes");
+    const probeDir = path.join(probesDir, "front-smoke");
+    await mkdir(path.join(probeDir, "workspace"), { recursive: true });
+    await writeFile(path.join(probeDir, "workspace", "main.ts"), "export const answer = 42;\n");
+    await writeFile(path.join(probeDir, "probe.json"), JSON.stringify({
+      id: "front-smoke",
+      step: 2,
+      source: "replay",
+      catalogue: ["A1"],
+      request: "Fix the failing check in main.ts.",
+      expect: { minCriteria: 1, methodsInclude: ["command"], stepOneObservation: "file", maxSteps: 3 },
+    }));
+    const out = path.join(root, "out");
+    const child = Bun.spawn({
+      cmd: [
+        process.execPath,
+        path.join(serverRoot, "scripts/stage-probes/run-front-probes.ts"),
+        "--dir", probesDir,
+        "--arm", "front",
+        "--repeats", "1",
+        "--out", out,
+        "--min-free-ram-gb", "0",
+        "--fake-model",
+      ],
+      cwd: serverRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      child.stdout.text(),
+      child.stderr.text(),
+      child.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("front-smoke");
+    expect(stderr).not.toContain("not used by local probe makers");
+    const files = await readdir(out);
+    expect(files).toContain("front-smoke-front-1.json");
+    expect(files).toContain("contract-review.md");
+    const review = await Bun.file(path.join(out, "contract-review.md")).text();
+    expect(review).toContain("front-smoke");
+    expect(review).toContain("Fix the failing check in main.ts.");
+    const run = JSON.parse(await Bun.file(path.join(out, "front-smoke-front-1.json")).text()) as { passed: boolean };
+    expect(run.passed).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("a hand-written seed ledger that names only ids and outcomes is completed", () => {
   const seed = {

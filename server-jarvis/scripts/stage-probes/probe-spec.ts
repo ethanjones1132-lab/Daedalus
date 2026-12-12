@@ -32,7 +32,7 @@ export interface ProbeSpec {
   };
 }
 
-export type ProbeArm = "baseline" | "candidate" | "stage" | "stage-quality";
+export type ProbeArm = "baseline" | "candidate" | "stage" | "stage-quality" | "stage-front";
 
 export interface ProbeRun {
   probeId: string;
@@ -60,7 +60,8 @@ export interface ProbeRun {
   readBacks: number;
   decisions: StageMove[];
   grantPreaccepted: boolean;
-  flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean };
+  grantAddendumPreaccepted?: boolean;
+  flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean; frontStages: boolean };
 }
 
 /** Split text into lines; a trailing newline does not add an empty line. */

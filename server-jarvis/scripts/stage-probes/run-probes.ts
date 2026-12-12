@@ -46,7 +46,7 @@ const FAILING_CHECK = /^.+ · (?:fail|failed|nonzero|unapproved)(?: ·|$)/i;
 
 function usage(message?: string): never {
   if (message) console.error(message);
-  console.error("Usage: run-probes.ts --dir <probe dir> --arm baseline|candidate|stage|stage-quality --repeats <n> --out <results dir> [--min-free-ram-gb <gb>] [--fake-model] [--keep-workspace]");
+  console.error("Usage: run-probes.ts --dir <probe dir> --arm baseline|candidate|stage|stage-quality|stage-front --repeats <n> --out <results dir> [--min-free-ram-gb <gb>] [--fake-model] [--keep-workspace]");
   process.exit(1);
 }
 
@@ -72,14 +72,14 @@ function parseArgs(argv: string[]): Options {
     else usage(`Unknown flag ${flag}`);
   }
   if (!options.dir || !options.out) usage("--dir and --out are required");
-  if (!options.arm || !["baseline", "candidate", "stage", "stage-quality"].includes(options.arm)) usage("--arm must be baseline, candidate, stage, or stage-quality");
+  if (!options.arm || !["baseline", "candidate", "stage", "stage-quality", "stage-front"].includes(options.arm)) usage("--arm must be baseline, candidate, stage, stage-quality, or stage-front");
   if (!Number.isInteger(options.repeats) || options.repeats < 1) usage("--repeats must be a positive integer");
   if (!Number.isFinite(options.minFreeRamGb) || options.minFreeRamGb < 0) usage("--min-free-ram-gb must be a non-negative number");
   return options as Options;
 }
 
 /** Refuse to start a run on a machine that cannot hold the loaded model. */
-function checkFreeRam(floorGb: number): void {
+export function checkFreeRam(floorGb: number): void {
   const freeGb = freemem() / (1024 ** 3);
   if (freeGb < floorGb) {
     console.error(`Refusing to start: free RAM ${freeGb.toFixed(2)} GB is below the ${floorGb} GB floor.`);
@@ -88,7 +88,7 @@ function checkFreeRam(floorGb: number): void {
 }
 
 /** bun:sqlite can hold a file handle a beat longer on Windows; retry cleanup. */
-async function removeTree(root: string): Promise<void> {
+export async function removeTree(root: string): Promise<void> {
   for (let attempt = 0; attempt < 10; attempt += 1) {
     try {
       await rm(root, { recursive: true, force: true });
@@ -98,6 +98,26 @@ async function removeTree(root: string): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
+}
+
+/**
+ * Copy a probe workspace into a fresh temp directory. A missing source
+ * (a front probe with no workspace folder) yields an empty workspace.
+ * The caller removes `tempRoot` with {@link removeTree}.
+ */
+export async function copyWorkspaceToTemp(source: string): Promise<{ tempRoot: string; workspace: string }> {
+  const tempRoot = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-"));
+  const workspace = path.join(tempRoot, "workspace");
+  try {
+    await cp(source, workspace, { recursive: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      await removeTree(tempRoot).catch(() => {});
+      throw error;
+    }
+    await mkdir(workspace, { recursive: true });
+  }
+  return { tempRoot, workspace };
 }
 
 function relativeTo(root: string, value: unknown): string | undefined {
@@ -235,15 +255,48 @@ function fakeReply(content: unknown): Response {
   return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(content) } }] });
 }
 
-function isReviewRequest(init: RequestInit | undefined): boolean {
+function structuredSchemaName(init: RequestInit | undefined): string | undefined {
   try {
     const body = typeof init?.body === "string" ? JSON.parse(init.body) as {
       response_format?: { json_schema?: { name?: string } };
     } : undefined;
-    return body?.response_format?.json_schema?.name === "segment_review";
+    return body?.response_format?.json_schema?.name;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function isReviewRequest(init: RequestInit | undefined): boolean {
+  return structuredSchemaName(init) === "segment_review";
+}
+
+/**
+ * Fixed valid Frame draft for `--fake-model` smoke runs. The drafted
+ * `node_test` command (`node --test`) is allowlisted and is never a
+ * detected command, so validation accepts it and the front stages ask
+ * for the grant addendum.
+ */
+export function fakeStageFrameDraft(): unknown {
+  return {
+    criteria: [
+      { text: "The probe check passes", method: "command", commandId: "node_test", path: "" },
+      { text: "The requested behaviour works as described", method: "judged_at_review", commandId: "", path: "" },
+    ],
+    commands: [{ id: "node_test", argv: ["node", "--test"] }],
+  };
+}
+
+/** Fixed valid Plan draft for `--fake-model` smoke runs; step 1 observes a file. */
+export function fakeStagePlanDraft(): unknown {
+  return {
+    steps: [{
+      intent: "Run the probe check",
+      files: ["README.md"],
+      prediction: "The probe check succeeds",
+      observation: "file:README.md",
+    }],
+    extras: [],
+  };
 }
 
 async function runOne(input: {
@@ -256,8 +309,9 @@ async function runOne(input: {
 }): Promise<ProbeRun & { approvalDecisions: ApprovalDecision[]; error?: string }> {
   const { spec, probeDir, arm, repeat, options, config } = input;
   const quickFixes = arm !== "baseline";
-  const stageEngine = arm === "stage" || arm === "stage-quality";
-  const flags = { quickFixes, midWorkChecks: quickFixes, stageEngine, qualityCore: arm === "stage-quality" };
+  const stageEngine = arm === "stage" || arm === "stage-quality" || arm === "stage-front";
+  const frontStages = arm === "stage-front";
+  const flags = { quickFixes, midWorkChecks: quickFixes, stageEngine, qualityCore: arm === "stage-quality", frontStages };
   const tempRoot = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-"));
   const workspace = path.join(tempRoot, "workspace");
   const journalDb = path.join(tempRoot, "journal.db");
@@ -272,6 +326,7 @@ async function runOne(input: {
   const approvalLog: string[] = [];
   let approvalWaitMs = 0;
   let grantPreaccepted = false;
+  let grantAddendumPreaccepted = false;
   let editRefusals = 0;
   let editsApplied = 0;
   let readBacks = 0;
@@ -303,6 +358,9 @@ async function runOne(input: {
   const modelFetch: typeof fetch = async (inputUrl, init) => {
     countRequest();
     if (options.fakeModel) {
+      const schemaName = structuredSchemaName(init);
+      if (schemaName === "stage_frame") return fakeReply(fakeStageFrameDraft());
+      if (schemaName === "stage_plan") return fakeReply(fakeStagePlanDraft());
       return fakeReply(isReviewRequest(init)
         ? { decision: "continue", next: "Recheck the report against the request.", why: "The gate was refused." }
         : { choice: "request_complete" });
@@ -406,6 +464,10 @@ async function runOne(input: {
       if (req.name === "session_grant" && stageEngine) {
         grantPreaccepted = true;
         return approve({ name: req.name, target: String(req.arguments.workspace ?? "workspace"), decision: "approve" }, "preaccepted session grant");
+      }
+      if (req.name === "session_grant_addendum" && stageEngine) {
+        grantAddendumPreaccepted = true;
+        return approve({ name: req.name, target: String(req.arguments.workspace ?? "workspace"), decision: "approve" }, "preaccepted session grant addendum");
       }
       if (req.name === "run_check") {
         const check = String(req.arguments.check ?? "");
@@ -640,6 +702,7 @@ async function runOne(input: {
       readBacks,
       decisions: (finalLedger.decisions ?? []).map((decision) => decision.move as StageMove),
       grantPreaccepted,
+      grantAddendumPreaccepted,
       flags,
       approvalDecisions: approvals,
       ...(resultError ? { error: resultError } : {}),

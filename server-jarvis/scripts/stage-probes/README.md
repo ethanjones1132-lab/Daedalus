@@ -12,7 +12,11 @@ and reconstruction. Nothing under `D:\jarvis-lab` is modified.
 - `run-probes.ts` — CLI runner.
 - `score.ts` — `scoreRuns()`, the Ruling 7 scorer.
 - `score.test.ts` — synthetic scorer contract.
+- `front-spec.ts` — `FrontProbeSpec`, `loadFrontProbes()` for Step 2.
+- `score-front.ts` — `scoreFrontRun()`, `summarizeFront()`, `FrontRun`.
+- `run-front-probes.ts` — Step 2 front-probe CLI runner (baseline/front).
 - `step0/<probe-id>/` — the four Step 0 replays.
+- `step2/README.md` — Step 2 front-probe folder layout.
 
 ## Run
 
@@ -30,8 +34,13 @@ bun scripts/stage-probes/run-probes.ts \
 `--arm baseline` leaves `quickFixes` and `midWorkChecks` off; `--arm candidate`
 turns both on. For Step 1, the `candidate` arm is the Phase 0 reference;
 `--arm stage` adds `stageEngine`, and `--arm stage-quality` additionally enables
-`qualityCore`. Stage arms pre-accept the `session_grant` request and record that
-decision. A probe without a budget uses 40 requests and 900,000 ms. Before every
+`qualityCore`. For Step 2, `--arm stage-front` is `stageEngine` plus
+`frontStages` with `qualityCore` off. Stage arms pre-accept the
+`session_grant` request and record that decision; the stage-front arm also
+pre-accepts `session_grant_addendum` (recorded as
+`grantAddendumPreaccepted`) and the fake model answers the `stage_frame`
+and `stage_plan` structured turns with fixed valid drafts. A probe without
+a budget uses 40 requests and 900,000 ms. Before every
 run the runner compares available RAM with
 `--min-free-ram-gb` (default 4) and exits with code 2 below the floor. Each
 probe/repeat gets a fresh temp copy of `workspace/`, a fresh temp SQLite path
@@ -58,6 +67,39 @@ at `budget.requests` by aborting its signal, or at `budget.wallMs`.
 so the runner can be smoke-tested without the GPU. It never contacts the
 configured llama.cpp server. Those replies are not expected to reach the
 target.
+
+## Front probes (Step 2)
+
+Step 2 measures Frame, Survey and Plan contracts without running a build
+or an edit, with a separate runner over the `step2/` probe folders (see
+`step2/README.md` for the layout):
+
+```sh
+bun scripts/stage-probes/run-front-probes.ts \
+  --dir scripts/stage-probes/step2 \
+  --arm front \
+  --repeats 3 \
+  --out <results dir> \
+  [--min-free-ram-gb 4] [--fake-model]
+```
+
+Arm table:
+
+| Arm | Runner | Flags / behaviour |
+| --- | --- | --- |
+| `baseline` | `run-probes.ts` | `quickFixes`, `midWorkChecks`, `stageEngine`, `qualityCore`, `frontStages` all off |
+| `candidate` | `run-probes.ts` | `quickFixes` and `midWorkChecks` on |
+| `stage` | `run-probes.ts` | candidate plus `stageEngine` |
+| `stage-quality` | `run-probes.ts` | stage plus `qualityCore` |
+| `stage-front` | `run-probes.ts` | stage plus `frontStages` (`qualityCore` off) |
+| `baseline` | `run-front-probes.ts` | no model: classifier, `deriveContract` floor, `detectContractCommands`, no steps |
+| `front` | `run-front-probes.ts` | `runFront` on the live llama.cpp backend; drafted commands join the probe grant; `hideTools` reported unavailable |
+
+The front runner writes `<out>/<probe>-<arm>-<n>.json` (a scored
+`FrontRun` from `score-front.ts`) and `<out>/contract-review.md` listing,
+per run, the request, criteria with methods, commands, facts line and
+steps for a frontier reviewer. `--fake-model` answers Frame and Plan with
+fixed valid JSON so the runner can be smoke-tested without the GPU.
 
 ## Independent check
 
