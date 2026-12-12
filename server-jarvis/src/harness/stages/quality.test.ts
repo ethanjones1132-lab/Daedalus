@@ -63,3 +63,15 @@ test("a composed worker brief stays within 2000 characters", () => {
     expect(qualityFor("worker", kind).text.length).toBeLessThanOrEqual(2000);
   }
 });
+
+test("the fix page forbids changing a test or assertion to make it pass", () => {
+  expect(TASK_PAGES.fix).toContain("Never change a test or assertion to make it pass");
+});
+
+test("the change page asks for proof of the new behaviour", () => {
+  expect(TASK_PAGES.change).toContain("Prove the new behaviour with a check");
+});
+
+test("the decide page tells the model to choose review when all criteria pass", () => {
+  expect(STAGE_PAGES.decide).toContain("choose review");
+});

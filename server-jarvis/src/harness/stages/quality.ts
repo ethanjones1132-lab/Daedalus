@@ -11,7 +11,7 @@ export const STAGE_PAGES: Record<"plan" | "build" | "decide" | "review" | "deliv
   build:
     "Build (good output): change only what the current step needs. Read the region before you edit it. Nothing faked: no stubs, placeholder data or hard-coded output standing in for behaviour. Prove each step with its check before moving on.",
   decide:
-    "Decide (good output): one move. Name its cause by the id from the record (X3, R-entry), not the whole line. Never repeat a refused move without new evidence. When the blocker is outside the workspace (missing tool, credential), stop with deliver_partial.",
+    "Decide (good output): one move. Name its cause by the id from the record (X3, R-entry), not the whole line. Never repeat a refused move without new evidence. When the blocker is outside the workspace (missing tool, credential), stop with deliver_partial. When every criterion has a passing run, choose review.",
   review:
     "Review (good output): judge the work against the request and the records, not against perfection. At most three findings, each specific: file, line, what to change. Say done when the work meets the request.",
   deliver:
@@ -23,10 +23,10 @@ export const TASK_PAGES: Record<TaskKind, string> = {
     "This is a new build. Make it reliable on the real path (first run, empty and bad input); finished end to end, every control wired; fails clearly. Crafted like an expert — deliberate sizing, spacing, hierarchy and type, a coherent theme, purposeful motion. Add the detail a user expects but did not spell out. Ambitious design, each piece built in its lightest form (platform before library, system fonts before web fonts, CSS before JS). Cut any extra that breaks. " +
     SCOPE_LINE,
   fix:
-    "This is a fix. Make the smallest correct change at the located cause. Prove it with the check that failed. No unrelated cleanup, renames or extra guards. " +
+    "This is a fix. Find the cause from the failure output before you edit. Make the smallest correct change there. Prove it with the check that failed. Never change a test or assertion to make it pass unless the test itself is the bug. No unrelated cleanup, renames or extra guards. " +
     SCOPE_LINE,
   change:
-    "This is a change to existing work. Fit its style and structure. Touch only what the change needs. Keep everything that worked working, proven by the existing checks. " +
+    "This is a change to existing work. Fit its style and structure. Touch only what the change needs. Prove the new behaviour with a check; add one if none exists. Keep everything that worked working, proven by the existing checks. " +
     SCOPE_LINE,
   review:
     "This is a review. Read only; change nothing. Findings with file and line, most severe first. Say what you did not check. " +
