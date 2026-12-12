@@ -9,6 +9,8 @@ export type ToolProbe = (tool: ToolFact["tool"]) => Promise<{ available: boolean
 
 const TOOLS: ToolFact["tool"][] = ["bun", "node", "python", "cargo"];
 const MAX_FILES = 40;
+const MAX_ENTRIES = 5_000;
+const MAX_DEPTH = 8;
 const LARGE_BYTES = 512 * 1024;
 const OUTLINE_MAX_BYTES = 64 * 1024;
 const BINARY_SNIFF_BYTES = 4 * 1024;
@@ -53,10 +55,15 @@ interface Candidate {
   size: number;
 }
 
-/** Walk the workspace without following symlinks, skipping ignored directories. */
-function walkCandidates(root: string): Candidate[] {
+/**
+ * Walk the workspace without following symlinks, skipping ignored directories.
+ * Stops examining entries once `maxEntries` have been seen, and does not
+ * descend past depth {@link MAX_DEPTH}.
+ */
+function walkCandidates(root: string, maxEntries: number): Candidate[] {
   const candidates: Candidate[] = [];
-  const visit = (directory: string, prefix: string): void => {
+  let examined = 0;
+  const visit = (directory: string, prefix: string, depth: number): void => {
     let entries;
     try {
       entries = readdirSync(directory, { withFileTypes: true });
@@ -64,21 +71,23 @@ function walkCandidates(root: string): Candidate[] {
       return;
     }
     for (const entry of entries) {
+      if (examined >= maxEntries) return;
+      examined++;
       if (entry.isSymbolicLink()) continue;
       const absolute = join(directory, entry.name);
       const path = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (!IGNORED_DIRS.has(entry.name.toLowerCase())) visit(absolute, path);
+        if (depth < MAX_DEPTH && !IGNORED_DIRS.has(entry.name.toLowerCase())) visit(absolute, path, depth + 1);
       } else if (entry.isFile()) {
         try {
-          candidates.push({ path, absolute, depth: prefix ? prefix.split("/").length : 0, size: lstatSync(absolute).size });
+          candidates.push({ path, absolute, depth, size: lstatSync(absolute).size });
         } catch {
           // Skip files that changed or disappeared while walking the workspace.
         }
       }
     }
   };
-  visit(root, "");
+  visit(root, "", 0);
   candidates.sort((left, right) => {
     if (left.depth !== right.depth) return left.depth - right.depth;
     return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
@@ -113,13 +122,18 @@ function factFor(candidate: Candidate): FactFile | null {
   return { ...base, sha8, outline };
 }
 
-/** Scan the workspace into a fact sheet: files by depth then path, capped at 40. */
+/**
+ * Scan the workspace into a fact sheet: files by depth then path, capped at 40.
+ * The walk examines at most `maxEntries` entries (default 5,000), so `filesOmitted`
+ * counts only files seen beyond the 40-file selection, not files past the walk cap.
+ */
 export async function scanWorkspace(input: {
   root: string;
   contentHash: string;
   probe: ToolProbe;
+  maxEntries?: number;
 }): Promise<FactSheet> {
-  const candidates = walkCandidates(input.root);
+  const candidates = walkCandidates(input.root, input.maxEntries ?? MAX_ENTRIES);
   const kept = candidates.slice(0, MAX_FILES);
   const files = kept.map(factFor).filter((file): file is FactFile => file !== null);
 
@@ -155,13 +169,13 @@ function fileExistsUnder(root: string, candidate: string): boolean {
   }
 }
 
-const TOOL_BY_EXECUTABLE: Record<string, ToolFact["tool"]> = {
-  bun: "bun",
-  node: "node",
-  python: "python",
-  python3: "python",
-  cargo: "cargo",
-};
+const TOOL_BY_EXECUTABLE = new Map<string, ToolFact["tool"]>([
+  ["bun", "bun"],
+  ["node", "node"],
+  ["python", "python"],
+  ["python3", "python"],
+  ["cargo", "cargo"],
+]);
 
 /** Confirm each contract command can run here; pure, returns a new sheet. */
 export function confirmCommands(facts: FactSheet, commands: ContractCommand[], root: string): FactSheet {
@@ -178,7 +192,7 @@ export function confirmCommands(facts: FactSheet, commands: ContractCommand[], r
     }
 
     const name = basename(argv0).replace(/\.(?:cmd|bat|exe)$/i, "");
-    const tool = TOOL_BY_EXECUTABLE[name.toLowerCase()];
+    const tool = TOOL_BY_EXECUTABLE.get(name.toLowerCase());
     if (!tool) {
       return { commandId: command.id, runnable: false, reason: `unknown tool ${name || argv0}` };
     }
@@ -213,7 +227,8 @@ export function renderFacts(
   ];
   for (const check of facts.commandChecks) {
     if (check.runnable) continue;
-    const label = labels?.[check.commandId] ?? check.commandId;
+    const label =
+      (labels && Object.hasOwn(labels, check.commandId) ? labels[check.commandId] : undefined) ?? check.commandId;
     lines.push(`Cannot run: ${label} (${check.reason ?? "not runnable"})`);
   }
 

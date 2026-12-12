@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -212,6 +212,160 @@ test("renderFacts omits the file section when the workspace changed and stays wi
   };
   const rendered = renderFacts(longNames, "hash-abc", 1200);
   expect(rendered.length).toBeLessThanOrEqual(1200);
-  expect(rendered).toContain("and ");
-  expect(rendered).toContain(" more");
+  // 5 of the 40 entries fit in 1200 chars; 35 unshown + 5 omitted = 40 more.
+  expect(rendered).toContain("and 40 more");
+});
+
+test("scanWorkspace stops walking once maxEntries entries have been examined", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-cap-"));
+  for (let index = 0; index < 20; index++) {
+    writeFileSync(join(root, `f${String(index).padStart(2, "0")}.txt`), `x${index}\n`);
+  }
+
+  // Cap lowered via maxEntries: only the first 5 examined files are candidates,
+  // so filesOmitted counts files seen beyond the 40-file cap (0 here), not the
+  // 15 files never reached past the walk cap.
+  const capped = await scanWorkspace({ root, contentHash: "h", probe: okProbe, maxEntries: 5 });
+  expect(capped.files).toHaveLength(5);
+  expect(capped.filesOmitted).toBe(0);
+
+  // Without the lowered cap all 20 are seen, still under the 40-file selection.
+  const uncapped = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  expect(uncapped.files).toHaveLength(20);
+  expect(uncapped.filesOmitted).toBe(0);
+});
+
+test("scanWorkspace does not descend past depth 8", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-depth-"));
+  writeFileSync(join(root, "shallow.txt"), "shallow\n");
+  const segments = ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"];
+  let current = root;
+  for (const segment of segments) {
+    current = join(current, segment);
+    mkdirSync(current);
+  }
+  // d8/... is depth 8 (included); d9/... is depth 9 (past the cap, excluded).
+  writeFileSync(join(root, ...segments.slice(0, 8), "at8.txt"), "at eight\n");
+  writeFileSync(join(root, ...segments, "at9.txt"), "at nine\n");
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  const paths = facts.files.map((file) => file.path);
+  expect(paths).toContain("shallow.txt");
+  expect(paths).toContain("d1/d2/d3/d4/d5/d6/d7/d8/at8.txt");
+  expect(paths.some((path) => path.endsWith("at9.txt"))).toBe(false);
+});
+
+test("scanWorkspace skips symlinked files and directories", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-symlink-"));
+  writeFileSync(join(root, "real.txt"), "real\n");
+  mkdirSync(join(root, "realdir"));
+  writeFileSync(join(root, "realdir", "inner.txt"), "inner\n");
+
+  try {
+    symlinkSync(join(root, "real.txt"), join(root, "link.txt"));
+    symlinkSync(join(root, "realdir"), join(root, "linkdir"), "dir");
+  } catch {
+    // Symlink creation is not permitted here (e.g. Windows without privilege
+    // or developer mode): skip rather than fail.
+    return;
+  }
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  const paths = facts.files.map((file) => file.path);
+  expect(paths).toContain("real.txt");
+  expect(paths).toContain("realdir/inner.txt");
+  expect(paths).not.toContain("link.txt");
+  expect(paths.some((path) => path.startsWith("linkdir"))).toBe(false);
+});
+
+test("scanWorkspace matches IGNORED_DIRS case-insensitively", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-ignored-case-"));
+  writeFileSync(join(root, "kept.txt"), "kept\n");
+  mkdirSync(join(root, "NODE_MODULES"));
+  writeFileSync(join(root, "NODE_MODULES", "x.js"), "ignored\n");
+  mkdirSync(join(root, "Dist"));
+  writeFileSync(join(root, "Dist", "y.js"), "ignored\n");
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe: okProbe });
+  expect(facts.files.map((file) => file.path)).toEqual(["kept.txt"]);
+});
+
+test("a probe that throws yields available:false without failing scanWorkspace", async () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-probe-throws-"));
+  writeFileSync(join(root, "a.txt"), "a\n");
+  const probe: ToolProbe = async (tool) => {
+    if (tool === "cargo") throw new Error("boom");
+    return { available: true, version: "1.0.0" };
+  };
+
+  const facts = await scanWorkspace({ root, contentHash: "h", probe });
+  expect(facts.files.map((file) => file.path)).toEqual(["a.txt"]);
+  expect(facts.toolchain.find((entry) => entry.tool === "cargo")).toEqual({
+    tool: "cargo",
+    available: false,
+    version: null,
+  });
+  expect(facts.toolchain.find((entry) => entry.tool === "bun")).toEqual({
+    tool: "bun",
+    available: true,
+    version: "1.0.0",
+  });
+});
+
+test("confirmCommands treats a path escaping the workspace as not runnable", () => {
+  const base = mkdtempSync(join(tmpdir(), "jarvis-survey-escape-"));
+  const root = join(base, "ws");
+  mkdirSync(root);
+  // The target exists, but outside the workspace root.
+  mkdirSync(join(base, "x"));
+  writeFileSync(join(base, "x", "tsc"), "outside\n");
+
+  const facts: FactSheet = {
+    contentHash: "h",
+    files: [],
+    filesOmitted: 0,
+    toolchain: [
+      { tool: "bun", available: true, version: "1.0.0" },
+      { tool: "node", available: true, version: "v22.0.0" },
+      { tool: "python", available: true, version: "3.14.0" },
+      { tool: "cargo", available: true, version: "1.0.0" },
+    ],
+    commandChecks: [],
+  };
+  const result = confirmCommands(facts, [command("escape", ["../x/tsc", "--noEmit"], "typescript")], root);
+  expect(result.commandChecks).toEqual([
+    { commandId: "escape", runnable: false, reason: "../x/tsc is not installed in the workspace" },
+  ]);
+});
+
+test("confirmCommands gives unknown tool for argv[0] constructor", () => {
+  const root = mkdtempSync(join(tmpdir(), "jarvis-survey-constructor-"));
+  const facts: FactSheet = {
+    contentHash: "h",
+    files: [],
+    filesOmitted: 0,
+    toolchain: [
+      { tool: "bun", available: true, version: "1.0.0" },
+      { tool: "node", available: true, version: "v22.0.0" },
+      { tool: "python", available: true, version: "3.14.0" },
+      { tool: "cargo", available: true, version: "1.0.0" },
+    ],
+    commandChecks: [],
+  };
+  const result = confirmCommands(facts, [command("ctor", ["constructor"], "node")], root);
+  expect(result.commandChecks).toEqual([
+    { commandId: "ctor", runnable: false, reason: "unknown tool constructor" },
+  ]);
+});
+
+test("renderFacts does not inherit a label for commandId constructor from Object.prototype", () => {
+  const facts: FactSheet = {
+    contentHash: "h",
+    files: [],
+    filesOmitted: 0,
+    toolchain: [{ tool: "bun", available: true, version: "1.0.0" }],
+    commandChecks: [{ commandId: "constructor", runnable: false, reason: "unknown tool constructor" }],
+  };
+  const rendered = renderFacts(facts, "h", 1200, {});
+  expect(rendered).toContain("Cannot run: constructor (unknown tool constructor)");
 });
