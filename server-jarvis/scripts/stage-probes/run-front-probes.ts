@@ -2,7 +2,10 @@
  * Step 2 front-probe runner. Measures Frame/Survey/Plan contracts without
  * running any build or edit: the `baseline` arm derives the floor contract
  * with no model, the `front` arm calls `runFront` once per repeat against a
- * temp copy of the probe workspace.
+ * temp copy of the probe workspace. Granted start checks run for real
+ * (CPU commands and acceptance examples, in the copy) so `greenAtStart`
+ * and its measured time are genuine; `JARVIS_FRONT_EXAMPLES=1` enables
+ * acceptance examples in the front arm, as in production.
  *
  *   bun scripts/stage-probes/run-front-probes.ts --dir scripts/stage-probes/step2 \
  *     --arm front --repeats 3 --out <results dir> [--fake-model] [--min-free-ram-gb 4]
@@ -14,7 +17,7 @@ import { choiceUrl } from "../../src/harness/chat-selector";
 import { deriveContract } from "../../src/harness/selector-contract";
 import { isAuditTurn, isPlanningRequest, isReadOnlyTurn } from "../../src/harness/selector-gate";
 import { criteriaFromContract, detectContractCommands } from "../../src/harness/stages/commands";
-import { downgradeUnrunnable } from "../../src/harness/stages/frame";
+import { downgradeUnrunnable, type FrameDraftV2 } from "../../src/harness/stages/frame";
 import { runFront, type FrontAsk, type FrontTraceRow } from "../../src/harness/stages/front";
 import { runPlanV2 } from "../../src/harness/stages/plan";
 import { requestStructured } from "../../src/harness/stages/structured";
@@ -24,8 +27,8 @@ import { classifyTaskKind, meaningfulFileCount } from "../../src/harness/stages/
 import type { Criterion, PlanStep, SessionGrant, TaskKind } from "../../src/harness/stages/types";
 import { workspaceContentHash } from "../../src/harness/stages/workspace-hash";
 import { loadFrontProbes, type FrontProbeSpec } from "./front-spec";
-import { checkFreeRam, copyWorkspaceToTemp, fakeStageFrameDraft, fakeStagePlanDraft, readTextWorkspace, removeTree } from "./run-probes";
-import { scoreFrontRun, type FrontRun } from "./score-front";
+import { checkFreeRam, copyWorkspaceToTemp, fakeStageFrameDraft, fakeStagePlanDraft, readTextWorkspace, removeTree, runGrantedStartChecks } from "./run-probes";
+import { deriveFrontMetrics, scoreFrontRun, type FrontRun } from "./score-front";
 
 type FrontArm = "baseline" | "front";
 
@@ -36,6 +39,8 @@ interface Options {
   out: string;
   minFreeRamGb: number;
   fakeModel: boolean;
+  /** From `JARVIS_FRONT_EXAMPLES=1`, as in production (`index.ts`). */
+  examplesEnabled: boolean;
 }
 
 function usage(message?: string): never {
@@ -44,8 +49,13 @@ function usage(message?: string): never {
   process.exit(1);
 }
 
-function parseArgs(argv: string[]): Options {
-  const options: Partial<Options> = { repeats: 3, minFreeRamGb: 4, fakeModel: false };
+export function parseArgs(argv: string[]): Options {
+  const options: Partial<Options> = {
+    repeats: 3,
+    minFreeRamGb: 4,
+    fakeModel: false,
+    examplesEnabled: process.env.JARVIS_FRONT_EXAMPLES === "1",
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index]!;
     if (flag === "--fake-model") {
@@ -147,6 +157,36 @@ function traceTokens(traces: FrontTraceRow[], key: "promptTokens" | "completionT
 
 type FrontRunInput = Omit<FrontRun, "checks" | "passed">;
 
+/**
+ * Deterministic v2 Frame reply for `--fake-model` when examples are
+ * enabled: one call example for a `greeting` export, mirroring the
+ * mutation runner's fake draft so an examples-enabled fake run measures
+ * a real acceptance criterion (and a real acceptance start check) end
+ * to end. On workspaces without that surveyed export, validation drops
+ * the example and the floor contract stands, as with the mutation fake.
+ */
+function fakeExamplesFrameDraft(): FrameDraftV2 {
+  return {
+    entry: { runtime: "bun", path: "src/message.ts" },
+    suite: "none",
+    plannedFiles: [],
+    cliExamples: [],
+    callExamples: [{
+      from: "greeting",
+      module: "src/message.ts",
+      exportName: "greeting",
+      argsJson: "[]",
+      outcome: "returns",
+      valueJson: "\"hello\"",
+      messageHas: "",
+    }],
+    namedTests: [],
+    judged: [],
+    constraints: [],
+    extras: [],
+  };
+}
+
 async function runBaseline(input: {
   spec: FrontProbeSpec;
   workspace: string;
@@ -194,6 +234,20 @@ async function runBaseline(input: {
     promptTokens: 0,
     completionTokens: 0,
     wallMs: Date.now() - startedAt,
+    // Baseline measured telemetry: no model turn, no draft items, no
+    // start checks and no plan exist on this arm by construction.
+    ...deriveFrontMetrics({
+      arm,
+      taskKind: kind,
+      criteria,
+      greenAtStart: [],
+      frameTurns: 0,
+      truncated: false,
+      problems: 0,
+      droppedItems: 0,
+      extras: 0,
+      startCheckMs: 0,
+    }),
     criteriaDetail: criteria,
     steps: [],
     factsLine: renderFacts(facts, contentHash, 1_200, labels),
@@ -231,7 +285,7 @@ async function runFrontArm(input: {
 
   const fakeAsk: FrontAsk = async (turn) => ({
     raw: turn.stage === "frame"
-      ? JSON.stringify(fakeStageFrameDraft(spec.request))
+      ? JSON.stringify(options.examplesEnabled ? fakeExamplesFrameDraft() : fakeStageFrameDraft(spec.request))
       : JSON.stringify(fakeStagePlanDraft()),
     truncated: false,
     promptTokens: 0,
@@ -266,7 +320,17 @@ async function runFrontArm(input: {
     };
   };
 
-  const ask = options.fakeModel ? fakeAsk : liveAsk;
+  // Wrapper-measured truncation across every Frame *and* Plan ask reply
+  // (plan traces carry no truncated flag). `front.ts` measures Frame
+  // truncation itself; the wrapper fact, ORed with
+  // `FrontResult.truncated`, is the only source for Plan-side clipping.
+  let wrapperTruncated = false;
+  const baseAsk = options.fakeModel ? fakeAsk : liveAsk;
+  const ask: FrontAsk = async (turn) => {
+    const reply = await baseAsk(turn);
+    if (reply.truncated) wrapperTruncated = true;
+    return reply;
+  };
   const tier = classifyTier({
     kind, fileCount: files.length, request: spec.request, baselineFailedLocated: false,
   }).tier;
@@ -288,9 +352,12 @@ async function runFrontArm(input: {
     // Fixed probe rule: a drafted command joins the grant whenever one exists.
     askGrantAddendum: async () => grant !== null,
     tier,
-    examplesEnabled: false,
-    // The probe measures the front contract, not the checks themselves.
-    runStartChecks: async () => [],
+    examplesEnabled: options.examplesEnabled,
+    // Real CPU-only granted start checks in the copied workspace:
+    // `front.ts` passes only authorized commands/examples here, and
+    // evidence is attributed to the final content hash by the reducer.
+    runStartChecks: (criteria, commands, examples) =>
+      runGrantedStartChecks({ root: workspace, criteria, commands, examples, signal }),
     plan: (args) => runPlanV2({
       ...args,
       ask,
@@ -320,6 +387,23 @@ async function runFrontArm(input: {
     promptTokens: traceTokens(front.traces, "promptTokens"),
     completionTokens: traceTokens(front.traces, "completionTokens"),
     wallMs: Date.now() - startedAt,
+    // Measured Task 15 telemetry: the final FrontResult fields, the
+    // wrapper's any-truncation across Frame+Plan, and counts derived
+    // from the actual criteria/examples/extras by the shared reducer.
+    ...deriveFrontMetrics({
+      arm,
+      tier: front.tier,
+      taskKind: kind,
+      criteria: front.criteria,
+      examples: front.examples,
+      extras: front.extras,
+      greenAtStart: front.greenAtStart,
+      traces: front.traces,
+      frameTurns: front.frameTurns,
+      droppedItems: front.droppedItems,
+      startCheckMs: front.startCheckMs,
+      truncated: wrapperTruncated || front.truncated,
+    }),
     criteriaDetail: front.criteria,
     steps: front.steps,
     factsLine: renderFacts(front.facts, contentHash, 1_200, labels),
@@ -418,6 +502,19 @@ export function renderReview(entries: Array<{ spec: FrontProbeSpec; run: FrontRu
           "",
         );
         if (run.gaps.length > 0) lines.push(`Gaps: ${run.gaps.join(", ")}`, "");
+        const metricText = (value: unknown): string => value === undefined ? "—" : String(value);
+        if (run.tier !== undefined || run.frameTurns !== undefined || run.truncated !== undefined
+          || run.planAccepted !== undefined || run.startCheckMs !== undefined) {
+          lines.push(
+            `Metrics: tier=${metricText(run.tier ?? "—")}; frameTurns=${metricText(run.frameTurns)}; `
+            + `truncated=${metricText(run.truncated)}; problems=${metricText(run.problems)}; `
+            + `droppedItems=${metricText(run.droppedItems)}; examples=${metricText(run.examples)}; `
+            + `judged=${metricText(run.judged)}; implied=${metricText(run.implied)}; extras=${metricText(run.extras)}; `
+            + `greenAtStartQuoted=${metricText(run.greenAtStartQuoted)}; `
+            + `planAccepted=${metricText(run.planAccepted)}; startCheckMs=${metricText(run.startCheckMs)}.`,
+            "",
+          );
+        }
         lines.push("Criteria:", "");
         if (run.criteriaDetail && run.criteriaDetail.length > 0) {
           for (const criterion of run.criteriaDetail) {

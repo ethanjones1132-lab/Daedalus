@@ -111,7 +111,7 @@ function unlinkLink(path: string): void {
 }
 
 /** Walk without following links, including any a program under test created. */
-function removeOwnedTree(path: string): void {
+export function removeOwnedTree(path: string): void {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat) return;
   if (stat.isSymbolicLink()) {

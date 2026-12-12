@@ -32,7 +32,7 @@ export interface ProbeSpec {
   };
 }
 
-export type ProbeArm = "baseline" | "candidate" | "stage" | "stage-quality" | "stage-front";
+export type ProbeArm = "baseline" | "candidate" | "stage" | "stage-quality" | "stage-front" | "stage-front-ex";
 
 export interface ProbeRun {
   probeId: string;
@@ -61,7 +61,20 @@ export interface ProbeRun {
   decisions: StageMove[];
   grantPreaccepted: boolean;
   grantAddendumPreaccepted?: boolean;
-  flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean; frontStages: boolean };
+  /**
+   * Flags the run actually used. `frontExamples`/`reviewVerdicts` are
+   * always emitted by `run-probes.ts` now; they stay optional here only
+   * so records written before Task 15 remain readable.
+   */
+  flags: {
+    quickFixes: boolean;
+    midWorkChecks: boolean;
+    stageEngine: boolean;
+    qualityCore: boolean;
+    frontStages: boolean;
+    frontExamples?: boolean;
+    reviewVerdicts?: boolean;
+  };
 }
 
 /** Split text into lines; a trailing newline does not add an empty line. */

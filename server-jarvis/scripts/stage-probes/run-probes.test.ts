@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
+import { symlinkSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createLedger, renderStateCard } from "../../src/harness/work-ledger";
 import { loadFrontProbes, type FrontProbeSpec } from "./front-spec";
 import { assertMakerStateCard, MAKER_STATE_CARD_LINE, makerRequestMessages } from "./maker-state-card-check";
-import { readTextWorkspace } from "./run-probes";
-import { renderReview } from "./run-front-probes";
+import { copyWorkspaceToTemp, copyWorkspaceTree, readTextWorkspace, removeTree, runGrantedStartChecks } from "./run-probes";
+import { parseArgs, renderReview } from "./run-front-probes";
+import type { AcceptExample, ContractCommand, Criterion } from "../../src/harness/stages/types";
 import type { FrontRun } from "./score-front";
 import type { WorkLedger } from "../../src/harness/work-ledger";
 import { completeSeedLedger, deliveredReport, loadProbes, probeApprovesCheck, stageDecisionCause, workspaceDelta } from "./probe-spec";
@@ -312,7 +314,7 @@ test("stage arms enable the stage flags and pre-accept the session grant", async
     const results = await Promise.all((await readdir(out)).map(async (file) =>
       JSON.parse(await Bun.file(path.join(out, file)).text()) as {
         arm: string;
-        flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean; frontStages: boolean };
+        flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean; frontStages: boolean; frontExamples: boolean; reviewVerdicts: boolean };
         grantPreaccepted: boolean;
         approvalDecisions: Array<{ name: string; target: string; decision: string }>;
       },
@@ -320,7 +322,7 @@ test("stage arms enable the stage flags and pre-accept the session grant", async
     expect(results).toHaveLength(4);
     for (const result of results) {
       expect(result.arm).toBe("stage");
-      expect(result.flags).toEqual({ quickFixes: true, midWorkChecks: true, stageEngine: true, qualityCore: false, frontStages: false });
+      expect(result.flags).toEqual({ quickFixes: true, midWorkChecks: true, stageEngine: true, qualityCore: false, frontStages: false, frontExamples: false, reviewVerdicts: false });
       expect(result.grantPreaccepted).toBe(true);
       expect(result.approvalDecisions).toContainEqual({ name: "session_grant", target: expect.any(String), decision: "approve" });
     }
@@ -374,7 +376,7 @@ async function spawnFakeRunProbes(probesDir: string, arm: string, out: string): 
 
 interface SpawnedProbeRun {
   arm: string;
-  flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean; frontStages: boolean };
+  flags: { quickFixes: boolean; midWorkChecks: boolean; stageEngine: boolean; qualityCore: boolean; frontStages: boolean; frontExamples: boolean; reviewVerdicts: boolean };
   grantPreaccepted: boolean;
   grantAddendumPreaccepted?: boolean;
   approvalDecisions: Array<{ name: string; target: string; decision: string }>;
@@ -397,7 +399,7 @@ test("the stage-front arm turns on stageEngine and frontStages and leaves qualit
     const results = await readSpawnedRuns(out);
     expect(results).toHaveLength(1);
     expect(results[0]!.arm).toBe("stage-front");
-    expect(results[0]!.flags).toEqual({ quickFixes: true, midWorkChecks: true, stageEngine: true, qualityCore: false, frontStages: true });
+    expect(results[0]!.flags).toEqual({ quickFixes: true, midWorkChecks: true, stageEngine: true, qualityCore: false, frontStages: true, frontExamples: false, reviewVerdicts: false });
     expect(results[0]!.grantPreaccepted).toBe(true);
     expect(results[0]!.approvalDecisions).toContainEqual({ name: "session_grant", target: expect.any(String), decision: "approve" });
   } finally {
@@ -405,35 +407,60 @@ test("the stage-front arm turns on stageEngine and frontStages and leaves qualit
   }
 }, 120_000);
 
-test("session_grant_addendum is pre-accepted and recorded only in stage-front", async () => {
+test("session_grant_addendum is recorded only when the product asks, and stage-front-ex turns on frontExamples and reviewVerdicts", async () => {
   const { root, probesDir } = await makeSingleStageProbe();
   try {
-    for (const arm of ["baseline", "candidate", "stage", "stage-quality", "stage-front"] as const) {
+    for (const arm of ["baseline", "candidate", "stage", "stage-quality", "stage-front", "stage-front-ex"] as const) {
       const out = path.join(root, `out-${arm}`);
       const spawned = await spawnFakeRunProbes(probesDir, arm, out);
       expect(spawned.exitCode).toBe(0);
       const results = await readSpawnedRuns(out);
       expect(results).toHaveLength(1);
       expect(results[0]!.arm).toBe(arm);
-      expect(results[0]!.flags.stageEngine).toBe(["stage", "stage-quality", "stage-front"].includes(arm));
-      if (arm === "stage-front") {
-        // Only arms with frontStages on ever request the addendum, so only
-        // they record its pre-acceptance (up front, like the grant).
+      expect(results[0]!.flags.stageEngine).toBe(["stage", "stage-quality", "stage-front", "stage-front-ex"].includes(arm));
+      expect(results[0]!.flags.qualityCore).toBe(arm === "stage-quality");
+      expect(results[0]!.flags.frontExamples).toBe(arm === "stage-front-ex");
+      expect(results[0]!.flags.reviewVerdicts).toBe(arm === "stage-front-ex");
+      const addenda = results[0]!.approvalDecisions.filter((decision) => decision.name === "session_grant_addendum");
+      if (arm === "stage-front" || arm === "stage-front-ex") {
+        // The fake front draft asks for the addendum (its app-built suite
+        // command), and the product callback records exactly that one
+        // request — never an additional up-front recording.
         expect(results[0]!.flags.frontStages).toBe(true);
         expect(results[0]!.grantAddendumPreaccepted).toBe(true);
-        expect(results[0]!.approvalDecisions).toContainEqual({ name: "session_grant_addendum", target: expect.any(String), decision: "approve" });
+        expect(addenda).toHaveLength(1);
+        expect(addenda[0]).toEqual({ name: "session_grant_addendum", target: expect.any(String), decision: "approve" });
       } else {
-        // Step 1 arms keep their pre-Task-8 records: no addendum approval
-        // entry (so approval counts are unchanged) and no field at all.
+        // Arms whose product never asks record nothing: no addendum
+        // approval entry and no field at all.
         expect(results[0]!.flags.frontStages).toBe(false);
         expect("grantAddendumPreaccepted" in results[0]!).toBe(false);
-        expect(results[0]!.approvalDecisions.some((decision) => decision.name === "session_grant_addendum")).toBe(false);
+        expect(addenda).toHaveLength(0);
       }
     }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 }, 600_000);
+
+test("stage-front-ex turns on frontExamples and reviewVerdicts", async () => {
+  const { root, probesDir } = await makeSingleStageProbe();
+  const out = path.join(root, "out-stage-front-ex");
+  try {
+    const { stdout, stderr, exitCode } = await spawnFakeRunProbes(probesDir, "stage-front-ex", out);
+    expect(stderr).not.toContain("not used by local probe makers");
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("fake-model maker state card: ok");
+    const results = await readSpawnedRuns(out);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.flags).toEqual({
+      quickFixes: true, midWorkChecks: true, stageEngine: true, qualityCore: false,
+      frontStages: true, frontExamples: true, reviewVerdicts: true,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 120_000);
 
 test("run-front-probes --fake-model writes a run JSON and contract-review.md on a temp probe folder", async () => {
   const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-front-probe-"));
@@ -480,6 +507,19 @@ test("run-front-probes --fake-model writes a run JSON and contract-review.md on 
     const review = await Bun.file(path.join(out, "contract-review.md")).text();
     expect(review).toContain("front-smoke");
     expect(review).toContain("Fix the failing check in main.ts.");
+    // Measured telemetry on the emitted record: a fix request classifies
+    // tier S, which plans nothing, and the fake turns were counted.
+    const run = JSON.parse(await Bun.file(path.join(out, "front-smoke-front-1.json")).text()) as FrontRun;
+    expect(run.tier).toBe("S");
+    expect(run.planAccepted).toBeNull();
+    expect(run.frameTurns).toBeGreaterThanOrEqual(1);
+    expect(run.truncated).toBe(false);
+    expect(typeof run.droppedItems).toBe("number");
+    expect(typeof run.problems).toBe("number");
+    expect(typeof run.startCheckMs).toBe("number");
+    expect(run.startCheckMs!).toBeGreaterThanOrEqual(0);
+    expect(run.greenAtStartQuoted).toBe(0);
+    expect(review).toContain("Metrics: tier=S");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -762,3 +802,238 @@ test("the headless owner approves plain toolchain checks and refuses shell opera
   expect(probeApprovesCheck("bunyan")).toBe(false);
   expect(probeApprovesCheck("")).toBe(false);
 });
+
+test("run-front-probes honors JARVIS_FRONT_EXAMPLES=1 only", () => {
+  const previous = process.env.JARVIS_FRONT_EXAMPLES;
+  const argv = ["--dir", "probes", "--arm", "front", "--out", "out"];
+  try {
+    delete process.env.JARVIS_FRONT_EXAMPLES;
+    expect(parseArgs(argv).examplesEnabled).toBe(false);
+    process.env.JARVIS_FRONT_EXAMPLES = "1";
+    expect(parseArgs(argv).examplesEnabled).toBe(true);
+    process.env.JARVIS_FRONT_EXAMPLES = "0";
+    expect(parseArgs(argv).examplesEnabled).toBe(false);
+    process.env.JARVIS_FRONT_EXAMPLES = "yes";
+    expect(parseArgs(argv).examplesEnabled).toBe(false);
+  } finally {
+    if (previous === undefined) delete process.env.JARVIS_FRONT_EXAMPLES;
+    else process.env.JARVIS_FRONT_EXAMPLES = previous;
+  }
+});
+
+test("copyWorkspaceToTemp skips secret-like files and links without following them", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-copy-"));
+  const source = path.join(root, "src");
+  const outside = path.join(root, "outside");
+  try {
+    await mkdir(path.join(source, "sub"), { recursive: true });
+    await mkdir(outside, { recursive: true });
+    await writeFile(path.join(source, "normal.txt"), "normal\n");
+    await writeFile(path.join(source, "sub", "ok.txt"), "ok\n");
+    await writeFile(path.join(source, ".env"), "SECRET=do-not-copy\n");
+    await writeFile(path.join(source, "api-token.txt"), "do-not-copy\n");
+    await writeFile(path.join(outside, "sentinel.txt"), "outside\n");
+    symlinkSync(outside, path.join(source, "linked"), "junction");
+
+    const { tempRoot, workspace } = await copyWorkspaceToTemp(source);
+    try {
+      const files = await readTextWorkspace(workspace);
+      expect([...files.keys()].sort()).toEqual(["normal.txt", "sub/ok.txt"]);
+      expect(files.get("normal.txt")).toBe("normal\n");
+      expect(await Bun.file(path.join(workspace, ".env")).exists()).toBe(false);
+      expect(await Bun.file(path.join(workspace, "api-token.txt")).exists()).toBe(false);
+      expect(await Bun.file(path.join(workspace, "linked", "sentinel.txt")).exists()).toBe(false);
+    } finally {
+      await removeTree(tempRoot);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runGrantedStartChecks runs granted checks for real and attributes green to the final hash", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-startchecks-"));
+  try {
+    await writeFile(path.join(root, "main.ts"), "console.log(\"hi\");\n");
+    const command = (id: string, script: string): ContractCommand => ({
+      id,
+      argv: [process.execPath, "-e", script],
+      label: id,
+      timeoutMs: 10_000,
+      family: "node",
+    });
+    const criteria: Criterion[] = [
+      { id: "C-pass", text: "pass", method: { kind: "command", commandId: "pass" }, source: "derived" },
+      { id: "C-fail", text: "fail", method: { kind: "command", commandId: "fail" }, source: "derived" },
+      { id: "C-mut", text: "mut", method: { kind: "command", commandId: "mutate" }, source: "derived" },
+      { id: "F1", text: "example", method: { kind: "example", exampleId: "ex1" }, source: "frame", origin: { quote: "greeting" } },
+    ];
+    const examples: AcceptExample[] = [{
+      id: "ex1", kind: "cli", runtime: "bun", entry: "main.ts", args: [], stdin: "",
+      exit: "zero", stdoutHas: ["hi"], stderrHas: [],
+    }];
+    const green = await runGrantedStartChecks({
+      root,
+      criteria,
+      // Mutate first: its pass is recorded at the pre-run hash, so the
+      // final-hash attribution must not count it green. The later plain
+      // pass is recorded at the final hash and counts.
+      commands: [
+        command("mutate", "import('node:fs').then((m) => m.writeFileSync('mutated.txt', 'x'))"),
+        command("pass", "process.exit(0)"),
+        command("fail", "process.exit(3)"),
+      ],
+      examples,
+      signal: new AbortController().signal,
+    });
+    expect(green).toEqual(["C-pass", "F1"]);
+    expect(await Bun.file(path.join(root, "mutated.txt")).exists()).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("copyWorkspaceTree refuses a linked or non-directory root but copies a missing root as empty", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-copy-root-"));
+  try {
+    const outside = path.join(root, "outside");
+    await mkdir(outside, { recursive: true });
+    await writeFile(path.join(outside, "sentinel.txt"), "outside\n");
+    const linkedRoot = path.join(root, "workspace-link");
+    symlinkSync(outside, linkedRoot, "junction");
+    const refusedDest = path.join(root, "dest-refused");
+    await expect(copyWorkspaceTree(linkedRoot, refusedDest)).rejects.toThrow(/refusing to copy from a non-directory or linked workspace root/);
+    expect(await Bun.file(path.join(refusedDest, "sentinel.txt")).exists()).toBe(false);
+
+    const plainFile = path.join(root, "plain-file");
+    await writeFile(plainFile, "not a directory\n");
+    await expect(copyWorkspaceTree(plainFile, path.join(root, "dest-file"))).rejects.toThrow(/refusing to copy/);
+
+    const emptyDest = path.join(root, "dest-empty");
+    await copyWorkspaceTree(path.join(root, "no-such-workspace"), emptyDest);
+    expect(await readdir(emptyDest)).toEqual([]);
+  } finally {
+    await removeTree(root).catch(() => rm(root, { recursive: true, force: true }));
+  }
+});
+
+test("runGrantedStartChecks never greens a frame-source command criterion or a same-id record of another kind", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-probe-startchecks-link-"));
+  try {
+    await writeFile(path.join(root, "main.ts"), "console.log(\"hi\");\n");
+    const command = (id: string): ContractCommand => ({
+      id,
+      argv: [process.execPath, "-e", "process.exit(0)"],
+      label: id,
+      timeoutMs: 10_000,
+      family: "node",
+    });
+    const criteria: Criterion[] = [
+      { id: "C-frame", text: "frame command", method: { kind: "command", commandId: "shared" }, source: "frame" },
+      { id: "C-derived", text: "derived command", method: { kind: "command", commandId: "shared" }, source: "derived" },
+      { id: "F-collide", text: "example", method: { kind: "example", exampleId: "shared" }, source: "frame", origin: { quote: "greeting" } },
+    ];
+    const signal = new AbortController().signal;
+
+    // Only a passing command draft exists: it greens the derived command
+    // criterion, never the frame-source command criterion sharing its
+    // command id, and never the example criterion sharing the same id.
+    expect(await runGrantedStartChecks({
+      root, criteria, commands: [command("shared")], examples: [], signal,
+    })).toEqual(["C-derived"]);
+
+    // Only a passing example draft exists: it greens the example
+    // criterion, never either command criterion sharing its id.
+    const examples: AcceptExample[] = [{
+      id: "shared", kind: "cli", runtime: "bun", entry: "main.ts", args: [], stdin: "",
+      exit: "zero", stdoutHas: ["hi"], stderrHas: [],
+    }];
+    expect(await runGrantedStartChecks({
+      root, criteria, commands: [], examples, signal,
+    })).toEqual(["F-collide"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("run-front-probes emits measured telemetry for baseline and front, honoring JARVIS_FRONT_EXAMPLES", async () => {
+  const root = await mkdtemp(path.join(process.env.TEMP ?? "/tmp", "jarvis-front-telemetry-"));
+  try {
+    const probesDir = path.join(root, "probes");
+    const probeDir = path.join(probesDir, "front-greeting");
+    await mkdir(path.join(probeDir, "workspace", "src"), { recursive: true });
+    await writeFile(
+      path.join(probeDir, "workspace", "src", "message.ts"),
+      "export function greeting(): string { return \"hello\"; }\n",
+    );
+    await writeFile(path.join(probeDir, "probe.json"), JSON.stringify({
+      id: "front-greeting",
+      step: 2,
+      source: "replay",
+      catalogue: ["A1"],
+      request: "Add a greeting helper in src/message.ts that returns hello when called.",
+      expect: { minCriteria: 1 },
+    }));
+    const spawnFront = async (arm: string, examples: boolean): Promise<FrontRun> => {
+      const out = path.join(root, `out-${arm}-${examples ? "ex" : "noex"}`);
+      const env = { ...process.env };
+      if (examples) env.JARVIS_FRONT_EXAMPLES = "1";
+      else delete env.JARVIS_FRONT_EXAMPLES;
+      const child = Bun.spawn({
+        cmd: [
+          process.execPath,
+          path.join(serverRoot, "scripts/stage-probes/run-front-probes.ts"),
+          "--dir", probesDir,
+          "--arm", arm,
+          "--repeats", "1",
+          "--out", out,
+          "--min-free-ram-gb", "0",
+          "--fake-model",
+        ],
+        cwd: serverRoot,
+        stdout: "pipe",
+        stderr: "pipe",
+        env,
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        child.stdout.text(),
+        child.stderr.text(),
+        child.exited,
+      ]);
+      expect(exitCode).toBe(0);
+      expect(stderr).not.toContain("not used by local probe makers");
+      expect(stdout).toContain("front-greeting");
+      return JSON.parse(await Bun.file(path.join(out, `front-greeting-${arm}-1.json`)).text()) as FrontRun;
+    };
+
+    const baseline = await spawnFront("baseline", false);
+    expect(baseline.tier).toBeNull();
+    expect(baseline.frameTurns).toBe(0);
+    expect(baseline.truncated).toBe(false);
+    expect(baseline.problems).toBe(0);
+    expect(baseline.droppedItems).toBe(0);
+    expect(baseline.examples).toBe(0);
+    expect(baseline.planAccepted).toBeNull();
+    expect(baseline.startCheckMs).toBe(0);
+
+    const withExamples = await spawnFront("front", true);
+    expect(withExamples.tier).toBe("S");
+    expect(withExamples.planAccepted).toBeNull();
+    expect(withExamples.examples).toBe(1);
+    expect(withExamples.methods.example).toBe(1);
+    expect(withExamples.criteriaDetail?.find((criterion) => criterion.id === "F1")?.method.kind).toBe("example");
+    expect(withExamples.frameTurns).toBeGreaterThanOrEqual(1);
+    expect(withExamples.truncated).toBe(false);
+    expect(typeof withExamples.droppedItems).toBe("number");
+    expect(typeof withExamples.problems).toBe("number");
+    expect(typeof withExamples.startCheckMs).toBe("number");
+    expect(withExamples.startCheckMs!).toBeGreaterThanOrEqual(0);
+
+    const withoutExamples = await spawnFront("front", false);
+    expect(withoutExamples.examples).toBe(0);
+    expect(withoutExamples.methods.example).toBeUndefined();
+    expect(withoutExamples.criteriaDetail?.find((criterion) => criterion.id === "F1")?.method.kind).toBe("judged_at_review");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 180_000);

@@ -35,14 +35,15 @@ bun scripts/stage-probes/run-probes.ts \
 turns both on. For Step 1, the `candidate` arm is the Phase 0 reference;
 `--arm stage` adds `stageEngine`, and `--arm stage-quality` additionally enables
 `qualityCore`. For Step 2, `--arm stage-front` is `stageEngine` plus
-`frontStages` with `qualityCore` off. Stage arms pre-accept the
-`session_grant` request and record that decision; only arms with
-`frontStages` on (`stage-front`) pre-accept `session_grant_addendum`
-(recorded as `grantAddendumPreaccepted`, with an approval entry recorded
-up front like the grant) — the other arms record no addendum approval
-entry and no such field, and the fake model answers the `stage_frame`
-and `stage_plan` structured turns with fixed valid drafts only for the
-`stage-front` arm. A probe without
+`frontStages` with `qualityCore` off, and `--arm stage-front-ex`
+additionally turns on `frontExamples` and `reviewVerdicts`. Stage arms
+pre-accept the `session_grant` request and record that decision; a
+`session_grant_addendum` is recorded (as `grantAddendumPreaccepted`,
+with an approval entry) only when the product actually asks for one
+through its approval callback — never up front — so arms whose product
+never asks record no addendum entry and no such field. The fake model
+answers the `stage_frame` and `stage_plan` structured turns with fixed
+valid drafts only for the `stage-front`/`stage-front-ex` arms. A probe without
 a budget uses 40 requests and 900,000 ms. Before every
 run the runner compares available RAM with
 `--min-free-ram-gb` (default 4) and exits with code 2 below the floor. Each
@@ -90,13 +91,14 @@ Arm table:
 
 | Arm | Runner | Flags / behaviour |
 | --- | --- | --- |
-| `baseline` | `run-probes.ts` | `quickFixes`, `midWorkChecks`, `stageEngine`, `qualityCore`, `frontStages` all off |
+| `baseline` | `run-probes.ts` | `quickFixes`, `midWorkChecks`, `stageEngine`, `qualityCore`, `frontStages`, `frontExamples`, `reviewVerdicts` all off |
 | `candidate` | `run-probes.ts` | `quickFixes` and `midWorkChecks` on |
 | `stage` | `run-probes.ts` | candidate plus `stageEngine` |
 | `stage-quality` | `run-probes.ts` | stage plus `qualityCore` |
 | `stage-front` | `run-probes.ts` | stage plus `frontStages` (`qualityCore` off) |
+| `stage-front-ex` | `run-probes.ts` | stage-front plus `frontExamples` and `reviewVerdicts` (`qualityCore` off) |
 | `baseline` | `run-front-probes.ts` | no model: classifier, `deriveContract` floor, `detectContractCommands`, no steps |
-| `front` | `run-front-probes.ts` | `runFront` on the live llama.cpp backend; drafted commands join the probe grant; `hideTools` reported unavailable |
+| `front` | `run-front-probes.ts` | `runFront` on the live llama.cpp backend; drafted commands join the probe grant; granted start checks run for real in the copy (CPU only, attributed to the final hash); `JARVIS_FRONT_EXAMPLES=1` enables acceptance examples; `hideTools` reported unavailable |
 
 The front runner writes `<out>/<probe>-<arm>-<n>.json` (a scored
 `FrontRun` from `score-front.ts`) and `<out>/contract-review.md` listing,
