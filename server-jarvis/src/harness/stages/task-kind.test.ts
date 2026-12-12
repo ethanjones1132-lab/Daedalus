@@ -162,3 +162,13 @@ test("isFeatureRequest: build needs an object, odd spacing and apostrophes are h
   expect(isFeatureRequest("I\u2018d like you to add a menu")).toBe(true);
   expect(isFeatureRequest("")).toBe(false);
 });
+
+test("an empty folder request is build", () => {
+  expect(classify({ message: "Make a command-line tool that counts words in a file", fileCount: 0 })).toBe("build");
+});
+
+test("should throw an error is not a defect", () => {
+  const message = "Start a small library that parses colours; bad input should throw an error naming the problem";
+  expect(classify({ message, fileCount: 0 })).toBe("build");
+  expect(classify({ message, fileCount: 3 })).toBe("change");
+});
