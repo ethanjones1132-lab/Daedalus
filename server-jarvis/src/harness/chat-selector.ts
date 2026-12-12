@@ -35,6 +35,7 @@ import { renderStepLine, runPlanV2, stepDone } from "./stages/plan";
 import { requirementState } from "./stages/review-card";
 import { classifyTier } from "./stages/tier";
 import { requestStructured } from "./stages/structured";
+import { buildReviewVerdictPrompt, collectReviewFiles, REVIEW_MAX_TOKENS, REVIEW_SCHEMA } from "./stages/review-verdicts";
 import { defaultToolProbe, renderFacts } from "./stages/survey";
 import { parseSegmentReview, requestSegmentReview } from "./segment-review";
 import type { AcceptExample, ContractCommand, Criterion, RecordDraft, StageName } from "./stages/types";
@@ -343,6 +344,40 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           ...(completionTokens !== undefined ? { completionTokens } : {}),
         };
       };
+      // The structured review reads source files through readReviewFile so R3
+      // and realpath containment run before any bytes enter the prompt. Both
+      // the number of files and the collected bytes are capped; the prompt
+      // builder applies a second, smaller cap to the rendered text.
+      const askReviewVerdicts = async ({ card }: { card: string; currentHash: string }): Promise<{ raw: string; truncated: boolean } | undefined> => {
+        const paths = [...new Set([
+          ...(latestWrittenPath ? [latestWrittenPath] : []),
+          ...(ledger.files ?? []).filter((file) => file.written).map((file) => file.path),
+          ...(ledger.files ?? []).map((file) => file.path),
+        ])];
+        const files = collectReviewFiles(input.workspace, paths);
+        const prompt = buildReviewVerdictPrompt({ card, files });
+        let promptTokens: number | undefined;
+        let completionTokens: number | undefined;
+        const structured = await requestStructured({
+          url: choiceUrl(input.baseUrl), model: input.model,
+          system: prompt.system, user: prompt.user,
+          schemaName: "stage_review_verdicts", schema: REVIEW_SCHEMA, maxTokens: REVIEW_MAX_TOKENS,
+          stage: "review", signal: input.signal,
+          ...(input.fetch ? { fetch: input.fetch } : {}),
+          ...(input.sessionId ? { session_id: input.sessionId } : {}),
+          ...(input.turnId ? { run_id: `${input.turnId}:stage-review-verdicts` } : {}),
+          onUsage: async (usage) => {
+            if (typeof usage.prompt === "number") promptTokens = usage.prompt;
+            if (typeof usage.completion === "number") completionTokens = usage.completion;
+            await input.onSelectorUsage?.(usage);
+          },
+          deadlineAt: input.liveDeadlineAt?.() ?? input.deadlineAt,
+        });
+        trace("review", [], { sourceFiles: files.map((file) => file.path),
+          ...(promptTokens !== undefined ? { promptTokens } : {}),
+          ...(completionTokens !== undefined ? { completionTokens } : {}) });
+        return { raw: structured.content, truncated: structured.truncated };
+      };
       let latestHash = ledger.facts?.contentHash ?? "";
       const stageContentHash = async (): Promise<string> => {
         latestHash = await contentHash();
@@ -560,6 +595,9 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         ledger: () => ledger, onState: applyState, contentHash: stageContentHash,
         gaps: flags.frontStages ? [...plan.gaps, ...(ledger.gaps ?? [])] : plan.gaps,
         planAtStart: false, qualityCore: flags.qualityCore, trace,
+        ...(flags.frontStages && flags.reviewVerdicts && ledger.tier !== undefined ? {
+          reviewVerdicts: true, askReviewVerdicts,
+        } : {}),
         ...(flags.frontStages ? {
           replan: async (reason: string): Promise<void> => {
             const hash = await stageContentHash();

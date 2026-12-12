@@ -586,6 +586,10 @@ async function frontStageRun(input: {
   liveDeadlineAt?: () => number;
   approvalDelayMs?: number;
   reviewPayloads?: string[];
+  reviewVerdicts?: boolean;
+  reviewContent?: (index: number) => string;
+  reviewPrompts?: string[];
+  mutateDuringReview?: () => void | Promise<void>;
 }) {
   const root = input.reuseRoot ?? await workspace();
   const dbPath = path.join(tmpdir(), `jarvis-stage-front-${input.workId}-${crypto.randomUUID()}.db`);
@@ -598,6 +602,7 @@ async function frontStageRun(input: {
   const toolResults: Array<{ tool: string; ok: boolean; summary: string }> = [];
   let frameRequests = 0;
   let planRequests = 0;
+  let reviewRequests = 0;
   try {
     for (const [relative, content] of Object.entries(input.files ?? {})) {
       const target = path.join(root, relative);
@@ -624,6 +629,13 @@ async function frontStageRun(input: {
           usage: { prompt_tokens: 10, completion_tokens: 5 },
         });
       }
+      if (name === "stage_review_verdicts") {
+        const user = body.messages?.find((message) => message.role === "user")?.content ?? "";
+        input.reviewPrompts?.push(user);
+        const content = input.reviewContent?.(reviewRequests++) ?? JSON.stringify({ verdicts: [], defects: [] });
+        await input.mutateDuringReview?.();
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
+      }
       if (name === "segment_review" || body.messages?.some((m) => m.role === "system" && m.content.includes("reviewing your own unfinished work"))) {
         if (name === "segment_review") {
           const user = body.messages?.find((message) => message.role === "user");
@@ -639,6 +651,7 @@ async function frontStageRun(input: {
         stageEngine: true, qualityCore: false,
         frontStages: input.frontStages ?? false,
         frontExamples: input.frontExamples ?? true,
+        reviewVerdicts: input.reviewVerdicts ?? false,
       };
     const result = await runChatHarnessSelector({
       workspace: root, message: input.message, baseUrl: "http://127.0.0.1:1/v1", model: "fixture",
@@ -1357,6 +1370,93 @@ test("baseline: without a grant on the ledger no baseline runs and the session s
     expect(run.result.ledger?.records ?? []).toHaveLength(0);
     const survey = listStageTraces("baseline-nogrant", run.dbPath).find((row) => row.stage === "survey");
     expect(survey?.output).toMatchObject({ baseline: { ran: false, reason: "no-grant" } });
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+const reviewLedgerSeed = (workId: string, message: string) => (root: string): WorkLedger => ({
+  ...createLedger({ workId, sessionId: "test", objective: message, workspace: root }),
+  files: [{
+    path: "src/a.ts", lines: 1, sha256: "seed", outline: [], seen: [],
+    written: true, changedOutside: false, writtenHashes: [],
+  }],
+});
+
+test("reviewVerdicts on: the structured ask uses stage_review_verdicts and sends back once on a verified defect", async () => {
+  const message = "Add a parser flag to src/a.ts";
+  const reviewPrompts: string[] = [];
+  const run = await frontStageRun({
+    workId: "front-review-verdicts", message,
+    files: { "src/a.ts": "export const a = 1;\n" },
+    frontStages: true, reviewVerdicts: true,
+    frameContent: () => judgedFrameReply, planContent: () => planReplyOf(),
+    ledger: reviewLedgerSeed("front-review-verdicts", message),
+    reviewPrompts,
+    reviewContent: () => JSON.stringify({
+      verdicts: [], defects: [{ file: "src/a.ts", line: 1, text: "export const a = 1;" }],
+    }),
+  });
+  try {
+    expect(run.schemaNames.filter((name) => name === "stage_review_verdicts")).toHaveLength(2);
+    expect(run.schemaNames).not.toContain("segment_review");
+    expect(reviewPrompts[0]).toContain("1| export const a = 1;");
+    expect(reviewPrompts[0]).toContain("src/a.ts");
+    expect(run.result.subtype).toBe("partial");
+    expect(run.result.text).toContain("Review flags: Review: defect src/a.ts:1 export const a = 1;");
+    expect(run.result.ledger?.reviewSendBacks).toBe(1);
+    expect(run.result.ledger?.verdicts ?? []).toHaveLength(0);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("reviewVerdicts off: the ordinary segment review still answers and no structured verdict request is made", async () => {
+  const message = "Add a parser flag to src/a.ts";
+  const run = await frontStageRun({
+    workId: "front-review-flag-off", message,
+    files: { "src/a.ts": "export const a = 1;\n" },
+    frontStages: true, reviewVerdicts: false,
+    frameContent: () => judgedFrameReply, planContent: () => planReplyOf(),
+    ledger: reviewLedgerSeed("front-review-flag-off", message),
+  });
+  try {
+    expect(run.schemaNames).toContain("segment_review");
+    expect(run.schemaNames).not.toContain("stage_review_verdicts");
+    expect(run.result.subtype).toBe("success");
+    expect(run.result.completionGate).toEqual({ ok: true });
+    expect(run.result.ledger?.reviewSendBacks ?? 0).toBe(0);
+  } finally {
+    await cleanupStageRun(run);
+  }
+});
+
+test("a workspace change during a structured verdict request discards its evidence", async () => {
+  const message = "Add a parser flag to src/a.ts";
+  let rootPath = "";
+  const run = await frontStageRun({
+    workId: "front-review-changed", message,
+    files: { "src/a.ts": "export const a = 1;\n" },
+    frontStages: true, reviewVerdicts: true,
+    frameContent: () => judgedFrameReply, planContent: () => planReplyOf(),
+    ledger: (root) => {
+      rootPath = root;
+      return reviewLedgerSeed("front-review-changed", message)(root);
+    },
+    reviewContent: () => JSON.stringify({
+      verdicts: [{ id: "F1", verdict: "yes", file: "src/a.ts", line: 1, quote: "export const a = 1;" }],
+      defects: [],
+    }),
+    mutateDuringReview: async () => {
+      await writeFile(path.join(rootPath, "src", "a.ts"), "export const a = 2;\n");
+    },
+  });
+  try {
+    expect(run.schemaNames.filter((name) => name === "stage_review_verdicts")).toHaveLength(1);
+    expect(run.result.subtype).toBe("partial");
+    expect(run.result.text).toContain("workspace changed during the review");
+    expect(run.result.ledger?.verdicts ?? []).toHaveLength(0);
+    expect(run.result.ledger?.reviewSendBacks ?? 0).toBe(0);
   } finally {
     await cleanupStageRun(run);
   }

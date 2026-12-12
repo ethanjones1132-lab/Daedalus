@@ -8,6 +8,7 @@ import { qualityFor } from "./quality";
 import { renderPlanCard, stepDone } from "./plan";
 import { renderFacts } from "./survey";
 import { renderStageReviewCard } from "./review-card";
+import { reviewEvidenceNote, verifyVerdicts } from "./review-verdicts";
 
 export interface StageLoopInput {
   request: string; signal: AbortSignal; deadlineAt: number; liveDeadlineAt?: () => number; now?: () => number;
@@ -15,6 +16,10 @@ export interface StageLoopInput {
   contentHash: () => Promise<string>; gaps: readonly string[];
   runAttachment(harnessId: "planner" | "worker", brief: string): Promise<AttachmentEvidence>;
   review(card: string, standards: string): Promise<{ action: "deliver" | "continue" | "stop_blocked"; next?: string; needsUser?: string } | undefined>;
+  /** Tiered + flagged only: replace the segment review with app-verified structured citations. */
+  reviewVerdicts?: boolean;
+  /** Supplies the structured reply and whether it was clipped at the token limit. */
+  askReviewVerdicts?: (input: { card: string; currentHash: string }) => Promise<{ raw: string; truncated: boolean } | undefined>;
   trace(stage: StageName, inputRefs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number; durationMs?: number }): void;
   planAtStart: boolean;
   qualityCore: boolean;
@@ -56,6 +61,11 @@ function liveCriterionLine(ledger: WorkLedger, criterion: Criterion, currentHash
           : "judged";
   return `${criterion.id} · ${method} · ${statusLabel} · ${criterion.text}`;
 }
+
+type StructuredReviewResult =
+  | { action: "deliver"; note: string }
+  | { action: "continue"; note: string }
+  | { action: "partial"; note: string; cause: string; forcePartial: boolean };
 
 function renderConstraints(ledger: WorkLedger): string {
   const lines: string[] = [];
@@ -124,6 +134,56 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
     const budget: StateCardBudget = { segmentsLeft: 1, segmentMsLeft: remaining, sessionMsLeft: remaining, attachmentsLeft: MAX_ATTACHMENTS - attachments };
     return renderStateCard(input.ledger(), { audience, budget });
   };
+  /**
+   * Structured review, only on tiered ledgers with the flag and ask supplied.
+   * `gateHash` is the hash the card and the gate were judged on. A fresh hash
+   * before the ask must still match it, and a second hash after the ask and a
+   * third after verification must match the reviewed hash: content moving at
+   * any point discards the evidence and never yields a success. Unverifiable
+   * citations are stored only for that one unchanged hash.
+   */
+  const structuredReview = async (card: string, gateHash: string): Promise<StructuredReviewResult | null> => {
+    if (!input.reviewVerdicts || !input.askReviewVerdicts || input.ledger().tier === undefined) return null;
+    const reviewedHash = await input.contentHash();
+    if (reviewedHash !== gateHash) {
+      currentHash = reviewedHash;
+      return { action: "partial", note: "", cause: "workspace changed before the review", forcePartial: true };
+    }
+    const asked = await input.askReviewVerdicts({ card, currentHash: reviewedHash });
+    const afterHash = await input.contentHash();
+    if (afterHash !== reviewedHash) {
+      currentHash = afterHash;
+      return { action: "partial", note: "", cause: "workspace changed during the review", forcePartial: true };
+    }
+    if (!asked || typeof asked.raw !== "string" || asked.raw.trim() === "") {
+      return { action: "partial", note: "", cause: "review returned no reply", forcePartial: true };
+    }
+    if (asked.truncated) {
+      return { action: "partial", note: "", cause: "review reply was clipped", forcePartial: true };
+    }
+    const checked = verifyVerdicts({
+      raw: asked.raw, ledger: input.ledger(), root: input.ledger().workspace, currentHash: reviewedHash,
+    });
+    const persistHash = await input.contentHash();
+    if (persistHash !== reviewedHash) {
+      currentHash = persistHash;
+      return { action: "partial", note: "", cause: "workspace changed during the review", forcePartial: true };
+    }
+    input.onState((ledger) => ({ ...ledger, verdicts: [...(ledger.verdicts ?? []), ...checked.verdicts] }));
+    const criteriaById = new Map((input.ledger().criteria ?? []).map((criterion) => [criterion.id, criterion]));
+    const anyNo = checked.verdicts.some((verdict) => verdict.verified && verdict.verdict === "no");
+    const judgedNo = checked.verdicts.some((verdict) =>
+      verdict.verified && verdict.verdict === "no" && criteriaById.get(verdict.criterionId)?.contested === undefined);
+    const defect = checked.defects.some((item) => item.verified);
+    if (!anyNo && !defect) return { action: "deliver", note: "" };
+    const note = reviewEvidenceNote(checked);
+    if (reviewSendBacks < 1) return { action: "continue", note };
+    // A second review never sends back. An upheld example contest stays
+    // disputed, so only a verified no on a judged requirement or a verified
+    // defect turns the honest second delivery into a partial one.
+    return { action: "partial", note, cause: "review confirmed a verified problem", forcePartial: judgedNo || defect };
+  };
+
   const attach = async (harnessId: "planner" | "worker", firstLine = ""): Promise<{ evidence: AttachmentEvidence; quality: string[] } | null> => {
     if (input.signal.aborted || now() >= deadline()) return null;
     if (attachments >= MAX_ATTACHMENTS || deadline() - now() < MIN_ATTACHMENT_MS) return null;
@@ -277,6 +337,24 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
           const reviewQuality = input.qualityCore
             ? qualityFor("review", input.ledger().taskKind ?? "change")
             : { text: "", pages: [] as string[] };
+          const structured = await structuredReview(card, currentHash);
+          if (structured) {
+            trace("review", [], { structured: true, action: structured.action,
+              ...(structured.note ? { note: structured.note } : {}), quality: reviewQuality.pages });
+            if (structured.note) reviewFlags = [...reviewFlags, structured.note];
+            if (structured.action === "continue") {
+              reviewSendBacks += 1;
+              input.onState((ledger) => ({ ...ledger, reviewSendBacks }));
+              lastRefusal = structured.note;
+              continue;
+            }
+            if (structured.action === "partial" && structured.forcePartial) {
+              trace("deliver", [], { outcome: "partial", cause: structured.cause });
+              return await finish("partial", structured.cause, true);
+            }
+            trace("deliver", [], { outcome: "done" });
+            return { ...await finish("done", null, true), completionGate: { ok: true } };
+          }
           const result = await input.review(card, reviewQuality.text);
           trace("review", [], { ...(result ?? { action: "continue" }), quality: reviewQuality.pages });
           if (!result || result.action === "continue") {

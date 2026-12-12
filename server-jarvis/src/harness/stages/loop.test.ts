@@ -1,4 +1,7 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { createLedger, type WorkLedger } from "../work-ledger";
 import { addRecord } from "./ledger";
 import type { AttachmentEvidence } from "../selector-loop";
@@ -9,6 +12,30 @@ import { renderFacts } from "./survey";
 import type { Criterion, FactSheet, PlanStep, StageDecision, StageName, TaskKind } from "./types";
 
 const criterion: Criterion = { id: "c1", text: "feature works", method: { kind: "command", commandId: "check" }, source: "derived" };
+const judgedCriterion: Criterion = { id: "j1", text: "style guide respected", method: { kind: "judged_at_review" }, source: "frame" };
+
+const reviewRoots: string[] = [];
+function reviewWorkspace(files: Record<string, string>): string {
+  const temp = mkdtempSync(join(tmpdir(), "jarvis-review-loop-"));
+  reviewRoots.push(temp);
+  for (const [relative, contents] of Object.entries(files)) {
+    const target = join(temp, relative);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, contents);
+  }
+  return temp;
+}
+
+afterEach(() => {
+  while (reviewRoots.length > 0) {
+    const root = reviewRoots.pop();
+    if (root) rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const verdictReply = (verdict: "yes" | "no" | "unclear", id = "j1"): string => JSON.stringify({
+  verdicts: [{ id, verdict, file: "src/app.ts", line: 2, quote: "beta" }], defects: [],
+});
 
 function decision(move: StageDecision["move"], overrides: Partial<StageDecision> = {}): StageDecision {
   return { move, reason: "test", causeRef: "c1", question: "", ownerOnly: "none", summary: "Ready", howToUse: "Run it", ...overrides };
@@ -57,8 +84,11 @@ function setup(options: {
   extras?: string[];
   replan?: StageLoopInput["replan"];
   onAttachment?: (index: number, onState: StageLoopInput["onState"]) => void;
+  workspace?: string;
+  reviewVerdicts?: boolean;
+  askReviewVerdicts?: StageLoopInput["askReviewVerdicts"];
 } = {}) {
-  let ledger: WorkLedger = { ...createLedger({ workId: "work", sessionId: "session", objective: "Update the cart total", workspace: "" }),
+  let ledger: WorkLedger = { ...createLedger({ workId: "work", sessionId: "session", objective: "Update the cart total", workspace: options.workspace ?? "" }),
     version: 3, engine: "stage", criteria: options.criteria ?? (options.noCriteria ? [] : [criterion]), commands: [], records: [], decisions: [],
     taskKind: options.taskKind,
     ...(options.tier ? { tier: options.tier } : {}),
@@ -95,6 +125,8 @@ function setup(options: {
       return { run_id: `run-${decisionIndex}`, stop_reason: "passed", rounds: 1, narrative: "Plan narrative", decision } as AttachmentEvidence;
     },
     ...(options.replan ? { replan: options.replan } : {}),
+    ...(options.reviewVerdicts ? { reviewVerdicts: true } : {}),
+    ...(options.askReviewVerdicts ? { askReviewVerdicts: options.askReviewVerdicts } : {}),
     review: options.review ?? (async () => ({ action: "deliver" })),
     trace: (stage, refs, output) => { traces.push(stage); traceRows.push({ stage, refs, output }); },
   };
@@ -638,4 +670,166 @@ test("a tiered worker brief uses one hash for contract, extras and plan", async 
   const planRows = ctx.traceRows.filter((row) => row.stage === "plan");
   expect(planRows).toHaveLength(1);
   expect(planRows[0]!.output).toEqual({ stepId: "S1", closes: ["F1"], redAtStart: ["F1"], held: true });
+});
+
+test("a verified no sends back once, and a second verified no delivers partial with the evidence", async () => {
+  const root = reviewWorkspace({ "src/app.ts": "alpha\nbeta\ngamma\n" });
+  let asks = 0;
+  const ctx = setup({
+    workspace: root, tier: "S", criteria: [judgedCriterion], reviewVerdicts: true,
+    hashes: ["h1", "h1", "h1", "h1", "h1", "h2", "h2", "h2", "h2", "h2"],
+    decisions: [decision("review"), decision("review")],
+    askReviewVerdicts: async () => { asks += 1; return { raw: verdictReply("no"), truncated: false }; },
+  });
+  const result = await runStageLoop(ctx.input);
+  expect(asks).toBe(2);
+  expect(result.subtype).toBe("partial");
+  expect(result.text).toContain("Review flags: Review: j1 no at src/app.ts:2");
+  expect(result.text).toContain("Outcome: partial — review confirmed a verified problem");
+  expect(ctx.getLedger().reviewSendBacks).toBe(1);
+  expect(ctx.getLedger().verdicts?.map((verdict) => verdict.contentHash)).toEqual(["h1", "h2"]);
+  expect(ctx.traceRows.filter((row) => row.stage === "review")).toHaveLength(2);
+});
+
+test("a verified yes at the reviewed hash passes the judged criterion and delivers", async () => {
+  const root = reviewWorkspace({ "src/app.ts": "alpha\nbeta\ngamma\n" });
+  const ctx = setup({
+    workspace: root, tier: "S", criteria: [judgedCriterion], reviewVerdicts: true,
+    decisions: [decision("review")],
+    askReviewVerdicts: async () => ({ raw: verdictReply("yes"), truncated: false }),
+  });
+  const result = await runStageLoop(ctx.input);
+  expect(result).toMatchObject({ subtype: "success", completionGate: { ok: true } });
+  expect(result.text).toContain("- j1 judged yes — src/app.ts:2");
+  expect(result.text).not.toContain("Review flags");
+});
+
+test("a clipped structured reply persists no evidence and never sends back", async () => {
+  const root = reviewWorkspace({ "src/app.ts": "alpha\nbeta\ngamma\n" });
+  const ctx = setup({
+    workspace: root, tier: "S", criteria: [judgedCriterion], reviewVerdicts: true,
+    decisions: [decision("review")],
+    askReviewVerdicts: async () => ({ raw: verdictReply("no"), truncated: true }),
+  });
+  const result = await runStageLoop(ctx.input);
+  expect(result.subtype).toBe("partial");
+  expect(result.text).toContain("Outcome: partial — review reply was clipped");
+  expect(ctx.getLedger().verdicts ?? []).toHaveLength(0);
+  expect(ctx.getLedger().reviewSendBacks ?? 0).toBe(0);
+});
+
+test("content changing while the structured verdict is outstanding discards its evidence", async () => {
+  const root = reviewWorkspace({ "src/app.ts": "alpha\nbeta\ngamma\n" });
+  const ctx = setup({
+    workspace: root, tier: "S", criteria: [judgedCriterion], reviewVerdicts: true,
+    hashes: ["h1", "h1", "h1", "h2"],
+    decisions: [decision("review")],
+    askReviewVerdicts: async () => {
+      writeFileSync(join(root, "src", "app.ts"), "alpha\nchanged\ngamma\n");
+      return { raw: verdictReply("yes"), truncated: false };
+    },
+  });
+  const result = await runStageLoop(ctx.input);
+  expect(result.subtype).toBe("partial");
+  expect(result.text).toContain("Outcome: partial — workspace changed during the review");
+  expect(ctx.getLedger().verdicts ?? []).toHaveLength(0);
+  expect(ctx.getLedger().reviewSendBacks ?? 0).toBe(0);
+});
+
+test("a workspace change between the gate and the pre-ask hash sends no structured request", async () => {
+  const root = reviewWorkspace({ "src/app.ts": "alpha\nbeta\ngamma\n" });
+  let asks = 0;
+  const ctx = setup({
+    workspace: root, tier: "S", criteria: [judgedCriterion], reviewVerdicts: true,
+    hashes: ["h1", "h1", "h2"],
+    decisions: [decision("review")],
+    askReviewVerdicts: async () => {
+      asks += 1;
+      return { raw: verdictReply("yes"), truncated: false };
+    },
+  });
+  const result = await runStageLoop(ctx.input);
+  expect(asks).toBe(0);
+  expect(result.subtype).toBe("partial");
+  expect(result.text).toContain("Outcome: partial — workspace changed before the review");
+  expect(result.text).not.toContain("Outcome: done");
+  expect(ctx.getLedger().verdicts ?? []).toHaveLength(0);
+  expect(ctx.getLedger().reviewSendBacks ?? 0).toBe(0);
+});
+
+test("a missing structured reply has an honest cause distinct from clipping", async () => {
+  const root = reviewWorkspace({ "src/app.ts": "alpha\nbeta\ngamma\n" });
+  for (const asked of [undefined, { raw: "   ", truncated: false }]) {
+    const ctx = setup({
+      workspace: root, tier: "S", criteria: [judgedCriterion], reviewVerdicts: true,
+      decisions: [decision("review")],
+      askReviewVerdicts: async () => asked,
+    });
+    const result = await runStageLoop(ctx.input);
+    expect(result.subtype).toBe("partial");
+    expect(result.text).toContain("Outcome: partial — review returned no reply");
+    expect(result.text).not.toContain("review reply was clipped");
+    expect(ctx.getLedger().verdicts ?? []).toHaveLength(0);
+  }
+  const clipped = setup({
+    workspace: root, tier: "S", criteria: [judgedCriterion], reviewVerdicts: true,
+    decisions: [decision("review")],
+    askReviewVerdicts: async () => ({ raw: verdictReply("no"), truncated: true }),
+  });
+  const result = await runStageLoop(clipped.input);
+  expect(result.text).toContain("Outcome: partial — review reply was clipped");
+});
+
+test("a resumed send-back counter makes a first structured negative deliver partial once", async () => {
+  const root = reviewWorkspace({ "src/app.ts": "alpha\nbeta\ngamma\n" });
+  const ctx = setup({
+    workspace: root, tier: "S", criteria: [judgedCriterion], reviewVerdicts: true, reviewSendBacks: 1,
+    decisions: [decision("review")],
+    askReviewVerdicts: async () => ({ raw: verdictReply("no"), truncated: false }),
+  });
+  const result = await runStageLoop(ctx.input);
+  expect(result.subtype).toBe("partial");
+  expect(ctx.getLedger().reviewSendBacks).toBe(1);
+  expect(ctx.getLedger().verdicts).toHaveLength(1);
+  expect(result.text).toContain("Review flags: Review: j1 no at src/app.ts:2");
+  expect(ctx.traceRows.filter((row) => row.stage === "review")).toHaveLength(1);
+});
+
+test("an upheld example contest stays disputed when a second review confirms the no", async () => {
+  const root = reviewWorkspace({ "src/app.ts": "alpha\nbeta\ngamma\n" });
+  const contested: Criterion = { ...judgedCriterion, id: "F1", source: "derived",
+    method: { kind: "example", exampleId: "E1" }, contested: "example looks wrong" };
+  const ctx = setup({
+    workspace: root, tier: "S", criteria: [contested], reviewVerdicts: true,
+    decisions: [decision("review"), decision("review")],
+    askReviewVerdicts: async () => ({ raw: verdictReply("no", "F1"), truncated: false }),
+  });
+  const result = await runStageLoop(ctx.input);
+  expect(result).toMatchObject({ subtype: "success", completionGate: { ok: true } });
+  expect(result.text).toContain("- F1 disputed — example looks wrong");
+  expect(result.text).toContain("Review flags: Review: F1 no at src/app.ts:2");
+  expect(ctx.getLedger().reviewSendBacks).toBe(1);
+  expect(ctx.getLedger().verdicts).toHaveLength(2);
+});
+
+test("without the flag or a tier the ordinary segment review is still used", async () => {
+  const root = reviewWorkspace({ "src/app.ts": "alpha\nbeta\ngamma\n" });
+  for (const options of [
+    { workspace: root, tier: "S" as const, criteria: [judgedCriterion], reviewVerdicts: false },
+    { workspace: root, criteria: [judgedCriterion], reviewVerdicts: true },
+  ]) {
+    let asked = 0;
+    let reviewed = 0;
+    const ctx = setup({ ...options, decisions: [decision("review")],
+      askReviewVerdicts: async () => {
+        asked += 1;
+        return { raw: verdictReply("no"), truncated: false };
+      },
+      review: async () => { reviewed += 1; return { action: "deliver" }; },
+    });
+    await runStageLoop(ctx.input);
+    expect(reviewed).toBe(1);
+    expect(asked).toBe(0);
+    expect(ctx.getLedger().verdicts ?? []).toHaveLength(0);
+  }
 });
