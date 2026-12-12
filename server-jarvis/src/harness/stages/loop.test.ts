@@ -539,6 +539,79 @@ test("a done step is traced once with held", async () => {
   expect(greenRows[0]!.output).toEqual({ stepId: "S1", closes: ["F2"], redAtStart: [], held: false });
 });
 
+test("loop review passes the stage card at the current hash when tiered criteria exist", async () => {
+  let received = "";
+  const ctx = setup({
+    tier: "S", decisions: [decision("review")],
+    onAttachment: (index, onState) => {
+      if (index !== 0) return;
+      onState((ledger) => addRecord(ledger, {
+        kind: "command", checkId: "check", label: "check", contentHash: "hash", outcome: "pass",
+        exitCode: 0, durationMs: 1, errors: [], errorsOmitted: 0, tail: "passing",
+      }).ledger);
+    },
+    review: async (card) => { received = card; return { action: "deliver" }; },
+  });
+  const result = await runStageLoop(ctx.input);
+  expect(result.subtype).toBe("success");
+  expect(received).toContain("Request:\nBuild it");
+  expect(received).toContain("Criteria (id · method · status · evidence):");
+  expect(received).toContain("- c1 · command:check · passed · feature works · X1 `check` (content hash)");
+  expect(received).toContain("Questions for you (answer each):");
+  expect(received).toContain("Latest records:");
+  expect(received).not.toContain("Objective: Update the cart total");
+});
+
+test("the tiered review card uses the post-worker hash that passed evaluateMove", async () => {
+  let received = "";
+  const ctx = setup({
+    tier: "S", hashes: ["hash-start", "hash-current", "hash-fresh"], decisions: [decision("review")],
+    onAttachment: (index, onState) => {
+      if (index !== 0) return;
+      onState((ledger) => addRecord(ledger, {
+        kind: "command", checkId: "check", label: "check", contentHash: "hash-current", outcome: "pass",
+        exitCode: 0, durationMs: 1, errors: [], errorsOmitted: 0, tail: "passing",
+      }).ledger);
+    },
+    review: async (card) => { received = card; return { action: "deliver" }; },
+  });
+  await runStageLoop(ctx.input);
+  expect(received).toContain("(content hash-cur)");
+  expect(received).not.toContain("hash-fresh");
+  expect(ctx.hashCalls()).toBe(2);
+});
+
+test("loop review keeps today's state card when there is no tier", async () => {
+  let received = "";
+  const ctx = setup({
+    decisions: [decision("review")],
+    onAttachment: (index, onState) => {
+      if (index !== 0) return;
+      onState((ledger) => addRecord(ledger, {
+        kind: "command", checkId: "check", label: "check", contentHash: "hash", outcome: "pass",
+        exitCode: 0, durationMs: 1, errors: [], errorsOmitted: 0, tail: "passing",
+      }).ledger);
+    },
+    review: async (card) => { received = card; return { action: "deliver" }; },
+  });
+  await runStageLoop(ctx.input);
+  expect(received).toContain("Objective: Update the cart total");
+  expect(received).toContain("Budget:");
+  expect(received).not.toContain("Criteria (id · method · status · evidence):");
+  expect(received).not.toContain("Questions for you (answer each):");
+});
+
+test("a tiered ledger with no criteria keeps today's review card", async () => {
+  let received = "";
+  const ctx = setup({
+    tier: "S", noCriteria: true, decisions: [decision("review")],
+    review: async (card) => { received = card; return { action: "deliver" }; },
+  });
+  await runStageLoop(ctx.input);
+  expect(received).toContain("Objective: Update the cart total");
+  expect(received).not.toContain("Questions for you (answer each):");
+});
+
 test("a tiered worker brief uses one hash for contract, extras and plan", async () => {
   const hashAtAttach: number[] = [];
   let hashCalls: () => number = () => 0;

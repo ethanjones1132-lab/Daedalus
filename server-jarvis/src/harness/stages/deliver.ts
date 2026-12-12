@@ -1,6 +1,6 @@
 import type { WorkLedger } from "../work-ledger";
 import { criterionStatus, openCriteria } from "./ledger";
-import type { Criterion, ExperimentRecord, StageDecision } from "./types";
+import type { Criterion, ExperimentRecord, JudgedVerdict, StageDecision } from "./types";
 
 export interface StageReportInput {
   ledger: WorkLedger;
@@ -31,6 +31,12 @@ function splitSentences(text: string): string[] {
   return text.split(/(?<=[.!?])\s+/).map((sentence) => sentence.trim()).filter((sentence) => sentence.length > 0);
 }
 
+/** Newest verdict the app verified against the current files, mirroring `criterionStatus`. */
+function newestVerifiedVerdict(ledger: WorkLedger, criterionId: string, currentHash: string): JudgedVerdict | undefined {
+  return [...(ledger.verdicts ?? [])].reverse()
+    .find((candidate) => candidate.criterionId === criterionId && candidate.contentHash === currentHash && candidate.verified);
+}
+
 /** First located error of a record, as `file:line`. */
 function errorLocation(record: ExperimentRecord): string | null {
   const located = record.errors.find((error) => error.file !== null && error.line !== null);
@@ -44,12 +50,23 @@ function errorLocation(record: ExperimentRecord): string | null {
  */
 export function filterSummaryClaims(summary: string, ledger: WorkLedger, currentHash: string): { kept: string; dropped: string[] } {
   const open = openCriteria(ledger, currentHash);
-  const openIds = open.map((criterion) => criterion.id);
+  const blockedIds = new Set(open.map((criterion) => criterion.id));
+  const tiered = ledger.tier !== undefined;
+  if (tiered) {
+    // `openCriteria` excludes unjudged/disputed items, but a summary must not
+    // claim them by name or in blanket terms either (R2: tiered ledgers only).
+    for (const criterion of ledger.criteria ?? []) {
+      const { status } = criterionStatus(ledger, criterion, currentHash);
+      if (status === "not_judged" || status === "contested") blockedIds.add(criterion.id);
+    }
+  }
+  const blanketBlocked = tiered ? blockedIds.size > 0 : open.length > 0;
+  const blockedMatchers = [...blockedIds].map((id) => new RegExp(`\\b${escapeRegExp(id)}\\b`));
   const kept: string[] = [];
   const dropped: string[] = [];
   for (const sentence of splitSentences(oneLine(summary))) {
-    const namesOpenId = openIds.some((id) => new RegExp(`\\b${escapeRegExp(id)}\\b`).test(sentence));
-    if (namesOpenId || (open.length > 0 && BLANKET_SUCCESS.test(sentence))) dropped.push(sentence);
+    const namesBlockedId = blockedMatchers.some((matcher) => matcher.test(sentence));
+    if (namesBlockedId || (blanketBlocked && BLANKET_SUCCESS.test(sentence))) dropped.push(sentence);
     else kept.push(sentence);
   }
   return { kept: kept.join(" "), dropped };
@@ -57,6 +74,32 @@ export function filterSummaryClaims(summary: string, ledger: WorkLedger, current
 
 function criterionLine(ledger: WorkLedger, criterion: Criterion, currentHash: string): string {
   const { status, record } = criterionStatus(ledger, criterion, currentHash);
+  if (ledger.tier !== undefined) {
+    // Tiered specifics only; everything else falls through to the common
+    // passed/open lines below, so the two paths cannot drift (R2).
+    if (criterion.contested !== undefined) {
+      const verdict = newestVerifiedVerdict(ledger, criterion.id, currentHash);
+      // A verified `no` upholds the contest: still disputed, never judged no.
+      // Anything but a verified current `yes` leaves the contest in place.
+      if (verdict?.verdict !== "yes") {
+        return `- ${criterion.id} disputed — ${oneLine(criterion.contested) || "disputed"}`;
+      }
+    }
+    if (status === "not_judged") return `- ${criterion.id} not judged — ${oneLine(criterion.text)}`;
+    if (status === "contested") {
+      return `- ${criterion.id} disputed — ${oneLine(criterion.contested ?? "disputed") || "disputed"}`;
+    }
+    if (criterion.method.kind === "judged_at_review") {
+      const verdict = newestVerifiedVerdict(ledger, criterion.id, currentHash);
+      if (verdict && (verdict.verdict === "yes" || verdict.verdict === "no")) {
+        return `- ${criterion.id} judged ${verdict.verdict} — ${oneLine(verdict.file)}:${verdict.line}`;
+      }
+      return `- ${criterion.id} not judged — ${oneLine(criterion.text)}`;
+    }
+    if (criterion.method.kind === "unchanged" && status === "passed" && criterion.method.sha256 !== null) {
+      return `- ${criterion.id} unchanged — ${oneLine(criterion.method.path)} (content ${hash8(criterion.method.sha256)})`;
+    }
+  }
   if (status === "passed") {
     const detail = record
       ? `${record.id} \`${record.label}\` (content ${hash8(record.contentHash)})`

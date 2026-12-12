@@ -585,6 +585,7 @@ async function frontStageRun(input: {
   deadlineInMs?: number;
   liveDeadlineAt?: () => number;
   approvalDelayMs?: number;
+  reviewPayloads?: string[];
 }) {
   const root = input.reuseRoot ?? await workspace();
   const dbPath = path.join(tmpdir(), `jarvis-stage-front-${input.workId}-${crypto.randomUUID()}.db`);
@@ -624,6 +625,10 @@ async function frontStageRun(input: {
         });
       }
       if (name === "segment_review" || body.messages?.some((m) => m.role === "system" && m.content.includes("reviewing your own unfinished work"))) {
+        if (name === "segment_review") {
+          const user = body.messages?.find((message) => message.role === "user");
+          if (user) input.reviewPayloads?.push(user.content);
+        }
         return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ decision: "done", evidence: ["The checks pass."] }) } }] });
       }
       return Response.json({ choices: [{ message: { content: JSON.stringify({ choice: "worker" }) } }] });
@@ -1184,6 +1189,38 @@ test("a floor criterion downgraded by Survey is reported open, never verified, e
     expect(requirement?.state).toBe("open");
   } finally {
     if (run) await cleanupStageRun(run);
+  }
+});
+
+test("a tiered review sees the stage card and the questions gate; an unresolved judged requirement stays open on success", async () => {
+  const reviewPayloads: string[] = [];
+  // "cli" gives the contract an R-cli requirement, which Frame keeps as a
+  // judged criterion with the same id the requirement-state helper uses.
+  const message = "Add a CLI parser flag, log each use, save a summary, print help text and validate input now";
+  const run = await frontStageRun({
+    workId: "front-review-card",
+    message,
+    files: { "src/a.ts": "export const a = 1;\n" },
+    frontStages: true,
+    frameContent: () => judgedFrameReply,
+    planContent: () => planReplyOf(),
+    reviewPayloads,
+  });
+  try {
+    expect(run.result.subtype).toBe("success");
+    const payload = reviewPayloads.at(-1) ?? "";
+    expect(payload).toContain("Executable criteria pass on the current files. Questions listed under 'Questions for you' have not been checked by any run.");
+    expect(payload).not.toContain("Every stage criterion has a passing runtime record");
+    expect(payload).toContain("Criteria (id · method · status · evidence):");
+    expect(payload).toContain("Questions for you (answer each):");
+    expect(payload).toContain("the flag output reads clearly");
+    expect(payload).toContain("Request:\n" + message);
+    const judged = run.result.ledger?.criteria?.find((criterion) => criterion.id === "R-cli");
+    expect(judged?.method.kind).toBe("judged_at_review");
+    const requirement = run.result.ledger?.requirements?.find((item) => item.id === "R-cli");
+    expect(requirement?.state).toBe("open");
+  } finally {
+    await cleanupStageRun(run);
   }
 });
 

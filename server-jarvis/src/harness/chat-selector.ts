@@ -32,6 +32,7 @@ import { STAGE_BROWSER_MAX_MS } from "./selector-browser-runtime";
 import { createGrantedApproval } from "./stages/grant";
 import { runFront, type FrontAsk } from "./stages/front";
 import { renderStepLine, runPlanV2, stepDone } from "./stages/plan";
+import { requirementState } from "./stages/review-card";
 import { classifyTier } from "./stages/tier";
 import { requestStructured } from "./stages/structured";
 import { defaultToolProbe, renderFacts } from "./stages/survey";
@@ -668,7 +669,9 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           const raw = await requestSegmentReview({
             url: choiceUrl(input.baseUrl), model: input.model, card,
             ...(standards ? { standards } : {}),
-            gate: "Every stage criterion has a passing runtime record on the current workspace content.",
+            gate: ledger.tier !== undefined
+              ? "Executable criteria pass on the current files. Questions listed under 'Questions for you' have not been checked by any run."
+              : "Every stage criterion has a passing runtime record on the current workspace content.",
             signal: input.signal, ...(input.fetch ? { fetch: input.fetch } : {}),
             ...(input.sessionId ? { session_id: input.sessionId } : {}),
             ...(input.turnId ? { run_id: `${input.turnId}:stage-review` } : {}),
@@ -690,11 +693,18 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
           // A criterion Survey could not run here stays open even when the
           // session succeeded; it was never observed.
           const cannotRunHere = criterion?.text.includes(" [cannot be run here:") ?? false;
-          const state = cannotRunHere
-            ? "open"
-            : status?.status === "passed" || (succeeded && status?.status === "judged_at_review")
-              ? "verified"
-              : status?.status === "failed" ? "blocked" : "open";
+          // R2: only a tiered ledger takes the new rule. Without a tier the
+          // old expression stays exactly as it was, including the success
+          // shortcut. On the tiered path a passing runtime record or a
+          // verified yes verdict reaches verified; unjudged, contested and
+          // cannot-run-here items stay open.
+          const state = ledger.tier !== undefined
+            ? requirementState(status?.status, cannotRunHere, { tier: ledger.tier, succeeded })
+            : cannotRunHere
+              ? "open"
+              : status?.status === "passed" || (succeeded && status?.status === "judged_at_review")
+                ? "verified"
+                : status?.status === "failed" ? "blocked" : "open";
           return {
             id: requirement.id,
             text: requirement.text?.trim() ? requirement.text : requirement.id,

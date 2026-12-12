@@ -7,6 +7,7 @@ import type { Criterion, StageDecision, StageName, TaskKind } from "./types";
 import { qualityFor } from "./quality";
 import { renderPlanCard, stepDone } from "./plan";
 import { renderFacts } from "./survey";
+import { renderStageReviewCard } from "./review-card";
 
 export interface StageLoopInput {
   request: string; signal: AbortSignal; deadlineAt: number; liveDeadlineAt?: () => number; now?: () => number;
@@ -265,7 +266,14 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
         case "ask":
           return await finish("partial", decision.question, true, "user_blocked");
         case "review": {
-          const card = stateCard("review");
+          // Use the same post-worker snapshot that passed evaluateMove: the
+          // Selector gate was judged on this ledger and hash, so the card must
+          // not show a fresher, differently red state. Flag-off and
+          // criterion-less ledgers keep today's state card byte for byte.
+          const tieredWithCriteria = before.tier !== undefined && (before.criteria?.length ?? 0) > 0;
+          const card = tieredWithCriteria
+            ? renderStageReviewCard({ ledger: before, currentHash, request: input.request })
+            : stateCard("review");
           const reviewQuality = input.qualityCore
             ? qualityFor("review", input.ledger().taskKind ?? "change")
             : { text: "", pages: [] as string[] };
