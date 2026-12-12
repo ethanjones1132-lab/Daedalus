@@ -222,7 +222,6 @@ test("a failing first record does not change the session task kind, which is fix
   await runStageLoop(ctx.input);
   expect(ctx.briefs[1]).toContain(TASK_PAGES.change);
   expect(ctx.briefs[1]).not.toContain(TASK_PAGES.fix);
-  expect(ctx.briefs[1]).toContain("X1");
   expect(ctx.getLedger().taskKind).toBe("change");
   const upgrades = ctx.traceRows.filter((row) => row.stage === "decide"
     && typeof row.output === "object" && row.output !== null && "taskKind" in row.output);
@@ -234,4 +233,22 @@ test("trace rows record the pages sent", async () => {
   await runStageLoop(ctx.input);
   const buildTrace = ctx.traceRows.find((row) => row.stage === "build");
   expect(buildTrace?.output).toMatchObject({ quality: qualityFor("worker", "fix").pages });
+});
+
+test("a start note heads the first worker brief only", async () => {
+  const run = setup({ decisions: [decision("next_step"), decision("review")] });
+  run.input.startNote = "Baseline check (the app ran it before you started):\nX1 unittest fail";
+  await runStageLoop(run.input);
+  expect(run.briefs.length).toBeGreaterThanOrEqual(2);
+  expect(run.briefs[0]!.startsWith("Baseline check (the app ran it before you started):")).toBe(true);
+  expect(run.briefs[1]!).not.toContain("Baseline check (the app ran it before you started)");
+});
+
+test("with a planner first, the start note still reaches the first worker brief", async () => {
+  const run = setup({ planAtStart: true, decisions: [undefined, decision("review")] });
+  run.input.startNote = "Baseline check (the app ran it before you started):\nX1 unittest fail";
+  await runStageLoop(run.input);
+  const worker = run.harnesses.indexOf("worker");
+  expect(run.briefs[worker]!).toContain("Baseline check (the app ran it before you started)");
+  expect(run.briefs[0]!).not.toContain("Baseline check (the app ran it before you started)");
 });

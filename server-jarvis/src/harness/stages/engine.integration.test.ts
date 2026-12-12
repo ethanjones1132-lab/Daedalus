@@ -48,7 +48,6 @@ async function capturedStageRun(input: {
     const config = defaultConfig(root);
     config.tools.enabled = true;
     const briefs: string[] = [];
-    const cards: string[] = [];
     for (const [relative, content] of Object.entries(input.files ?? {})) {
       const target = path.join(root, relative);
       await mkdir(path.dirname(target), { recursive: true });
@@ -65,7 +64,6 @@ async function capturedStageRun(input: {
       fetch: stageSelectorFetch,
       runMaker: async (maker) => {
         briefs.push(maker.briefValues?.task ?? "");
-        cards.push(maker.stateCard ?? "");
         const tools = createHarnessMakerTools({ config, projectRoot: root, signal: maker.signal, chat_authority: true,
           onFileEvidence: maker.onFileEvidence, requestApproval: maker.requestApproval, extraTools: maker.extraTools, stageTools: maker.stageTools,
           runSensors: async () => ({ counter_vector: {}, sensors: [] }) });
@@ -76,7 +74,7 @@ async function capturedStageRun(input: {
       },
       sensors: async () => ({ counter_vector: {}, sensors: [] }),
     });
-    return { root, dbPath, briefs, cards, result };
+    return { root, dbPath, briefs, result };
   } catch (error) {
     await cleanupStageRun({ root, dbPath });
     throw error;
@@ -447,7 +445,7 @@ function grantedUnittestLedger(workId: string, message: string): (root: string) 
   });
 }
 
-test("baseline: a failing first check makes the session a fix and reaches the maker's first card", async () => {
+test("baseline: a failing first check makes the session a fix and reaches the maker's first brief", async () => {
   if (!Bun.which("python")) return;
   const run = await capturedStageRun({
     workId: "baseline-fix",
@@ -461,7 +459,7 @@ test("baseline: a failing first check makes the session a fix and reaches the ma
     expect(run.result.ledger?.records?.[0]).toMatchObject({ id: "X1", checkId: "unittest", outcome: "fail" });
     expect(run.briefs[0]).toContain(TASK_PAGES.fix);
     expect(run.briefs[0]).toContain("X1");
-    expect(run.cards[0]).toContain("X1");
+    expect(run.briefs[0]).toContain("Baseline check (the app ran it before you started)");
     const survey = listStageTraces("baseline-fix", run.dbPath).find((row) => row.stage === "survey");
     expect(survey?.output).toMatchObject({
       baseline: { ran: true, check: "unittest", outcome: "fail", recorded: true },

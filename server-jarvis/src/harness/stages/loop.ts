@@ -15,6 +15,8 @@ export interface StageLoopInput {
   trace(stage: StageName, inputRefs: string[], output: unknown, usage?: { promptTokens?: number; completionTokens?: number }): void;
   planAtStart: boolean;
   qualityCore: boolean;
+  /** Put at the head of the first worker brief only (the baseline check the app ran before the worker). */
+  startNote?: string;
 }
 
 export const STAGE_WORKER_GUIDE = [
@@ -41,6 +43,7 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
   let reviewFlags: string[] = [];
   let currentHash = "";
   let previousWorkerKind: TaskKind | undefined;
+  let startNoteSent = false;
   const deadline = () => {
     const live = input.liveDeadlineAt?.();
     return typeof live === "number" && Number.isFinite(live) ? live : input.deadlineAt;
@@ -100,7 +103,9 @@ export async function runStageLoop(input: StageLoopInput): Promise<SelectorLoopR
     while (attachments < MAX_ATTACHMENTS) {
       if (input.signal.aborted) return await finish("partial", "The turn was cancelled.", false, "cancelled");
       if (now() >= deadline() || deadline() - now() < MIN_ATTACHMENT_MS) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
-      const attached = await attach("worker", lastRefusal ? `Your last move was refused: ${lastRefusal}` : "");
+      const startNote = startNoteSent ? "" : input.startNote ?? "";
+      startNoteSent = true;
+      const attached = await attach("worker", [startNote, lastRefusal ? `Your last move was refused: ${lastRefusal}` : ""].filter(Boolean).join("\n\n"));
       if (!attached) return await finish("partial", "The turn deadline was reached.", false, "segment_budget");
       const evidence = attached.evidence;
       const proposed = evidence.decision ?? {

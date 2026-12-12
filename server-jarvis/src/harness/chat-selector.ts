@@ -19,7 +19,7 @@ import { runBaselineCheck } from "./stages/baseline";
 import { detectContractCommands, criteriaFromContract } from "./stages/commands";
 import { runExperiment } from "./stages/experiment";
 import { libraryCheckIds, runConsumerCheck, runReadmeCheck } from "./stages/library-checks";
-import { createRunCheckTool } from "./stages/run-check-tool";
+import { createRunCheckTool, renderRecord } from "./stages/run-check-tool";
 import { createEditLinesTool } from "./stages/edit-lines-tool";
 import { addRecord, criterionStatus, recordDecision, remapSeenAfterEdit, toStageLedger } from "./stages/ledger";
 import { runStageLoop } from "./stages/loop";
@@ -248,6 +248,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         | { ran: false; reason: string }
         | { ran: true; check: string; outcome: string; durationMs: number; recorded: boolean }
         | undefined;
+      let baselineNote: string | undefined;
       if (!ledger.taskKind
         && (ledger.records ?? []).length === 0
         && fileCount > 0
@@ -283,6 +284,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
             const added = addRecord(ledger, baseline.draft);
             ledger = added.ledger;
             trace("experiment", [added.record.id], added.record);
+            baselineNote = `Baseline check (the app ran it before you started):\n${renderRecord(added.record)}`;
           }
         }
       }
@@ -358,6 +360,7 @@ export async function runChatHarnessSelector(input: ChatSelectorInput): Promise<
         ...(input.liveDeadlineAt ? { liveDeadlineAt: input.liveDeadlineAt } : {}), ...(input.now ? { now: input.now } : {}),
         ledger: () => ledger, onState: (update) => { ledger = update(ledger); }, contentHash,
         gaps: plan.gaps, planAtStart: false, qualityCore: flags.qualityCore, trace,
+        ...(baselineNote ? { startNote: baselineNote } : {}),
         runAttachment: async (harnessId, brief) => {
           const attachment = ++stageAttachment;
           const evidence = await runEngine({

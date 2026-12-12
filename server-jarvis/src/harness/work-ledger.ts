@@ -522,22 +522,6 @@ function checkLines(ledger: WorkLedger, compressOlderGreen: boolean): CardLine[]
   return lines.map(({ text, keep }, index) => ({ text: `${index === 0 ? "Checks: " : "  "}${text}`, keep }));
 }
 
-function recordLines(ledger: WorkLedger): CardLine[] {
-  const records = ledger.records ?? [];
-  if (records.length === 0) return [];
-  const latestFailure = records.findLastIndex((record) => record.outcome === "fail");
-  const lines: CardLine[] = records.map((record, index) => {
-    const located = record.errors.find((error) => error.file !== null && error.line !== null);
-    const where = located ? `${located.file}:${located.line}` : "";
-    const excerpt = capped(record.tail, 200);
-    return {
-      text: `${record.id} ${capped(record.checkId, 120)} ${record.outcome}${where ? ` ${where}` : ""}${excerpt ? ` ${excerpt}` : ""}`,
-      keep: index === latestFailure ? "full" as const : false,
-    };
-  });
-  return [{ text: "Records:", keep: true }, ...lines.map(({ text, keep }) => ({ text: `  ${text}`, keep }))];
-}
-
 function attemptLines(ledger: WorkLedger, keepLatestOnly: boolean): CardLine[] {
   if (ledger.failedAttempts.length === 0) return [];
   const attempts = keepLatestOnly ? ledger.failedAttempts.slice(-1) : ledger.failedAttempts;
@@ -611,7 +595,6 @@ function renderLines(
     lines.push({ text: `Note: ${capped(path, 200)} was last written by another task` });
   }
   for (const line of checkLines(ledger, opts.compressOlderGreen)) lines.push(line);
-  for (const line of recordLines(ledger)) lines.push(line);
   for (const line of blockerLines(ledger)) lines.push(line);
   if (ledger.lastReport?.trim()) {
     const escaped = oneLine(ledger.lastReport).replace(/[\\"]/g, "\\$&");
