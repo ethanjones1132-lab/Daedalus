@@ -1,6 +1,11 @@
 import { startInferenceAttempt } from "../inference-metrics";
 import { StopCauseError, stopCauseFrom, type StopCause } from "../orchestration/turn-budget";
-import { createHarnessRequestSignal, LOCAL_HARNESS_PREFIX, type ChoiceRequest } from "./selector-model";
+import {
+  createHarnessRequestSignal,
+  HARNESS_NON_STREAM_RESPONSE_WINDOW_MS,
+  LOCAL_HARNESS_PREFIX,
+  type ChoiceRequest,
+} from "./selector-model";
 import { setModelNext, type WorkLedger } from "./work-ledger";
 
 export type SegmentReview =
@@ -84,7 +89,10 @@ export async function requestSegmentReview(input: SegmentReviewRequest): Promise
   });
   let deadlines: ReturnType<typeof createHarnessRequestSignal> | undefined;
   try {
-    deadlines = createHarnessRequestSignal(input, input.signal);
+    deadlines = createHarnessRequestSignal(
+      { ...input, connectWindowMs: HARNESS_NON_STREAM_RESPONSE_WINDOW_MS },
+      input.signal,
+    );
     const initialCause = deadlines.cause();
     if (initialCause) throw new StopCauseError(initialCause);
     const response = await fetchImpl(input.url, {

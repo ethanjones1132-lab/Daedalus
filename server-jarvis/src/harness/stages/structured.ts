@@ -1,6 +1,11 @@
 import { startInferenceAttempt } from "../../inference-metrics";
 import { StopCauseError, stopCauseFrom, type StopCause } from "../../orchestration/turn-budget";
-import { createHarnessRequestSignal, LOCAL_HARNESS_PREFIX, type ChoiceRequest } from "../selector-model";
+import {
+  createHarnessRequestSignal,
+  HARNESS_NON_STREAM_RESPONSE_WINDOW_MS,
+  LOCAL_HARNESS_PREFIX,
+  type ChoiceRequest,
+} from "../selector-model";
 
 export interface StructuredRequest {
   url: string;
@@ -17,6 +22,8 @@ export interface StructuredRequest {
   run_id?: string;
   onUsage?: ChoiceRequest["onUsage"];
   deadlineAt?: number;
+  /** Injectable timer scheduler for deterministic window tests. */
+  scheduler?: ChoiceRequest["scheduler"];
 }
 
 export async function requestStructured(input: StructuredRequest): Promise<string> {
@@ -30,7 +37,10 @@ export async function requestStructured(input: StructuredRequest): Promise<strin
   });
   let deadlines: ReturnType<typeof createHarnessRequestSignal> | undefined;
   try {
-    deadlines = createHarnessRequestSignal(input, input.signal);
+    deadlines = createHarnessRequestSignal(
+      { ...input, connectWindowMs: HARNESS_NON_STREAM_RESPONSE_WINDOW_MS },
+      input.signal,
+    );
     const initialCause = deadlines.cause();
     if (initialCause) throw new StopCauseError(initialCause);
     const response = await fetchImpl(input.url, {

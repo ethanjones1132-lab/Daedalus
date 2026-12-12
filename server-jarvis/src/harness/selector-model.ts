@@ -5,6 +5,13 @@ import { StopCauseError, stopCauseFrom, type StopCause } from "../orchestration/
 
 const HARNESS_CONNECT_WINDOW_MS = 30_000;
 const HARNESS_PREFILL_WINDOW_MS = 120_000;
+/**
+ * Window for a non-streamed turn with a large token budget (frame, plan,
+ * review). The server sends headers only when generation has finished, so the
+ * connect window is the whole-answer window for these. The segment deadline
+ * still bounds it.
+ */
+export const HARNESS_NON_STREAM_RESPONSE_WINDOW_MS = 300_000;
 const SEGMENT_OUTCOME_RESERVE_MS = 1_000;
 
 /** The shared prefix enables partial prompt reuse between roles on one slot. */
@@ -35,7 +42,7 @@ export interface ChoiceRequest {
 }
 
 export function createHarnessRequestSignal(
-  input: Pick<ChoiceRequest, "deadlineAt" | "now" | "scheduler">,
+  input: Pick<ChoiceRequest, "deadlineAt" | "now" | "scheduler"> & { connectWindowMs?: number },
   parent: AbortSignal,
 ) {
   const controller = new AbortController();
@@ -46,7 +53,7 @@ export function createHarnessRequestSignal(
     controller.abort(new StopCauseError(cause));
   };
   const onParentAbort = () => abortFor(stopCauseFrom(parent.reason) ?? "user_cancelled");
-  const connection = new ResettableWatchdog(HARNESS_CONNECT_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
+  const connection = new ResettableWatchdog(input.connectWindowMs ?? HARNESS_CONNECT_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
   const prefill = new ResettableWatchdog(HARNESS_PREFILL_WINDOW_MS, () => abortFor("stalled_model"), scheduler);
   const remainingSegmentMs = input.deadlineAt === undefined
     ? undefined

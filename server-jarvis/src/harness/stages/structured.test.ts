@@ -164,3 +164,18 @@ describe("requestStructured", () => {
     expect(usage).toEqual({ prompt: null, completion: null });
   });
 });
+
+describe("requestStructured windows", () => {
+  it("gives the whole non-streamed answer longer than the 30 s connect window", async () => {
+    const delays: number[] = [];
+    await requestStructured(baseRequest({
+      scheduler: {
+        setTimeout: (_callback, delayMs) => { delays.push(delayMs); return delays.length; },
+        clearTimeout: () => {},
+      },
+      fetch: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: "{}" } }] }),
+    }));
+    expect(delays).toContain(300_000);
+    expect(delays).not.toContain(30_000);
+  });
+});
